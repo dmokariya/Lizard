@@ -6,6 +6,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from .delta_client import ENDPOINTS
 from .engine import Engine
 
 _LOG_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})\s+(\w+)\s+(\S+)\s+(.*)$")
@@ -108,6 +109,33 @@ class Dashboard:
     def _decisions_payload(self) -> dict:
         return {"strategies": self.engine.strategy_view()}
 
+    def _delta_payload(self, qs: dict | None = None) -> dict:
+        force = bool((qs or {}).get("refresh", ["0"])[0] not in ("0", "", "false"))
+        self.engine.desk.refresh(force=force)
+        return self.engine.desk.snapshot()
+
+    def _feed_payload(self) -> dict:
+        return self.engine.feed.snapshot()
+
+    def _delta_call(self, payload: dict) -> dict:
+        key = str(payload.get("key") or "").strip()
+        if not key:
+            return {"ok": False, "error": "missing key"}
+        ep = ENDPOINTS.get(key)
+        if ep is None:
+            return {"ok": False, "error": f"unknown endpoint: {key}"}
+        path_params = payload.get("path_params") or None
+        query = payload.get("query") or None
+        body = payload.get("body") or None
+        try:
+            if ep.write:
+                data = self.engine.delta_write(key, path_params=path_params, query=query, body=body)
+            else:
+                data = self.engine.delta_read(key, path_params=path_params, query=query)
+            return {"ok": True, "write": ep.write, "data": data}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
     def _logs_payload(self, qs: dict) -> dict:
         level = (qs.get("level", ["all"])[0] or "all").lower()
         try:
@@ -145,6 +173,10 @@ class Dashboard:
                     self._json(dashboard._learning_payload())
                 elif parsed.path == "/api/decisions":
                     self._json(dashboard._decisions_payload())
+                elif parsed.path == "/api/delta":
+                    self._json(dashboard._delta_payload(qs))
+                elif parsed.path == "/api/feed":
+                    self._json(dashboard._feed_payload())
                 elif parsed.path == "/api/logs":
                     self._json(dashboard._logs_payload(qs))
                 else:
@@ -155,8 +187,23 @@ class Dashboard:
                     self.end_headers()
                     self.wfile.write(body)
 
+            def _body(self) -> dict:
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except (TypeError, ValueError):
+                    return {}
+                if length <= 0:
+                    return {}
+                try:
+                    obj = json.loads(self.rfile.read(length).decode("utf-8"))
+                    return obj if isinstance(obj, dict) else {}
+                except Exception:  # noqa: BLE001
+                    return {}
+
             def do_POST(self) -> None:  # noqa: N802
-                if self.path == "/api/start":
+                if self.path == "/api/delta/call":
+                    self._json(dashboard._delta_call(self._body()))
+                elif self.path == "/api/start":
                     dashboard.engine.set_trading(True)
                     dashboard.patch(trading=True)
                     self._json({"ok": True, "trading": True})
@@ -281,6 +328,8 @@ td.num{font-variant-numeric:tabular-nums}
   <button class="tab" data-view="exits">Exits</button>
   <button class="tab" data-view="learning">Learning</button>
   <button class="tab" data-view="decisions">Decisions</button>
+  <button class="tab" data-view="delta">Delta API</button>
+  <button class="tab" data-view="feed">Live Feed</button>
   <button class="tab" data-view="logs">Logs</button>
   <button class="tab" data-view="errors">Errors</button>
 </nav>
@@ -372,6 +421,52 @@ td.num{font-variant-numeric:tabular-nums}
     </div>
   </section>
 
+  <section id="view-delta" class="view">
+    <div class="cards" id="dlCards"></div>
+    <div class="section">
+      <div class="section-head">Wired Delta data <span class="count" id="dlDataAt"></span></div>
+      <div class="controls">
+        <button class="btn" onclick="refreshDelta()">Refresh now</button>
+        <span class="logpath">Live read endpoints auto-refresh in the background.</span>
+      </div>
+      <div id="dlSections"></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Delta API — every documented endpoint <span class="count" id="dlCount"></span></div>
+      <div class="controls">
+        <input class="input" id="dlFilter" placeholder="Filter endpoints...">
+        <select class="select" id="dlCategory"></select>
+      </div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Method</th><th>Endpoint</th><th>Auth</th><th>Category</th><th>Description</th><th></th></tr></thead>
+        <tbody id="dlBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Response <span class="count" id="dlResKey"></span></div>
+      <div class="log" id="dlResult"><div class="empty">Call an endpoint to see its response</div></div>
+    </div>
+  </section>
+
+  <section id="view-feed" class="view">
+    <div class="cards" id="fdCards"></div>
+    <div class="section">
+      <div class="section-head">WebSocket channels <span class="count" id="fdChanCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Channel</th><th>Access</th><th>Symbols</th><th class="num">Latest</th><th>Description</th></tr></thead>
+        <tbody id="fdChanBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Latest by channel <span class="count" id="fdLatestCount"></span></div>
+      <div id="fdLatest"><div class="empty">No messages yet</div></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Live stream <span class="count" id="fdRecentCount"></span></div>
+      <div class="log" id="fdRecent"><div class="empty">No messages yet</div></div>
+    </div>
+  </section>
+
   <section id="view-logs" class="view">
     <div class="section">
       <div class="section-head">Logs <span class="count" id="lgCount"></span></div>
@@ -439,6 +534,8 @@ function showView(name){
   else if(name==='exits') loadExits();
   else if(name==='learning') loadLearning();
   else if(name==='decisions') loadDecisions();
+  else if(name==='delta') loadDelta();
+  else if(name==='feed') loadFeed();
   else if(name==='logs') loadLogs('all');
   else if(name==='errors') loadLogs('error');
 }
@@ -597,7 +694,169 @@ async function loadLogs(level){
   document.getElementById(isErr?'erPath':'lgPath').textContent=d.path||'';
 }
 
+let deltaCache=null;
+let deltaFilter='';
+let deltaCategory='';
+const deltaSectionOrder=['wallet_balances','positions','orders','fills','order_history','wallet_transactions','trading_preferences','subaccounts','subaccount_transfer_history','rate_limit_quota','assets','indices','stats','products','settlement_prices'];
+
+function fmtVal(v){
+  if(v==null) return '';
+  if(typeof v==='object') return JSON.stringify(v);
+  return String(v);
+}
+function cell(s){
+  s=String(s);
+  const short=s.length>80?s.slice(0,80)+'…':s;
+  return '<span title="'+esc(s)+'">'+esc(short)+'</span>';
+}
+function renderData(data,cap){
+  cap=cap||25;
+  if(data==null) return '<div class="empty">null</div>';
+  if(typeof data==='string') return '<div class="log"><div class="logline"><span class="lm">'+esc(data.slice(0,20000))+'</span></div></div>';
+  if(Array.isArray(data)){
+    if(!data.length) return '<div class="empty">empty list</div>';
+    if(typeof data[0]!=='object'||data[0]===null) return '<div class="logline">'+esc(data.join(', '))+'</div>';
+    let cols=[...new Set(data.flatMap(o=>Object.keys(o||{})))];
+    const hidden=cols.length>14; if(hidden) cols=cols.slice(0,14);
+    const head=cols.map(c=>'<th>'+esc(c)+'</th>').join('');
+    const body=data.slice(0,cap).map(o=>'<tr>'+cols.map(c=>'<td class="reason" style="white-space:normal">'+cell(fmtVal(o?o[c]:null))+'</td>').join('')+'</tr>').join('');
+    const foot=data.length>cap?'<div class="pager">showing '+cap+' of '+data.length+(hidden?' · first 14 columns':'')+'</div>':(hidden?'<div class="pager">first 14 columns</div>':'');
+    return '<div style="overflow-x:auto"><table><thead><tr>'+head+'</tr></thead><tbody>'+body+'</tbody></table></div>'+foot;
+  }
+  if(typeof data==='object'){
+    const rows=Object.entries(data).map(([k,v])=>'<tr><td class="reason">'+esc(k)+'</td><td class="reason" style="white-space:normal">'+cell(fmtVal(v))+'</td></tr>').join('');
+    return '<table><tbody>'+rows+'</tbody></table>';
+  }
+  return '<div class="logline">'+esc(String(data))+'</div>';
+}
+
+async function loadDelta(force){
+  let d={};
+  try{ d=await (await fetch('/api/delta'+(force?'?refresh=1':''))).json(); }catch(e){ return; }
+  deltaCache=d;
+  const live=!!d.live_trading;
+  const sec=d.sections||{};
+  const cards=[`<div class="card"><div class="label">Live Trading</div><div class="val ${live?'neg':'pos'}">${live?'ENABLED':'DISABLED'}</div><div class="sub">${live?'write endpoints armed':'paper-safe'}</div></div>`];
+  const order=['wallet_balances','positions','orders','fills','order_history','wallet_transactions','subaccounts','rate_limit_quota','assets','indices','stats','products','settlement_prices','trading_preferences','subaccount_transfer_history'];
+  order.forEach(name=>{
+    const s=sec[name]||{};
+    const val=s.ok?fmtInt(s.count):'—';
+    const sub=s.ok?('ok · '+(s.count||0)+' items'):esc(s.error||'not loaded');
+    cards.push(`<div class="card"><div class="label">${esc(name)}</div><div class="val ${s.ok?'':'neg'}" style="font-size:16px">${val}</div><div class="sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(s.error||'')}">${sub}</div></div>`);
+  });
+  document.getElementById('dlCards').innerHTML=cards.join('');
+
+  document.getElementById('dlDataAt').textContent=d.at?('as of '+dt(d.at)):'';
+  const panelOrder=[...new Set([...deltaSectionOrder,...Object.keys(sec)])].filter(n=>sec[n]);
+  const panels=panelOrder.map(name=>{
+    const s=sec[name]||{};
+    const status=s.ok?'<span class="badge active">ok</span>':'<span class="badge disabled">error</span>';
+    const n=Array.isArray(s.data)?s.data.length:(s.data?1:0);
+    const head='<div class="section-head">'+esc(name)+' '+status+' <span class="count">'+(s.ok?(n+' items'):esc(s.error||''))+'</span></div>';
+    const bodyWrap=s.ok?renderData(s.data,25):'<div class="empty">'+esc(s.error||'failed')+'</div>';
+    return '<div class="section" style="margin:0 0 12px">'+head+bodyWrap+'</div>';
+  }).join('');
+  document.getElementById('dlSections').innerHTML=panels||'<div class="empty">No data loaded yet</div>';
+
+  const eps=d.endpoints||[];
+  const cats=[...new Set(eps.map(e=>e.category))].sort();
+  const catSel=document.getElementById('dlCategory');
+  catSel.innerHTML='<option value="">All categories</option>'+cats.map(c=>`<option value="${esc(c)}"${c===deltaCategory?' selected':''}>${esc(c)}</option>`).join('');
+
+  const list=eps.filter(e=>{
+    if(deltaCategory && e.category!==deltaCategory) return false;
+    if(deltaFilter){
+      const hay=(e.key+' '+e.label+' '+e.method+' '+e.path+' '+e.description).toLowerCase();
+      if(!hay.includes(deltaFilter.toLowerCase())) return false;
+    }
+    return true;
+  });
+  const rows=list.map(e=>{
+    const write=e.write;
+    const armed=live||!write;
+    const cls=write&&armed?'btn stop':'btn';
+    const label=write?(armed?'Execute':'Locked'):'Call';
+    const auth=e.signed?'<span class="rb stop">signed</span>':'<span class="rb target">public</span>';
+    const wtag=write?' <span class="rb time">write</span>':'';
+    return `<tr>
+      <td>${esc(e.method)}</td>
+      <td>${esc(e.path)}<div class="reason">${esc(e.key)}</div></td>
+      <td>${auth}${wtag}</td>
+      <td class="reason">${esc(e.category)}</td>
+      <td class="reason" style="white-space:normal;max-width:420px">${esc(e.label)} — ${esc(e.description)}</td>
+      <td><button class="${cls}" ${armed?'':'disabled'} onclick="callDelta('${esc(e.key)}')">${label}</button></td>
+    </tr>`;
+  }).join('');
+  document.getElementById('dlBody').innerHTML=rows||'<tr><td colspan="6" class="empty">No endpoints match</td></tr>';
+  document.getElementById('dlCount').textContent=list.length+' of '+eps.length+' endpoints';
+}
+
+async function callDelta(key){
+  if(!deltaCache) return;
+  const ep=(deltaCache.endpoints||[]).find(e=>e.key===key);
+  if(!ep) return;
+  const path_params={}, query={}, body={};
+  for(const p of ep.path_params){ const v=prompt(ep.label+'\npath param: '+p,''); if(v==null) return; if(v!=='') path_params[p]=v; }
+  for(const p of ep.query_params){ const v=prompt(ep.label+'\nquery param (optional): '+p,''); if(v==null) return; if(v!=='') query[p]=v; }
+  if(ep.write){
+    for(const p of ep.body_params){ const v=prompt(ep.label+'\nbody field (optional): '+p,''); if(v==null) return; if(v!=='') body[p]=v; }
+    if(!confirm('Execute LIVE '+ep.method+' '+ep.path+'?\n\nThis can place real orders or move funds.')) return;
+  }
+  let d={};
+  try{
+    d=await (await fetch('/api/delta/call',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key,path_params,query,body})})).json();
+  }catch(e){ d={ok:false,error:String(e)}; }
+  document.getElementById('dlResKey').textContent=key;
+  document.getElementById('dlResult').innerHTML=d.ok?renderData(d.data,200):'<div class="empty">'+esc(d.error||'error')+'</div>';
+  if(ep.write) loadDelta();
+}
+
+function refreshDelta(){ loadDelta(true); }
+
+async function loadFeed(){
+  let d={};
+  try{ d=await (await fetch('/api/feed')).json(); }catch(e){ return; }
+  const st=d.status||{};
+  const pub=st.public||{}, priv=st.private||{};
+  const card=(label,val,sub,cls)=>`<div class="card"><div class="label">${esc(label)}</div><div class="val ${cls||''}" style="font-size:16px">${val}</div><div class="sub">${sub||''}</div></div>`;
+  const cards=[
+    card('Feed', d.enabled?(d.running?'RUNNING':'IDLE'):'DISABLED', d.have_websockets?'websockets ready':'library missing', d.enabled?'pos':'neg'),
+    card('Public', pub.connected?'CONNECTED':'OFFLINE', (pub.messages||0)+' msgs', pub.connected?'pos':'neg'),
+    card('Private', priv.authenticated?'AUTHENTICATED':(priv.connected?'CONNECTED':'OFFLINE'), (priv.messages||0)+' msgs', priv.authenticated?'pos':'neg'),
+    card('Symbols', fmtInt((d.symbols||[]).length), esc((d.symbols||[]).slice(0,6).join(' '))),
+    card('Channels', fmtInt((d.channels||[]).length), 'documented'),
+  ];
+  document.getElementById('fdCards').innerHTML=cards.join('');
+
+  const latest=d.latest||{};
+  const chans=d.channels||[];
+  const rows=chans.map(c=>{
+    const n=(latest[c.name]||[]).length;
+    const access=c.public?'<span class="rb target">public</span>':'<span class="rb stop">private</span>';
+    const syms=c.symbols==='none'?'—':(c.symbols==='all'?'all / list':(c.symbols==='index'?'index':(c.symbols==='expiry'?'ASSET-DDMMYY':'list')));
+    return `<tr><td>${esc(c.name)}<div class="reason">${esc(c.label)}</div></td><td>${access}</td><td class="reason">${esc(syms)}</td><td class="num">${n}</td><td class="reason" style="white-space:normal;max-width:460px">${esc(c.description)}</td></tr>`;
+  }).join('');
+  document.getElementById('fdChanBody').innerHTML=rows||'<tr><td colspan="5" class="empty">No channels</td></tr>';
+  document.getElementById('fdChanCount').textContent=chans.length+' channels';
+
+  const names=Object.keys(latest);
+  const panels=names.map(name=>{
+    const msgs=latest[name]||[];
+    const head='<div class="section-head">'+esc(name)+' <span class="count">'+msgs.length+' symbols</span></div>';
+    return '<div class="section" style="margin:0 0 12px">'+head+renderData(msgs,50)+'</div>';
+  }).join('');
+  document.getElementById('fdLatest').innerHTML=panels||'<div class="empty">No messages yet — the feed fills as subscriptions arrive</div>';
+  document.getElementById('fdLatestCount').textContent=names.length+' channels';
+
+  const recent=(d.recent||[]).slice().reverse();
+  const lines=recent.map(r=>'<div class="logline"><span class="lt">'+esc((r.at||'').replace('T',' ').slice(0,19))+'</span> <span class="ll">'+esc(r.channel||'')+'</span> <span class="lg">'+esc(r.symbol||'')+'</span> <span class="lm">'+esc(JSON.stringify(r.message))+'</span></div>').join('');
+  document.getElementById('fdRecent').innerHTML=lines||'<div class="empty">No messages yet</div>';
+  document.getElementById('fdRecentCount').textContent=recent.length+' recent';
+}
+
 document.querySelectorAll('.tab').forEach(btn=>btn.addEventListener('click',()=>showView(btn.dataset.view)));
+document.getElementById('dlFilter').addEventListener('input',e=>{deltaFilter=e.target.value.trim();loadDelta();});
+document.getElementById('dlCategory').addEventListener('change',e=>{deltaCategory=e.target.value;loadDelta();});
 document.getElementById('otStrategy').addEventListener('change',e=>{tradeFilters.strategy=e.target.value;loadTrades(true);});
 document.getElementById('otReason').addEventListener('change',e=>{tradeFilters.reason=e.target.value;loadTrades(true);});
 let searchTimer;
@@ -615,6 +874,7 @@ setInterval(()=>{
   if(currentView==='exits') loadExits();
   else if(currentView==='learning') loadLearning();
   else if(currentView==='decisions') loadDecisions();
+  else if(currentView==='feed') loadFeed();
   else if(currentView==='logs') loadLogs('all');
   else if(currentView==='errors') loadLogs('error');
 },5000);

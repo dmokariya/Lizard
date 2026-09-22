@@ -5,7 +5,8 @@ reads **live market data** from Delta, runs a broad roster of common crypto stra
 **paper trades** (simulated fills at mid/last + fee + slippage), places and exits orders, and
 **learns/adapts** from the evidence it accumulates.
 
-Everything runs locally on `http://127.0.0.1:4002`. No real orders are sent.
+Everything runs locally on `http://127.0.0.1:4002`. The strategy engine never sends real
+orders; Delta's write endpoints are locked unless you explicitly enable live trading.
 
 ## What it does
 
@@ -19,6 +20,17 @@ Everything runs locally on `http://127.0.0.1:4002`. No real orders are sent.
   `disabled` (negative edge → no risk).
 - Professional local dashboard with **Start / Stop trading** buttons, live equity/PnL,
   open positions, per-strategy learning decisions, and full trade history.
+- **Full Delta API coverage**: every documented v2 REST endpoint is registered and wired in
+  (assets, indices, products, tickers, option chain, order book, public trades, stats, candles,
+  sparklines, settlement prices, orders, order history, fills, positions, wallet, subaccounts,
+  preferences, leverage, MMP, heartbeats, rate-limit quota). The **Delta API** dashboard tab
+  lists them all, shows live account data, and can call any of them on demand.
+- **Live WebSocket feed**: streams every documented Delta channel — public (`ticker`, `ob_l1`,
+  `ob_l2`, `ob_updates`, `trades`, `mark_price`, `candlesticks`, `spot_price`,
+  `spot_30mtwap_price`, `funding_rate`, `product_updates`, `system_status`) and private
+  (`margins`, `positions`, `orders`, `user_trades`, `v2/user_trades`, `portfolio_margins`,
+  `mmp_trigger`). The **Live Feed** dashboard tab shows connection health, the channel catalog,
+  latest message per channel, and a live message stream.
 
 ## Strategies
 
@@ -68,7 +80,34 @@ uv run lizard --reset        # wipe learning history
 | `--interval N` | override loop interval (seconds) |
 | `--port N` | dashboard port (default `4002`) |
 | `--no-web` | disable the dashboard |
+| `--live` | arm Delta's live write endpoints for this run (see below) |
 | `--debug` | verbose logging |
+
+## Delta API coverage
+
+Lizard implements Delta Exchange India's complete v2 REST surface (50 endpoints) as a
+self-describing registry in `lizard/delta_client.py`. The dashboard's **Delta API** tab
+enumerates every endpoint, auto-refreshes the read ones, and lets you invoke any of them.
+
+Read endpoints always work. **Write endpoints** — place/edit/cancel orders, bracket and batch
+orders, leverage, position margin, auto-topup, close-all, subaccount transfers, trading
+preferences, margin mode, MMP and heartbeats — are locked by default and only execute when live
+trading is explicitly enabled:
+
+```bash
+uv run lizard --live             # or set DELTA_LIVE_TRADING=true in .env
+```
+
+Without that flag every write call is refused with a `live_trading_disabled` error, so the
+platform stays paper-safe. Live write calls are logged as `LIVE TRADING call:` in `lizard.log`.
+
+### WebSocket feed
+
+The feed is on by default and uses `wss://public-socket.india.delta.exchange` for public
+channels and `wss://socket.india.delta.exchange` for authenticated private channels (HMAC
+`key-auth`). It reconnects automatically and degrades to REST-only if `websockets` is missing.
+Disable with `LIZARD_FEED=false`. WebSocket traffic uses `DELTA_WS_PROXY_URL` when set, otherwise
+falls back to `DELTA_PROXY_URL`.
 
 ## Configuration
 

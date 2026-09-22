@@ -16,6 +16,17 @@ class Settings:
     api_secret: str = ""
     proxy_url: str = ""
 
+    # Live trading: Delta's mutating endpoints (orders, positions, transfers,
+    # margin, MMP) are only callable when this is explicitly enabled.
+    live_trading: bool = False
+
+    # WebSocket market/account feed.
+    feed_enabled: bool = True
+    ws_public_url: str = "wss://public-socket.india.delta.exchange"
+    ws_private_url: str = "wss://socket.india.delta.exchange"
+    ws_proxy_url: str = ""  # falls back to DELTA_PROXY_URL when empty
+    feed_symbols: tuple[str, ...] = ("BTCUSD", "ETHUSD")
+
     db_path: str = str(ROOT / "lizard.db")
     log_path: str = str(ROOT / "lizard.log")
     port: int = 4002
@@ -64,7 +75,15 @@ class Settings:
 
     loop_seconds: int = 30
     universe_refresh_seconds: int = 1800
+    account_refresh_seconds: int = 300
     fetch_workers: int = 8
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def load_settings() -> Settings:
@@ -74,5 +93,10 @@ def load_settings() -> Settings:
         api_key=os.getenv("DELTA_API_KEY", ""),
         api_secret=os.getenv("DELTA_API_SECRET", ""),
         proxy_url=os.getenv("DELTA_PROXY_URL", ""),
+        live_trading=_env_bool("DELTA_LIVE_TRADING", False),
+        feed_enabled=_env_bool("LIZARD_FEED", True),
+        ws_public_url=os.getenv("DELTA_WS_PUBLIC_URL", "wss://public-socket.india.delta.exchange"),
+        ws_private_url=os.getenv("DELTA_WS_PRIVATE_URL", "wss://socket.india.delta.exchange"),
+        ws_proxy_url=os.getenv("DELTA_WS_PROXY_URL", ""),
         port=int(os.getenv("LIZARD_PORT", "4002")),
     )

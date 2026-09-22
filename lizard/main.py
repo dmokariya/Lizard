@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 import sys
 import time
@@ -36,10 +37,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--interval", type=int, default=None, help="loop interval in seconds")
     parser.add_argument("--port", type=int, default=None, help="dashboard port (default 4002)")
     parser.add_argument("--no-web", action="store_true", help="disable the local dashboard")
+    parser.add_argument("--live", action="store_true",
+                        help="arm Delta's live write endpoints (orders/positions/transfers)")
     parser.add_argument("--debug", action="store_true", help="verbose logging")
     args = parser.parse_args(argv)
 
     settings = load_settings()
+    if args.live and not settings.live_trading:
+        settings = dataclasses.replace(settings, live_trading=True)
     setup_logging(args.debug, settings.log_path)
 
     engine = Engine(settings)
@@ -59,12 +64,19 @@ def main(argv: list[str] | None = None) -> int:
     if not settings.api_key or "your" in settings.api_key.lower():
         log.warning("Delta API key not set — signed read endpoints will fail. Public data still works.")
 
+    if settings.live_trading:
+        log.warning("LIVE TRADING ENABLED — Delta write endpoints (orders/positions/transfers) are armed")
+    else:
+        log.info("live trading disabled — Delta write endpoints are locked (paper-safe)")
+
     interval = args.interval or settings.loop_seconds
     port = args.port or settings.port
     dashboard = Dashboard(port, engine)
     if not args.no_web:
         dashboard.start()
         log.info("Dashboard on http://127.0.0.1:%d (localhost only)", port)
+
+    engine.start_feed()
 
     try:
         if args.once:

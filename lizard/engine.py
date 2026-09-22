@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 
 from .config import Settings
 from .delta_client import DeltaClient
+from .delta_desk import DeltaDesk
+from .feed import DeltaFeed
 from .learning import plan
 from .market import Market
 from .paper import PaperBroker
@@ -25,6 +27,8 @@ class Engine:
             proxy_url=settings.proxy_url,
         )
         self.market = Market(self.client, settings)
+        self.desk = DeltaDesk(self.client, settings)
+        self.feed = DeltaFeed(self.client, settings)
         self.broker = PaperBroker(settings)
         self.store = Store(settings.db_path)
         self.last_pass_at: datetime | None = None
@@ -33,8 +37,12 @@ class Engine:
         self._last_tickers: dict[str, dict] = {}
 
     def close(self) -> None:
+        self.feed.stop()
         self.store.close()
         self.client.close()
+
+    def start_feed(self) -> None:
+        self.feed.start()
 
     def connection_test(self) -> dict:
         return self.client.connection_test()
@@ -96,6 +104,7 @@ class Engine:
         specs = self.market.product_specs()
         tickers = self.market.tickers_map(symbols)
         self._last_tickers = tickers
+        self.feed.set_symbols(symbols[:10])
 
         stats = self.store.strategy_stats()
         allocations = plan(list(STRATEGIES.keys()), stats, s)
@@ -139,7 +148,21 @@ class Engine:
             self._random_fill(symbols, specs, tickers, bars_by_tf, allocations)
 
         self.reconcile(tickers)
+        self.refresh_desk()
         self.last_pass_at = datetime.now(timezone.utc)
+
+    def refresh_desk(self) -> None:
+        """Pull live account/market data from every Delta read endpoint."""
+        try:
+            self.desk.refresh()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("desk refresh failed: %s", exc)
+
+    def delta_read(self, key: str, path_params: dict | None = None, query: dict | None = None):
+        return self.desk.read(key, path_params=path_params, query=query)
+
+    def delta_write(self, key: str, path_params: dict | None = None, query: dict | None = None, body: dict | None = None):
+        return self.desk.write(key, path_params=path_params, query=query, body=body)
 
     def _open(self, sym: str, name: str, sig, ticker: dict | None, cv: float, weight: float) -> bool:
         s = self.s
@@ -279,4 +302,6 @@ class Engine:
             "strategies": strategies,
             "universe": self.market.symbols(),
             "last_pass_at": self.last_pass_at.isoformat() if self.last_pass_at else None,
+            "delta": self.desk.summary(),
+            "feed": self.feed.summary(),
         }
