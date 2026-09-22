@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+lizard.db
+*.db
+*.log
+*.pid
+.DS_Store

@@ -1,0 +1,624 @@
+from __future__ import annotations
+
+import json
+import re
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from .engine import Engine
+
+_LOG_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})\s+(\w+)\s+(\S+)\s+(.*)$")
+_LEVEL_FILTERS = {
+    "error": {"ERROR", "CRITICAL"},
+    "warning": {"WARNING", "ERROR", "CRITICAL"},
+    "info": {"INFO", "WARNING", "ERROR", "CRITICAL"},
+}
+
+
+def _tail_lines(path: str, max_bytes: int = 262144) -> list[str]:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    return data.splitlines()
+
+
+def _read_logs(path: str, level: str = "all", limit: int = 500) -> list[dict]:
+    entries: list[dict] = []
+    for line in _tail_lines(path):
+        m = _LOG_RE.match(line)
+        if m:
+            entries.append({
+                "time": m.group(1),
+                "level": m.group(2),
+                "logger": m.group(3),
+                "message": m.group(4),
+            })
+        elif entries:
+            entries[-1]["message"] += "\n" + line
+        else:
+            entries.append({"time": "", "level": "", "logger": "", "message": line})
+    want = _LEVEL_FILTERS.get((level or "all").lower())
+    if want:
+        entries = [e for e in entries if e["level"].upper() in want]
+    return entries[-limit:]
+
+
+class Dashboard:
+    def __init__(self, port: int, engine: Engine) -> None:
+        self.port = port
+        self.engine = engine
+        self._snapshot: dict = {}
+        self._lock = threading.Lock()
+        self._server: ThreadingHTTPServer | None = None
+
+    def update(self, snapshot: dict) -> None:
+        with self._lock:
+            self._snapshot = snapshot
+
+    def _get(self) -> dict:
+        with self._lock:
+            return self._snapshot
+
+    def patch(self, **kwargs) -> None:
+        with self._lock:
+            self._snapshot = {**self._snapshot, **kwargs}
+
+    @property
+    def log_path(self) -> str:
+        return getattr(self.engine.s, "log_path", "")
+
+    def _trades_payload(self, qs: dict) -> dict:
+        def _int(name: str, default: int) -> int:
+            try:
+                return max(0, int(qs.get(name, [default])[0]))
+            except (TypeError, ValueError):
+                return default
+
+        limit = min(_int("limit", 100), 1000) or 100
+        offset = _int("offset", 0)
+        strategy = (qs.get("strategy", [""])[0] or "").strip() or None
+        reason = (qs.get("reason", [""])[0] or "").strip() or None
+        query = (qs.get("q", [""])[0] or "").strip() or None
+        store = self.engine.store
+        return {
+            "total": store.count_trades(strategy, reason, query),
+            "limit": limit,
+            "offset": offset,
+            "strategies": store.distinct("strategy"),
+            "reasons": store.distinct("reason"),
+            "trades": store.list_trades(limit, offset, strategy, reason, query),
+        }
+
+    def _exits_payload(self) -> dict:
+        return {
+            "summary": self.engine.store.exit_summary(),
+            "trades": self.engine.store.list_trades(limit=500),
+        }
+
+    def _learning_payload(self) -> dict:
+        strategies = [s for s in self.engine.strategy_view() if s["state"] == "learning"]
+        return {"min_sample_size": self.engine.s.min_sample_size, "strategies": strategies}
+
+    def _decisions_payload(self) -> dict:
+        return {"strategies": self.engine.strategy_view()}
+
+    def _logs_payload(self, qs: dict) -> dict:
+        level = (qs.get("level", ["all"])[0] or "all").lower()
+        try:
+            limit = max(1, min(int(qs.get("limit", [500])[0]), 5000))
+        except (TypeError, ValueError):
+            limit = 500
+        return {
+            "level": level,
+            "path": self.log_path,
+            "entries": _read_logs(self.log_path, level, limit),
+        }
+
+    def start(self) -> None:
+        dashboard = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _json(self, obj, status: int = 200) -> None:
+                body = json.dumps(obj).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                qs = parse_qs(parsed.query)
+                if parsed.path == "/api/snapshot":
+                    self._json(dashboard._get())
+                elif parsed.path == "/api/trades":
+                    self._json(dashboard._trades_payload(qs))
+                elif parsed.path == "/api/exits":
+                    self._json(dashboard._exits_payload())
+                elif parsed.path == "/api/learning":
+                    self._json(dashboard._learning_payload())
+                elif parsed.path == "/api/decisions":
+                    self._json(dashboard._decisions_payload())
+                elif parsed.path == "/api/logs":
+                    self._json(dashboard._logs_payload(qs))
+                else:
+                    body = _PAGE.encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.path == "/api/start":
+                    dashboard.engine.set_trading(True)
+                    dashboard.patch(trading=True)
+                    self._json({"ok": True, "trading": True})
+                elif self.path == "/api/stop":
+                    dashboard.engine.set_trading(False)
+                    dashboard.patch(trading=False)
+                    self._json({"ok": True, "trading": False})
+                elif self.path == "/api/reset":
+                    dashboard.engine.request_reset()
+                    self._json({"ok": True, "reset": True})
+                else:
+                    self._json({"ok": False, "error": "not found"}, 404)
+
+            def log_message(self, *args) -> None:  # noqa: A003
+                return
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server = None
+
+
+_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lizard — Crypto Trading Terminal</title>
+<style>
+:root{
+  --bg:#0a0e14; --panel:#11161f; --panel2:#0d121b; --border:#1f2937; --border2:#2a3542;
+  --text:#e6edf3; --muted:#8b98a9; --accent:#3b82f6; --green:#34d399; --red:#f87171;
+  --amber:#fbbf24; --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:var(--mono);font-size:14px}
+a{color:var(--accent)}
+.topbar{display:flex;align-items:center;gap:16px;padding:14px 22px;border-bottom:1px solid var(--border);background:linear-gradient(180deg,#0d121b,#0a0e14);position:sticky;top:0;z-index:10}
+.logo{display:flex;align-items:center;gap:9px;font-size:17px;font-weight:700;letter-spacing:.3px}
+.logo .dot{width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent)}
+.status{margin-left:auto;display:flex;align-items:center;gap:12px}
+.pill{display:inline-flex;align-items:center;gap:7px;padding:5px 12px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--border2)}
+.pill .led{width:8px;height:8px;border-radius:50%}
+.pill.running{color:var(--green);border-color:#123b2b}.pill.running .led{background:var(--green);box-shadow:0 0 8px var(--green)}
+.pill.stopped{color:var(--red);border-color:#3b1212}.pill.stopped .led{background:var(--red);box-shadow:0 0 8px var(--red)}
+.btn{padding:8px 16px;border-radius:8px;border:1px solid var(--border2);background:var(--panel);color:var(--text);cursor:pointer;font-family:var(--mono);font-size:13px;font-weight:600}
+.btn:hover{border-color:var(--accent)}
+.btn.start{background:#0f2f22;border-color:#123b2b;color:var(--green)}
+.btn.start:hover{background:#123a2a}
+.btn.stop{background:#331015;border-color:#4b1a1a;color:var(--red)}
+.btn.stop:hover{background:#401318}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.tabs{display:flex;gap:6px;padding:10px 22px;border-bottom:1px solid var(--border);background:var(--panel2);flex-wrap:wrap}
+.tab{padding:7px 14px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--muted);cursor:pointer;font-family:var(--mono);font-size:13px;font-weight:600}
+.tab:hover{color:var(--text);border-color:var(--border2)}
+.tab.active{background:var(--panel);border-color:var(--border2);color:var(--text)}
+.wrap{padding:22px;max-width:1400px;margin:0 auto}
+.view{display:none}
+.view.active{display:block}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:22px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
+.card .label{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.5px;margin-bottom:7px}
+.card .val{font-size:22px;font-weight:700}
+.card .sub{color:var(--muted);font-size:11px;margin-top:4px}
+.pos{color:var(--green)} .neg{color:var(--red)}
+.section{background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:18px;overflow:hidden}
+.section-head{display:flex;align-items:center;gap:10px;padding:13px 18px;border-bottom:1px solid var(--border);font-weight:700;font-size:13px;letter-spacing:.3px}
+.section-head .count{margin-left:auto;color:var(--muted);font-weight:500;font-size:12px}
+table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:9px 14px;border-bottom:1px solid var(--border);font-size:13px;white-space:nowrap}
+th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.5px;background:var(--panel2)}
+tbody tr:hover{background:#141b26}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+td.num{font-variant-numeric:tabular-nums}
+.side-l{color:var(--green)} .side-s{color:var(--red)}
+.badge{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700}
+.badge.learning{background:#1e3a5f;color:#7ab8ff}
+.badge.active{background:#0f3a24;color:#4ade80}
+.badge.disabled{background:#3a1518;color:#f87171}
+.rb{display:inline-block;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:700}
+.rb.stop{background:#3a1518;color:#f87171}
+.rb.target{background:#0f3a24;color:#4ade80}
+.rb.time{background:#3a2f10;color:#fbbf24}
+.rb.other{background:#1b2430;color:#8b98a9}
+.reason{color:var(--muted);font-size:12px}
+.empty{color:var(--muted);text-align:center;padding:26px}
+.bar{height:6px;border-radius:3px;background:#1b2430;overflow:hidden;min-width:70px}
+.bar>div{height:100%}
+.controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:14px 18px;border-bottom:1px solid var(--border)}
+.select,.input{background:var(--panel2);border:1px solid var(--border2);color:var(--text);border-radius:8px;padding:8px 10px;font-family:var(--mono);font-size:13px}
+.input{min-width:220px}
+.pager{display:flex;gap:10px;align-items:center;justify-content:flex-end;padding:12px 18px;color:var(--muted);font-size:12px}
+.log{font-size:12px;max-height:70vh;overflow:auto;background:#070a0f}
+.logline{padding:5px 14px;border-bottom:1px solid #10151d;white-space:pre-wrap;word-break:break-word;line-height:1.5}
+.logline .lt{color:var(--muted)}
+.logline .ll{font-weight:700;color:var(--muted)}
+.logline.INFO .ll{color:var(--accent)}
+.logline.WARNING .ll{color:var(--amber)}
+.logline.ERROR .ll,.logline.CRITICAL .ll{color:var(--red)}
+.logline .lg{color:#5b6b7d}
+.logline .lm{color:var(--text)}
+.logpath{color:var(--muted);font-size:11px}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="logo"><span class="dot"></span>LIZARD</div>
+  <span class="pill stopped" id="statusPill"><span class="led"></span><span id="statusText">—</span></span>
+  <div class="status">
+    <button class="btn start" id="btnStart" onclick="control('start')">&#9654; Start Trading</button>
+    <button class="btn stop" id="btnStop" onclick="control('stop')">&#9632; Stop Trading</button>
+    <button class="btn" id="btnReset" onclick="control('reset')">Reset</button>
+  </div>
+</div>
+
+<nav class="tabs">
+  <button class="tab active" data-view="overview">Overview</button>
+  <button class="tab" data-view="oldtrades">Old Trades</button>
+  <button class="tab" data-view="exits">Exits</button>
+  <button class="tab" data-view="learning">Learning</button>
+  <button class="tab" data-view="decisions">Decisions</button>
+  <button class="tab" data-view="logs">Logs</button>
+  <button class="tab" data-view="errors">Errors</button>
+</nav>
+
+<div class="wrap">
+  <section id="view-overview" class="view active">
+    <div class="cards">
+      <div class="card"><div class="label">Total Equity</div><div class="val" id="c_equity">—</div><div class="sub" id="c_equitySub">—</div></div>
+      <div class="card"><div class="label">Realized PnL</div><div class="val" id="c_realized">—</div><div class="sub">closed trades</div></div>
+      <div class="card"><div class="label">Unrealized PnL</div><div class="val" id="c_unrealized">—</div><div class="sub" id="c_openSub">—</div></div>
+      <div class="card"><div class="label">Open Positions</div><div class="val" id="c_open">—</div><div class="sub">of universe</div></div>
+      <div class="card"><div class="label">Total Trades</div><div class="val" id="c_trades">—</div><div class="sub" id="c_winrate">—</div></div>
+      <div class="card"><div class="label">Net PnL (all)</div><div class="val" id="c_totalpnl">—</div><div class="sub" id="c_avg">—</div></div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">Open Positions <span class="count" id="posCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Symbol</th><th>Strategy</th><th>Side</th><th>Qty</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">Stop</th><th class="num">Target</th><th class="num">UPL</th><th>Reason</th></tr></thead>
+        <tbody id="posBody"></tbody>
+      </table></div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">Strategies &amp; Learning Decisions <span class="count" id="stratCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Strategy</th><th>State</th><th>Weight</th><th class="num">Trades</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th>Decision</th></tr></thead>
+        <tbody id="stratBody"></tbody>
+      </table></div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">Recent Trade History <span class="count" id="tradeCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Closed</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">PnL</th><th>Reason</th></tr></thead>
+        <tbody id="tradeBody"></tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section id="view-oldtrades" class="view">
+    <div class="section">
+      <div class="section-head">Old Trades — full closed-trade history <span class="count" id="otCount"></span></div>
+      <div class="controls">
+        <select class="select" id="otStrategy"></select>
+        <select class="select" id="otReason"></select>
+        <input class="input" id="otSearch" placeholder="Search symbol / strategy / reason">
+      </div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Closed</th><th>Opened</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">PnL</th><th>Reason</th></tr></thead>
+        <tbody id="otBody"></tbody>
+      </table></div>
+      <div class="pager">
+        <button class="btn" id="otPrev">&#8592; Prev</button>
+        <span id="otPage"></span>
+        <button class="btn" id="otNext">Next &#8594;</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="view-exits" class="view">
+    <div class="cards" id="exSummary"></div>
+    <div class="section">
+      <div class="section-head">Exit Events <span class="count" id="exCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Closed</th><th>Symbol</th><th>Strategy</th><th>Side</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">PnL</th><th class="num">Held</th><th>Exit</th></tr></thead>
+        <tbody id="exBody"></tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section id="view-learning" class="view">
+    <div class="section">
+      <div class="section-head">Learning — strategies accumulating evidence <span class="count" id="lnCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Strategy</th><th>State</th><th>Progress</th><th class="num">Trades</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Gross PnL</th><th>Decision</th></tr></thead>
+        <tbody id="lnBody"></tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section id="view-decisions" class="view">
+    <div class="section">
+      <div class="section-head">Decisions — allocation per strategy <span class="count" id="dcCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Strategy</th><th>State</th><th>Weight</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th>Decision</th></tr></thead>
+        <tbody id="dcBody"></tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section id="view-logs" class="view">
+    <div class="section">
+      <div class="section-head">Logs <span class="count" id="lgCount"></span></div>
+      <div class="controls"><span class="logpath" id="lgPath"></span></div>
+      <div class="log" id="lgBody"></div>
+    </div>
+  </section>
+
+  <section id="view-errors" class="view">
+    <div class="section">
+      <div class="section-head">Errors <span class="count" id="erCount"></span></div>
+      <div class="controls"><span class="logpath" id="erPath"></span></div>
+      <div class="log" id="erBody"></div>
+    </div>
+  </section>
+</div>
+
+<script>
+const fmt = (n) => (n==null||isNaN(n)) ? '—' : Number(n).toLocaleString('en-US',{maximumFractionDigits:2});
+const fmtInt = (n) => (n==null||isNaN(n)) ? '—' : Number(n).toLocaleString('en-US');
+const pnl = (n) => n==null?'—':(n>=0?'+':'')+Number(n).toLocaleString('en-US',{maximumFractionDigits:2});
+const cls = (n) => n>0?'pos':(n<0?'neg':'');
+const esc = (s) => String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const dt = (s) => s ? String(s).replace('T',' ').slice(0,19) : '—';
+const dur = (sec) => {
+  if(sec==null||isNaN(sec)) return '—';
+  sec=Math.round(sec);
+  const h=Math.floor(sec/3600), m=Math.floor((sec%3600)/60), s=sec%60;
+  if(h) return h+'h '+m+'m';
+  if(m) return m+'m '+s+'s';
+  return s+'s';
+};
+const reasonBadge = (r) => {
+  const k = (r==='stop'||r==='target'||r==='time') ? r : 'other';
+  return '<span class="rb '+k+'">'+esc(r||'—')+'</span>';
+};
+
+let currentView='overview';
+let tradeOffset=0;
+const tradeLimit=100;
+const tradeFilters={strategy:'',reason:'',q:''};
+let tradeTotal=0;
+
+function setRunning(r){
+  const pill=document.getElementById('statusPill');
+  pill.className='pill '+(r?'running':'stopped');
+  document.getElementById('statusText').textContent = r?'RUNNING':'STOPPED';
+  document.getElementById('btnStart').disabled = r;
+  document.getElementById('btnStop').disabled = !r;
+}
+
+async function control(action){
+  if(action==='reset' && !confirm('Reset learning history and paper account?')) return;
+  await fetch('/api/'+action,{method:'POST'});
+  if(action==='start') setRunning(true);
+  else if(action==='stop') setRunning(false);
+  else poll();
+}
+
+function showView(name){
+  currentView=name;
+  document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active', b.dataset.view===name));
+  document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active', v.id==='view-'+name));
+  if(name==='oldtrades') loadTrades(true);
+  else if(name==='exits') loadExits();
+  else if(name==='learning') loadLearning();
+  else if(name==='decisions') loadDecisions();
+  else if(name==='logs') loadLogs('all');
+  else if(name==='errors') loadLogs('error');
+}
+
+async function poll(){
+  let d={};
+  try{ const r=await fetch('/api/snapshot'); d=await r.json(); }catch(e){ return; }
+  setRunning(!!d.trading);
+  if(currentView==='overview') renderOverview(d);
+}
+
+function renderOverview(d){
+  document.getElementById('c_equity').textContent='$'+fmt(d.total_equity);
+  document.getElementById('c_equitySub').textContent='base $'+fmt(d.equity);
+  document.getElementById('c_realized').textContent='$'+pnl(d.realized);
+  document.getElementById('c_realized').className='val '+cls(d.realized);
+  document.getElementById('c_unrealized').textContent='$'+pnl(d.unrealized);
+  document.getElementById('c_unrealized').className='val '+cls(d.unrealized);
+  document.getElementById('c_open').textContent=d.open_positions;
+  document.getElementById('c_openSub').textContent=(d.universe||[]).length+' symbols';
+  document.getElementById('c_trades').textContent=d.total_trades;
+  document.getElementById('c_winrate').textContent='win rate '+(d.total_win_rate*100).toFixed(1)+'%';
+  document.getElementById('c_totalpnl').textContent='$'+pnl(d.total_pnl);
+  document.getElementById('c_totalpnl').className='val '+cls(d.total_pnl);
+  document.getElementById('c_avg').textContent='avg '+(d.total_trades?'$'+pnl(d.total_pnl/d.total_trades):'—');
+
+  const ps=(d.positions||[]).map(p=>`<tr>
+    <td>${esc(p.symbol)}</td><td>${esc(p.strategy)}</td>
+    <td class="${p.side==='long'?'side-l':'side-s'}">${esc(p.side)}</td>
+    <td class="num">${fmtInt(p.qty)}</td><td class="num">${fmt(p.entry)}</td><td class="num">${fmt(p.mark)}</td>
+    <td class="num">${fmt(p.stop)}</td><td class="num">${fmt(p.target)}</td>
+    <td class="num ${cls(p.upl)}">${pnl(p.upl)}</td><td class="reason">${esc(p.reason)}</td></tr>`).join('');
+  document.getElementById('posBody').innerHTML=ps||'<tr><td colspan="10" class="empty">No open positions</td></tr>';
+  document.getElementById('posCount').textContent=(d.positions||[]).length+' open';
+
+  const ss=(d.strategies||[]).map(s=>`<tr>
+    <td>${esc(s.name)}</td>
+    <td><span class="badge ${s.state}">${s.state}</span></td>
+    <td>${s.weight}</td><td class="num">${s.trades}</td><td class="num">${s.wins}</td>
+    <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
+    <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
+    <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
+    <td class="reason">${esc(s.reason)}</td></tr>`).join('');
+  document.getElementById('stratBody').innerHTML=ss;
+  document.getElementById('stratCount').textContent=(d.strategies||[]).length+' strategies';
+
+  const ts=(d.trades||[]).map(t=>`<tr>
+    <td class="reason">${dt(t.closed_at)}</td>
+    <td>${esc(t.strategy)}</td><td>${esc(t.symbol)}</td>
+    <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
+    <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td>
+    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td><td>${reasonBadge(t.reason)}</td></tr>`).join('');
+  document.getElementById('tradeBody').innerHTML=ts||'<tr><td colspan="9" class="empty">No closed trades yet</td></tr>';
+  document.getElementById('tradeCount').textContent=(d.trades||[]).length+' recent';
+}
+
+function fillSelect(id, items, selected, placeholder){
+  const el=document.getElementById(id);
+  if(!el) return;
+  const cur=selected||'';
+  el.innerHTML='<option value="">'+esc(placeholder)+'</option>'+items.map(v=>`<option value="${esc(v)}"${v===cur?' selected':''}>${esc(v)}</option>`).join('');
+}
+
+async function loadTrades(reset){
+  if(reset) tradeOffset=0;
+  const p=new URLSearchParams({limit:tradeLimit,offset:tradeOffset});
+  if(tradeFilters.strategy) p.set('strategy',tradeFilters.strategy);
+  if(tradeFilters.reason) p.set('reason',tradeFilters.reason);
+  if(tradeFilters.q) p.set('q',tradeFilters.q);
+  let d={};
+  try{ d=await (await fetch('/api/trades?'+p.toString())).json(); }catch(e){ return; }
+  tradeTotal=d.total||0;
+  fillSelect('otStrategy', d.strategies||[], tradeFilters.strategy, 'All strategies');
+  fillSelect('otReason', d.reasons||[], tradeFilters.reason, 'All exits');
+  const rows=(d.trades||[]).map(t=>`<tr>
+    <td class="reason">${dt(t.closed_at)}</td>
+    <td class="reason">${dt(t.opened_at)}</td>
+    <td>${esc(t.strategy)}</td><td>${esc(t.symbol)}</td>
+    <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
+    <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td>
+    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td><td>${reasonBadge(t.reason)}</td></tr>`).join('');
+  document.getElementById('otBody').innerHTML=rows||'<tr><td colspan="10" class="empty">No trades match</td></tr>';
+  document.getElementById('otCount').textContent=tradeTotal+' trades';
+  const from=tradeTotal?tradeOffset+1:0, to=Math.min(tradeOffset+tradeLimit,tradeTotal);
+  document.getElementById('otPage').textContent=from+'–'+to+' of '+tradeTotal;
+  document.getElementById('otPrev').disabled=tradeOffset<=0;
+  document.getElementById('otNext').disabled=to>=tradeTotal;
+}
+
+async function loadExits(){
+  let d={};
+  try{ d=await (await fetch('/api/exits')).json(); }catch(e){ return; }
+  const cards=(d.summary||[]).map(s=>`<div class="card">
+    <div class="label">${esc(s.reason)} exit</div>
+    <div class="val ${cls(s.pnl)}">${pnl(s.pnl)}</div>
+    <div class="sub">${s.trades} trades · ${(s.win_rate*100).toFixed(0)}% win · avg ${pnl(s.avg_pnl)}</div>
+    <div class="sub">avg hold ${dur(s.avg_holding_seconds)}</div></div>`).join('');
+  document.getElementById('exSummary').innerHTML=cards||'<div class="empty" style="grid-column:1/-1">No exits yet</div>';
+  const rows=(d.trades||[]).map(t=>`<tr>
+    <td class="reason">${dt(t.closed_at)}</td>
+    <td>${esc(t.symbol)}</td><td>${esc(t.strategy)}</td>
+    <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
+    <td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td>
+    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>
+    <td class="num reason">${dur(t.holding_seconds)}</td>
+    <td>${reasonBadge(t.reason)}</td></tr>`).join('');
+  document.getElementById('exBody').innerHTML=rows||'<tr><td colspan="9" class="empty">No exit events yet</td></tr>';
+  document.getElementById('exCount').textContent=(d.trades||[]).length+' exits';
+}
+
+async function loadLearning(){
+  let d={};
+  try{ d=await (await fetch('/api/learning')).json(); }catch(e){ return; }
+  const list=d.strategies||[];
+  const rows=list.map(s=>{
+    const need=s.min_sample_size||1;
+    const pct=Math.min(100,(s.trades/need)*100);
+    return `<tr>
+      <td>${esc(s.name)}</td>
+      <td><span class="badge ${s.state}">${s.state}</span></td>
+      <td style="min-width:170px"><div class="bar"><div style="width:${pct}%;background:var(--amber)"></div></div></td>
+      <td class="num">${s.trades}/${need}</td>
+      <td class="num">${s.wins}</td>
+      <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
+      <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
+      <td class="reason">${esc(s.reason)}</td></tr>`;
+  }).join('');
+  document.getElementById('lnBody').innerHTML=rows||'<tr><td colspan="8" class="empty">No strategies are learning right now</td></tr>';
+  document.getElementById('lnCount').textContent=list.length+' learning';
+}
+
+async function loadDecisions(){
+  let d={};
+  try{ d=await (await fetch('/api/decisions')).json(); }catch(e){ return; }
+  const list=d.strategies||[];
+  const rows=list.map(s=>`<tr>
+    <td>${esc(s.name)}</td>
+    <td><span class="badge ${s.state}">${s.state}</span></td>
+    <td>${s.weight}</td><td class="num">${s.trades}</td>
+    <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
+    <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
+    <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
+    <td class="reason">${esc(s.reason)}</td></tr>`).join('');
+  document.getElementById('dcBody').innerHTML=rows||'<tr><td colspan="9" class="empty">No strategies</td></tr>';
+  document.getElementById('dcCount').textContent=list.length+' decisions';
+}
+
+async function loadLogs(level){
+  const isErr=level==='error';
+  let d={};
+  try{ d=await (await fetch('/api/logs?level='+level+'&limit=500')).json(); }catch(e){ return; }
+  const entries=d.entries||[];
+  const rows=entries.map(e=>`<div class="logline ${esc(e.level)}"><span class="lt">${esc(e.time)}</span> <span class="ll">${esc(e.level)}</span> <span class="lg">${esc(e.logger)}</span> <span class="lm">${esc(e.message)}</span></div>`).join('');
+  document.getElementById(isErr?'erBody':'lgBody').innerHTML=rows||'<div class="empty">'+(isErr?'No errors logged':'No log entries')+'</div>';
+  document.getElementById(isErr?'erCount':'lgCount').textContent=entries.length+' entries';
+  document.getElementById(isErr?'erPath':'lgPath').textContent=d.path||'';
+}
+
+document.querySelectorAll('.tab').forEach(btn=>btn.addEventListener('click',()=>showView(btn.dataset.view)));
+document.getElementById('otStrategy').addEventListener('change',e=>{tradeFilters.strategy=e.target.value;loadTrades(true);});
+document.getElementById('otReason').addEventListener('change',e=>{tradeFilters.reason=e.target.value;loadTrades(true);});
+let searchTimer;
+document.getElementById('otSearch').addEventListener('input',e=>{
+  clearTimeout(searchTimer);
+  const v=e.target.value.trim();
+  searchTimer=setTimeout(()=>{tradeFilters.q=v;loadTrades(true);},300);
+});
+document.getElementById('otPrev').addEventListener('click',()=>{tradeOffset=Math.max(0,tradeOffset-tradeLimit);loadTrades();});
+document.getElementById('otNext').addEventListener('click',()=>{tradeOffset+=tradeLimit;loadTrades();});
+
+poll();
+setInterval(poll,3000);
+setInterval(()=>{
+  if(currentView==='exits') loadExits();
+  else if(currentView==='learning') loadLearning();
+  else if(currentView==='decisions') loadDecisions();
+  else if(currentView==='logs') loadLogs('all');
+  else if(currentView==='errors') loadLogs('error');
+},5000);
+</script>
+</body>
+</html>
+"""

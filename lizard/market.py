@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+
+from .config import Settings
+from .delta_client import DeltaClient
+
+log = logging.getLogger(__name__)
+
+
+def _f(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+class Market:
+    """Delta market-data facade: liquid-universe discovery, candles, tickers."""
+
+    def __init__(self, client: DeltaClient, settings: Settings) -> None:
+        self.client = client
+        self.settings = settings
+        self._universe: list[dict] = []
+        self._universe_at: datetime | None = None
+
+    def refresh_universe(self, force: bool = False) -> list[dict]:
+        now = datetime.now(timezone.utc)
+        if (
+            not force
+            and self._universe
+            and self._universe_at is not None
+            and (now - self._universe_at).total_seconds() < self.settings.universe_refresh_seconds
+        ):
+            return self._universe
+
+        tickers = self.client.tickers()
+        rows: list[dict] = []
+        for t in tickers:
+            if t.get("contract_type") not in self.settings.contract_types:
+                continue
+            if t.get("product_trading_status") != "operational":
+                continue
+            symbol = t.get("symbol") or ""
+            turnover = _f(t.get("turnover_usd"))
+            if turnover < self.settings.min_turnover_usd:
+                continue
+            rows.append({
+                "symbol": symbol,
+                "product_id": t.get("product_id"),
+                "contract_value": _f(t.get("contract_value")) or 1.0,
+                "tick_size": _f(t.get("tick_size")) or 0.0,
+                "leverage": t.get("leverage"),
+                "turnover_usd": turnover,
+                "volume": _f(t.get("volume")),
+            })
+
+        rows.sort(key=lambda r: r["turnover_usd"], reverse=True)
+        self._universe = rows[: self.settings.universe_size]
+        self._universe_at = now
+        log.info("universe refreshed: %d symbols", len(self._universe))
+        return self._universe
+
+    def symbols(self) -> list[str]:
+        return [u["symbol"] for u in self._universe]
+
+    def product_specs(self) -> dict[str, dict]:
+        return {u["symbol"]: u for u in self._universe}
+
+    def tickers_map(self, symbols: list[str] | None = None) -> dict[str, dict]:
+        tickers = self.client.tickers()
+        out: dict[str, dict] = {}
+        want = set(symbols) if symbols else None
+        for t in tickers:
+            sym = t.get("symbol")
+            if not sym or (want is not None and sym not in want):
+                continue
+            q = t.get("quotes") or {}
+            out[sym] = {
+                "last": _f(t.get("close")),
+                "mark": _f(t.get("mark_price")),
+                "spot": _f(t.get("spot_price")),
+                "best_bid": _f(q.get("best_bid")),
+                "best_ask": _f(q.get("best_ask")),
+                "bid_size": _f(q.get("bid_size")),
+                "ask_size": _f(q.get("ask_size")),
+                "funding_rate": _f(t.get("funding_rate")),
+                "turnover_usd": _f(t.get("turnover_usd")),
+                "volume": _f(t.get("volume")),
+            }
+        return out
+
+    def candles(self, symbols: list[str], resolution: str, limit: int) -> dict[str, list[dict]]:
+        out: dict[str, list[dict]] = {}
+
+        def fetch(sym: str) -> tuple[str, list[dict]]:
+            try:
+                bars = self.client.candles(sym, resolution=resolution)
+                return sym, bars[-limit:] if bars else []
+            except Exception as exc:  # noqa: BLE001
+                log.warning("candles %s %s failed: %s", sym, resolution, exc)
+                return sym, []
+
+        workers = max(1, self.settings.fetch_workers)
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(fetch, sym): sym for sym in symbols}
+            for fut in as_completed(futures):
+                sym, bars = fut.result()
+                out[sym] = bars
+        return out

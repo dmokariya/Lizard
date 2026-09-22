@@ -1,0 +1,312 @@
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+
+import numpy as np
+
+from . import indicators as ind
+from .config import Settings
+
+
+@dataclass
+class Signal:
+    strategy: str
+    symbol: str
+    side: str  # "long" | "short"
+    entry_price: float
+    stop_price: float
+    target_price: float
+    reason: str
+
+
+def _arrays(bars: list[dict]) -> dict[str, np.ndarray]:
+    n = len(bars)
+    open_ = np.array([b["open"] for b in bars], dtype=float)
+    high = np.array([b["high"] for b in bars], dtype=float)
+    low = np.array([b["low"] for b in bars], dtype=float)
+    close = np.array([b["close"] for b in bars], dtype=float)
+    volume = np.array([b.get("volume", 0.0) for b in bars], dtype=float)
+    return {"n": n, "open": open_, "high": high, "low": low, "close": close, "volume": volume}
+
+
+class BaseStrategy:
+    name = "base"
+    baseline = False
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+        raise NotImplementedError
+
+    def _sig(self, symbol: str, side: str, entry: float, stop: float, rr: float, reason: str) -> Signal:
+        dist = abs(entry - stop)
+        target = entry + rr * dist if side == "long" else entry - rr * dist
+        return Signal(self.name, symbol, side, entry, stop, target, reason)
+
+    def _atr_stop(self, side: str, entry: float, atr_val: float, mult: float) -> float:
+        return entry - mult * atr_val if side == "long" else entry + mult * atr_val
+
+
+class MomentumRider(BaseStrategy):
+    """Trend following: price above trend MA and fast MA above slow MA."""
+
+    name = "MomentumRider"
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+        a = _arrays(bars)
+        if a["n"] < settings.trend_ma + 2:
+            return []
+        close = a["close"]
+        ema_fast = ind.ema(close, settings.fast_ma)
+        ema_slow = ind.ema(close, settings.slow_ma)
+        ema_trend = ind.ema(close, settings.trend_ma)
+        atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+        entry = float(close[-1])
+        i = -1
+        if not np.isnan(ema_trend[i]) and not np.isnan(atr_[i]) and atr_[i] > 0:
+            if close[i] > ema_trend[i] and ema_fast[i] > ema_slow[i]:
+                stop = self._atr_stop("long", entry, float(atr_[i]), settings.atr_stop_mult)
+                return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "uptrend momentum")]
+            if close[i] < ema_trend[i] and ema_fast[i] < ema_slow[i]:
+                stop = self._atr_stop("short", entry, float(atr_[i]), settings.atr_stop_mult)
+                return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "downtrend momentum")]
+        return []
+
+
+class GoldenCross(BaseStrategy):
+    """Fast/slow EMA crossover."""
+
+    name = "GoldenCross"
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+        a = _arrays(bars)
+        if a["n"] < settings.slow_ma + 2:
+            return []
+        close = a["close"]
+        ema_fast = ind.ema(close, settings.fast_ma)
+        ema_slow = ind.ema(close, settings.slow_ma)
+        atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+        if np.isnan(ema_fast[-1]) or np.isnan(ema_fast[-2]) or np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        entry = float(close[-1])
+        if ema_fast[-2] <= ema_slow[-2] and ema_fast[-1] > ema_slow[-1]:
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "golden cross")]
+        if ema_fast[-2] >= ema_slow[-2] and ema_fast[-1] < ema_slow[-1]:
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "death cross")]
+        return []
+
+
+class BreakoutBlitz(BaseStrategy):
+    """Breakout of N-period high/low."""
+
+    name = "BreakoutBlitz"
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+        a = _arrays(bars)
+        lb = settings.breakout_lookback
+        if a["n"] < lb + 2:
+            return []
+        close = a["close"]
+        atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+        prior_high = float(np.max(a["high"][-lb - 1 : -1]))
+        prior_low = float(np.min(a["low"][-lb - 1 : -1]))
+        entry = float(close[-1])
+        if np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        if entry > prior_high:
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "long", entry, stop, settings.reward_risk, f"{lb}-bar breakout")]
+        if entry < prior_low:
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "short", entry, stop, settings.reward_risk, f"{lb}-bar breakdown")]
+        return []
+
+
+class ReversionReaper(BaseStrategy):
+    """Z-score mean reversion."""
+
+    name = "ReversionReaper"
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+        a = _arrays(bars)
+        if a["n"] < settings.zscore_period + 2:
+            return []
+        close = a["close"]
+        z = ind.zscore(close, settings.zscore_period)
+        atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+        if np.isnan(z[-1]) or np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        entry = float(close[-1])
+        if z[-1] <= -2.0:
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "oversold zscore")]
+        if z[-1] >= 2.0:
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "overbought zscore")]
+        return []
+
+
+class RSISwing(BaseStrategy):
+    """RSI overbought/oversold reversal."""
+
+    name = "RSISwing"
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+        a = _arrays(bars)
+        if a["n"] < settings.rsi_period + 2:
+            return []
+        close = a["close"]
+        rsi_ = ind.rsi(close, settings.rsi_period)
+        atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+        if np.isnan(rsi_[-1]) or np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        entry = float(close[-1])
+        if rsi_[-1] < 30:
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "RSI oversold")]
+        if rsi_[-1] > 70:
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "RSI overbought")]
+        return []
+
+
+class SqueezePlay(BaseStrategy):
+    """Bollinger Band squeeze then expansion breakout."""
+
+    name = "SqueezePlay"
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+        a = _arrays(bars)
+        if a["n"] < settings.bb_period + 2:
+            return []
+        close = a["close"]
+        mid, up, low = ind.bollinger(close, settings.bb_period, settings.bb_std)
+        atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+        if np.isnan(mid[-1]) or np.isnan(up[-1]) or np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        bandwidth_now = (up[-1] - low[-1]) / mid[-1] if mid[-1] else 0.0
+        bandwidth_prev = (up[-2] - low[-2]) / mid[-2] if mid[-2] else 0.0
+        entry = float(close[-1])
+        if bandwidth_prev < 0.01 and bandwidth_now >= bandwidth_prev and entry > up[-2]:
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "squeeze breakout")]
+        if bandwidth_prev < 0.01 and bandwidth_now >= bandwidth_prev and entry < low[-2]:
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "squeeze breakdown")]
+        return []
+
+
+class VolumeVortex(BaseStrategy):
+    """Volume spike with a directional candle."""
+
+    name = "VolumeVortex"
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+        a = _arrays(bars)
+        if a["n"] < 22:
+            return []
+        close = a["close"]
+        volume = a["volume"]
+        atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+        avg_vol = float(np.mean(volume[-21:-1]))
+        if avg_vol <= 0 or np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        entry = float(close[-1])
+        move = (close[-1] - a["open"][-1]) / a["open"][-1] if a["open"][-1] else 0.0
+        if volume[-1] >= 2.0 * avg_vol and move > 0.005:
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "volume surge up")]
+        if volume[-1] >= 2.0 * avg_vol and move < -0.005:
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "volume surge down")]
+        return []
+
+
+class TrendTrail(BaseStrategy):
+    """Supertrend direction flip."""
+
+    name = "TrendTrail"
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+        a = _arrays(bars)
+        if a["n"] < 12:
+            return []
+        close = a["close"]
+        trend, _ = ind.supertrend(a["high"], a["low"], close, 10, 3.0)
+        atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+        if np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        entry = float(close[-1])
+        if trend[-1] == 1 and trend[-2] == -1:
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "supertrend up")]
+        if trend[-1] == -1 and trend[-2] == 1:
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "supertrend down")]
+        return []
+
+
+class FundingFarmer(BaseStrategy):
+    """Position against extreme funding rates (mean-revert on carry)."""
+
+    name = "FundingFarmer"
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, funding_rate: float = 0.0) -> list[Signal]:
+        a = _arrays(bars)
+        if a["n"] < settings.atr_period + 2:
+            return []
+        close = a["close"]
+        atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+        if np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        entry = float(close[-1])
+        if funding_rate <= -0.001:
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "negative funding")]
+        if funding_rate >= 0.001:
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "positive funding")]
+        return []
+
+
+class RandomScout(BaseStrategy):
+    """Pure random-direction baseline: always produces a coin-flip test trade.
+
+    It is excluded from signal-driven placement and used instead to fill
+    remaining capacity, so the learner can compare real strategies against a
+    random baseline without polluting their statistics.
+    """
+
+    name = "RandomScout"
+    baseline = True
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+        a = _arrays(bars)
+        if a["n"] < settings.atr_period + 2:
+            return []
+        close = a["close"]
+        atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+        if np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        entry = float(close[-1])
+        side = random.choice(["long", "short"])
+        stop = self._atr_stop(side, entry, float(atr_[-1]), settings.atr_stop_mult)
+        return [self._sig(symbol, side, entry, stop, settings.reward_risk, "random test")]
+
+
+STRATEGIES: dict[str, type[BaseStrategy]] = {
+    s.name: s
+    for s in (
+        MomentumRider,
+        GoldenCross,
+        BreakoutBlitz,
+        ReversionReaper,
+        RSISwing,
+        SqueezePlay,
+        VolumeVortex,
+        TrendTrail,
+        FundingFarmer,
+        RandomScout,
+    )
+}

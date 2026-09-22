@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import time
+
+from .config import Settings, load_settings
+from .engine import Engine
+from .web import Dashboard
+
+log = logging.getLogger(__name__)
+
+
+def setup_logging(debug: bool, log_path: str) -> None:
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    try:
+        handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
+    except OSError:
+        pass
+    logging.basicConfig(
+        level=logging.DEBUG if debug else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        handlers=handlers,
+        force=True,
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Lizard — Delta crypto paper-trading platform")
+    parser.add_argument("--once", action="store_true", help="run a single pass and exit")
+    parser.add_argument("--check", action="store_true", help="test Delta connectivity and exit")
+    parser.add_argument("--reset", action="store_true", help="wipe learning history and exit")
+    parser.add_argument("--interval", type=int, default=None, help="loop interval in seconds")
+    parser.add_argument("--port", type=int, default=None, help="dashboard port (default 4002)")
+    parser.add_argument("--no-web", action="store_true", help="disable the local dashboard")
+    parser.add_argument("--debug", action="store_true", help="verbose logging")
+    args = parser.parse_args(argv)
+
+    settings = load_settings()
+    setup_logging(args.debug, settings.log_path)
+
+    engine = Engine(settings)
+
+    if args.reset:
+        engine.store.reset()
+        log.info("learning history reset")
+        engine.close()
+        return 0
+
+    if args.check:
+        result = engine.connection_test()
+        print(result)
+        engine.close()
+        return 0 if result["public"] else 1
+
+    if not settings.api_key or "your" in settings.api_key.lower():
+        log.warning("Delta API key not set — signed read endpoints will fail. Public data still works.")
+
+    interval = args.interval or settings.loop_seconds
+    port = args.port or settings.port
+    dashboard = Dashboard(port, engine)
+    if not args.no_web:
+        dashboard.start()
+        log.info("Dashboard on http://127.0.0.1:%d (localhost only)", port)
+
+    try:
+        if args.once:
+            engine.run_pass()
+            dashboard.update(engine.snapshot())
+            log.info("equity=%.2f realized=%.2f open=%d", engine.broker.equity, engine.broker.realized, len(engine.broker.positions))
+            return 0
+        log.info("Lizard running (interval=%ds)", interval)
+        while True:
+            engine.drain_actions()
+            try:
+                engine.run_pass()
+            except Exception as exc:  # noqa: BLE001
+                log.error("pass failed: %s", exc)
+            dashboard.update(engine.snapshot())
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        log.info("stopped by user")
+        return 0
+    finally:
+        dashboard.stop()
+        engine.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
