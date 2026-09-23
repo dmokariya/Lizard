@@ -35,31 +35,39 @@ class Settings:
     starting_equity: float = 100_000.0
     taker_fee: float = 0.0005
     maker_fee: float = 0.0002
-    slippage_bps: float = 3.0  # 0.03%
+    slippage_bps: float = 3.0       # market-impact slippage per side
+    spread_bps: float = 5.0         # fallback half-spread per side when no book quote
+    funding_interval_hours: float = 8.0
 
     # Exploration / risk.
-    risk_pct: float = 0.05       # max risk per trade (maximum exploration).
-    risk_cap_pct: float = 0.05
+    risk_pct: float = 0.02          # max risk per trade.
+    risk_cap_pct: float = 0.02
     reward_risk: float = 2.0
-    max_open_positions: int = 50
+    max_open_positions: int = 20
     max_per_strategy: int = 5
+    max_random_positions: int = 10
     notional_frac: float = 0.5      # target notional per position as fraction of equity
-    max_total_leverage: float = 50.0
+    max_total_leverage: float = 5.0
+    max_drawdown_pct: float = 0.30  # halt trading if realized equity falls this far
+
+    # Exits.
+    exit_resolution: str = "1m"
 
     # Universe.
-    universe_size: int = 30
+    universe_size: int = 50
     min_turnover_usd: float = 1_000_000.0
     contract_types: tuple[str, ...] = ("perpetual_futures",)
 
     # Timeframes / bars.
-    timeframes: tuple[str, ...] = ("5m", "15m")
+    timeframes: tuple[str, ...] = ("1m", "5m", "15m")
     bar_limit: int = 300
     max_holding_hours: float = 6.0
 
     # Learning.
-    min_sample_size: int = 20
+    min_sample_size: int = 50
     promote_expectancy: float = 0.0
-    promote_profit_factor: float = 1.0
+    promote_profit_factor: float = 1.2
+    explore_weight: float = 0.05    # benched strategies keep sampling at this weight
 
     # Indicators.
     atr_period: int = 14

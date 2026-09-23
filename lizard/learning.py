@@ -16,11 +16,13 @@ def assess(stats: dict | None, settings: Settings) -> dict:
     if expectancy > settings.promote_expectancy and profit_factor > settings.promote_profit_factor:
         reason = f"active: expectancy {expectancy:+.2f}, PF {profit_factor:.2f}"
         return {"state": "active", "weight": 1.0, "trades": trades, "expectancy": expectancy, "profit_factor": profit_factor, "reason": reason}
+    # No edge: bench it, but keep sampling at a small exploration weight so it
+    # can recover instead of freezing forever on an early bad sample.
     if profit_factor > settings.promote_profit_factor and expectancy <= settings.promote_expectancy:
-        reason = f"disabled: expectancy {expectancy:+.2f} not > 0"
+        reason = f"probation: expectancy {expectancy:+.2f} not > 0, sampling @ {settings.explore_weight}"
     else:
-        reason = f"disabled: PF {profit_factor:.2f} not > {settings.promote_profit_factor}"
-    return {"state": "disabled", "weight": 0.0, "trades": trades, "expectancy": expectancy, "profit_factor": profit_factor, "reason": reason}
+        reason = f"probation: PF {profit_factor:.2f} not > {settings.promote_profit_factor}, sampling @ {settings.explore_weight}"
+    return {"state": "probation", "weight": settings.explore_weight, "trades": trades, "expectancy": expectancy, "profit_factor": profit_factor, "reason": reason}
 
 
 def plan(strategy_names: list[str], stats: dict[str, dict], settings: Settings) -> dict[str, dict]:

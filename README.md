@@ -17,7 +17,9 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
 - Intraday focus: takes profit on target, exits losers on stop/time, and rolls into the next trade.
 - Records every trade in SQLite and scores each strategy by trades, win rate, expectancy, profit factor.
 - Adapts allocation: `learning` (low sample → small risk), `active` (positive edge → full risk),
-  `disabled` (negative edge → no risk).
+  `probation` (no edge → benched, but keeps sampling at `explore_weight` so it can recover).
+- RandomScout is a control group: it runs at reduced risk and is capped to
+  `max_random_positions` concurrent positions instead of consuming the whole book.
 - Professional local dashboard with **Start / Stop trading** buttons, live equity/PnL,
   open positions, per-strategy learning decisions, and full trade history.
 - **Full Delta API coverage**: every documented v2 REST endpoint is registered and wired in
@@ -111,9 +113,23 @@ falls back to `DELTA_PROXY_URL`.
 
 ## Configuration
 
-Edit `lizard/config.py` for strategy tuning: `risk_pct` (default 5%, maximum exploration),
-`reward_risk` (2.0), `max_open_positions` (50), `universe_size`, `min_sample_size`, ATR/RSI/BB
-periods, the intraday timeframe set (`5m`, `15m`), and `max_holding_hours` (6h time-exit).
+Edit `lizard/config.py` for strategy tuning: `risk_pct` (default 2%), `reward_risk` (2.0),
+`max_open_positions` (20), `max_total_leverage` (5x), `max_drawdown_pct` (30% halt),
+`universe_size`, `min_sample_size` (50), `promote_profit_factor` (1.2), ATR/RSI/BB periods,
+the intraday timeframe set (`1m`, `5m`, `15m`), and `max_holding_hours` (6h time-exit).
+
+## Realism model
+
+Paper P&L is deliberately pessimistic so the learner is not fed optimistic evidence:
+
+- **Bar-based exits**: positions are walked against 1m candles; when one bar spans both the
+  stop and the target the stop is assumed, and gaps through a level fill at the bar open.
+- **Costs**: half the quoted bid/ask spread plus `slippage_bps` on every fill, taker fees on
+  both sides, and funding charged/received per settlement crossed while a position is held.
+- **Risk caps**: total notional is capped at `max_total_leverage`, and trading halts and
+  flattens the book if realized equity breaches `max_drawdown_pct`.
+- **Candles are sorted oldest-first** before slicing, so signals always use the most recent
+  bars (Delta returns candles newest-first).
 
 ## Data storage
 

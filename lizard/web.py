@@ -103,7 +103,7 @@ class Dashboard:
         }
 
     def _learning_payload(self) -> dict:
-        strategies = [s for s in self.engine.strategy_view() if s["state"] == "learning"]
+        strategies = [s for s in self.engine.strategy_view() if s["state"] in ("learning", "probation")]
         return {"min_sample_size": self.engine.s.min_sample_size, "strategies": strategies}
 
     def _decisions_payload(self) -> dict:
@@ -229,7 +229,7 @@ class Dashboard:
             self._server = None
 
 
-_PAGE = """<!doctype html>
+_PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -286,10 +286,12 @@ td.num{font-variant-numeric:tabular-nums}
 .badge.learning{background:#1e3a5f;color:#7ab8ff}
 .badge.active{background:#0f3a24;color:#4ade80}
 .badge.disabled{background:#3a1518;color:#f87171}
+.badge.probation{background:#3a2f10;color:#fbbf24}
 .rb{display:inline-block;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:700}
 .rb.stop{background:#3a1518;color:#f87171}
 .rb.target{background:#0f3a24;color:#4ade80}
 .rb.time{background:#3a2f10;color:#fbbf24}
+.rb.liquidation{background:#4b1a1a;color:#fca5a5}
 .rb.other{background:#1b2430;color:#8b98a9}
 .reason{color:var(--muted);font-size:12px}
 .empty{color:var(--muted);text-align:center;padding:26px}
@@ -500,7 +502,7 @@ const dur = (sec) => {
   return s+'s';
 };
 const reasonBadge = (r) => {
-  const k = (r==='stop'||r==='target'||r==='time') ? r : 'other';
+  const k = (r==='stop'||r==='target'||r==='time'||r==='liquidation') ? r : 'other';
   return '<span class="rb '+k+'">'+esc(r||'—')+'</span>';
 };
 

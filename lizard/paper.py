@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from .config import Settings
@@ -23,6 +24,8 @@ class Position:
     entry_fee: float
     opened_at: str
     reason: str
+    half_spread: float = 0.0
+    funding_rate: float = 0.0
 
 
 @dataclass
@@ -39,6 +42,7 @@ class Fill:
     reason: str
     opened_at: str
     closed_at: str
+    funding: float = 0.0
 
 
 class PaperBroker:
@@ -65,9 +69,11 @@ class PaperBroker:
         target_price: float,
         contract_value: float,
         reason: str,
+        half_spread: float = 0.0,
+        funding_rate: float = 0.0,
     ) -> Position:
-        slip = self.slippage(entry_price)
-        fill = entry_price + slip if side == "long" else entry_price - slip
+        adverse = self.slippage(entry_price) + half_spread
+        fill = entry_price + adverse if side == "long" else entry_price - adverse
         notional = qty * contract_value * fill
         fee = notional * self.s.taker_fee
         pos = Position(
@@ -83,21 +89,44 @@ class PaperBroker:
             entry_fee=fee,
             opened_at=datetime.now(timezone.utc).isoformat(),
             reason=reason,
+            half_spread=half_spread,
+            funding_rate=funding_rate,
         )
         self.positions[symbol] = pos
         self.equity -= fee
         return pos
 
+    def _funding_periods(self, opened_at: str, closed_at: str) -> int:
+        """Number of funding settlements crossed while the position was open."""
+        interval = self.s.funding_interval_hours * 3600.0
+        if interval <= 0:
+            return 0
+        try:
+            opened = datetime.fromisoformat(opened_at).timestamp()
+            closed = datetime.fromisoformat(closed_at).timestamp()
+        except ValueError:
+            return 0
+        first = (math.floor(opened / interval) + 1) * interval
+        if first > closed:
+            return 0
+        return int((closed - first) // interval) + 1
+
     def close(self, symbol: str, exit_ref: float, reason: str) -> Fill | None:
         pos = self.positions.pop(symbol, None)
         if pos is None:
             return None
-        slip = self.slippage(exit_ref)
-        exit_price = exit_ref - slip if pos.side == "long" else exit_ref + slip
+        closed_at = datetime.now(timezone.utc).isoformat()
+        adverse = self.slippage(exit_ref) + pos.half_spread
+        exit_price = exit_ref - adverse if pos.side == "long" else exit_ref + adverse
         direction = 1.0 if pos.side == "long" else -1.0
         gross = (exit_price - pos.entry_price) * direction * pos.qty * pos.contract_value
         exit_fee = pos.notional * self.s.taker_fee
-        net = gross - pos.entry_fee - exit_fee
+        # Positive funding: longs pay shorts. Applied per settlement crossed.
+        periods = self._funding_periods(pos.opened_at, closed_at)
+        funding_cost = pos.funding_rate * pos.notional * periods
+        if pos.side == "short":
+            funding_cost = -funding_cost
+        net = gross - pos.entry_fee - exit_fee - funding_cost
         self.equity += net
         self.realized += net
         return Fill(
@@ -112,7 +141,8 @@ class PaperBroker:
             pnl=net,
             reason=reason,
             opened_at=pos.opened_at,
-            closed_at=datetime.now(timezone.utc).isoformat(),
+            closed_at=closed_at,
+            funding=funding_cost,
         )
 
     def total_notional(self) -> float:

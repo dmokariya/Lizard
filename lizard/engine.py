@@ -94,6 +94,15 @@ class Engine:
                 return v
         return fallback
 
+    def _half_spread(self, ticker: dict | None, ref: float) -> float:
+        """Half the quoted bid/ask spread, or a configured fallback."""
+        if ticker:
+            bid = ticker.get("best_bid") or 0.0
+            ask = ticker.get("best_ask") or 0.0
+            if bid > 0 and ask > 0 and ask > bid:
+                return (ask - bid) / 2.0
+        return ref * (self.s.spread_bps / 10_000.0) / 2.0
+
     def run_pass(self) -> None:
         s = self.s
         universe = self.market.refresh_universe()
@@ -147,7 +156,7 @@ class Engine:
 
             self._random_fill(symbols, specs, tickers, bars_by_tf, allocations)
 
-        self.reconcile(tickers)
+        self.reconcile()
         self.refresh_desk()
         self.last_pass_at = datetime.now(timezone.utc)
 
@@ -174,11 +183,16 @@ class Engine:
             return False
         stop = ref - dist if sig.side == "long" else ref + dist
         target = ref + s.reward_risk * dist if sig.side == "long" else ref - s.reward_risk * dist
-        risk_pct = min(max(s.risk_pct * weight, s.risk_pct * 0.1), s.risk_cap_pct)
+        risk_pct = min(max(s.risk_pct * weight, s.risk_pct * 0.05), s.risk_cap_pct)
         qty = self.broker.size_contracts(ref, stop, cv, risk_pct)
         if qty <= 0:
             return False
-        pos = self.broker.open(sym, name, sig.side, qty, ref, stop, target, cv, sig.reason)
+        half_spread = self._half_spread(ticker, ref)
+        funding_rate = float((ticker or {}).get("funding_rate", 0.0) or 0.0)
+        pos = self.broker.open(
+            sym, name, sig.side, qty, ref, stop, target, cv, sig.reason,
+            half_spread=half_spread, funding_rate=funding_rate,
+        )
         log.info(
             "OPEN %s %s %s qty=%d @ %.4f stop=%.4f tp=%.4f [%s]",
             name, sig.side, sym, qty, pos.entry_price, stop, target, sig.reason,
@@ -191,10 +205,15 @@ class Engine:
         open_positions = self.broker.positions
         scout = STRATEGIES["RandomScout"]
         weight = 0.25  # baseline always runs at reduced risk regardless of its own stats
+        scout_open = sum(1 for p in open_positions.values() if p.strategy == "RandomScout")
+        if scout_open >= s.max_random_positions:
+            return
         syms = [x for x in symbols if x not in open_positions]
         random.shuffle(syms)
         for sym in syms:
             if len(open_positions) >= s.max_open_positions:
+                break
+            if scout_open >= s.max_random_positions:
                 break
             ticker = tickers.get(sym)
             sig = self._best_signal(scout, "RandomScout", sym, bars_by_tf, ticker)
@@ -202,30 +221,62 @@ class Engine:
                 continue
             cv = specs.get(sym, {}).get("contract_value", 1.0)
             if self._open(sym, "RandomScout", sig, ticker, cv, weight):
-                pass
+                scout_open += 1
 
-    def reconcile(self, tickers: dict[str, dict]) -> None:
-        now = datetime.now(timezone.utc)
-        for sym in list(self.broker.positions.keys()):
-            pos = self.broker.positions[sym]
-            ticker = tickers.get(sym)
-            ref = self._mid(ticker, pos.entry_price)
-            exit_ref = None
-            reason = None
+    def _scan_bars(self, pos, bars: list[dict], opened_ts: float):
+        """Walk 1m bars after entry, oldest-first, to find which level was hit first.
+
+        When a single bar spans both stop and target we assume the stop (the
+        pessimistic ordering). Gaps through a level fill at the bar open.
+        """
+        for b in bars:
+            try:
+                t = float(b.get("time", 0))
+                o = float(b["open"])
+                h = float(b["high"])
+                low = float(b["low"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if t <= opened_ts:
+                continue
             if pos.side == "long":
-                if ref <= pos.stop_price:
-                    exit_ref, reason = pos.stop_price, "stop"
-                elif ref >= pos.target_price:
-                    exit_ref, reason = pos.target_price, "target"
+                if low <= pos.stop_price:
+                    return min(pos.stop_price, o), "stop"
+                if h >= pos.target_price:
+                    return max(pos.target_price, o), "target"
             else:
-                if ref >= pos.stop_price:
-                    exit_ref, reason = pos.stop_price, "stop"
-                elif ref <= pos.target_price:
-                    exit_ref, reason = pos.target_price, "target"
+                if h >= pos.stop_price:
+                    return max(pos.stop_price, o), "stop"
+                if low <= pos.target_price:
+                    return min(pos.target_price, o), "target"
+        return None, None
+
+    def reconcile(self) -> None:
+        now = datetime.now(timezone.utc)
+        positions = self.broker.positions
+        if not positions:
+            return
+        opened_epochs: dict[str, float] = {}
+        for sym, pos in positions.items():
+            try:
+                opened_epochs[sym] = datetime.fromisoformat(pos.opened_at).timestamp()
+            except ValueError:
+                opened_epochs[sym] = now.timestamp()
+        start = int(min(opened_epochs.values())) - 60
+        end = int(now.timestamp()) + 60
+        bars_by_sym = self.market.candles_since(list(positions), self.s.exit_resolution, start, end)
+
+        for sym in list(positions):
+            pos = positions[sym]
+            exit_ref, reason = self._scan_bars(pos, bars_by_sym.get(sym, []), opened_epochs[sym])
             if exit_ref is None:
-                opened = datetime.fromisoformat(pos.opened_at)
-                if (now - opened) > timedelta(hours=self.s.max_holding_hours):
-                    exit_ref, reason = ref, "time"
+                try:
+                    held = now - datetime.fromisoformat(pos.opened_at)
+                except ValueError:
+                    held = timedelta(0)
+                if held > timedelta(hours=self.s.max_holding_hours):
+                    ticker = self._last_tickers.get(sym)
+                    exit_ref, reason = self._mid(ticker, pos.entry_price), "time"
             if exit_ref is None:
                 continue
             fill = self.broker.close(sym, exit_ref, reason)
@@ -235,6 +286,24 @@ class Engine:
                     "CLOSE %s %s %s pnl=%.2f [%s]",
                     fill.strategy, fill.side, fill.symbol, fill.pnl, reason,
                 )
+
+    def _check_drawdown(self) -> None:
+        """Halt and flatten if realized equity breaches the drawdown limit."""
+        if not self.trading_enabled:
+            return
+        floor = self.s.starting_equity * (1.0 - self.s.max_drawdown_pct)
+        if self.broker.equity > floor:
+            return
+        for sym in list(self.broker.positions):
+            pos = self.broker.positions[sym]
+            ticker = self._last_tickers.get(sym)
+            ref = self._mid(ticker, pos.entry_price)
+            fill = self.broker.close(sym, ref, "liquidation")
+            if fill is not None:
+                self.store.record_trade(fill)
+                log.warning("LIQUIDATE %s %s %s pnl=%.2f", fill.strategy, fill.side, fill.symbol, fill.pnl)
+        self.set_trading(False)
+        log.error("max drawdown %.0f%% breached — trading halted", self.s.max_drawdown_pct * 100)
 
     def strategy_view(self) -> list[dict]:
         """Per-strategy metrics plus the learning allocation decision."""

@@ -93,12 +93,46 @@ class Market:
         return out
 
     def candles(self, symbols: list[str], resolution: str, limit: int) -> dict[str, list[dict]]:
+        """Most-recent `limit` candles per symbol, oldest-first.
+
+        Delta returns candles newest-first, so we must sort ascending before
+        slicing — otherwise the strategies would analyse week-old bars.
+        """
         out: dict[str, list[dict]] = {}
 
         def fetch(sym: str) -> tuple[str, list[dict]]:
             try:
-                bars = self.client.candles(sym, resolution=resolution)
-                return sym, bars[-limit:] if bars else []
+                bars = self.client.candles(sym, resolution=resolution) or []
+                bars.sort(key=lambda b: b.get("time", 0))
+                return sym, bars[-limit:]
+            except Exception as exc:  # noqa: BLE001
+                log.warning("candles %s %s failed: %s", sym, resolution, exc)
+                return sym, []
+
+        workers = max(1, self.settings.fetch_workers)
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(fetch, sym): sym for sym in symbols}
+            for fut in as_completed(futures):
+                sym, bars = fut.result()
+                out[sym] = bars
+        return out
+
+    def candles_since(
+        self,
+        symbols: list[str],
+        resolution: str,
+        start_sec: int,
+        end_sec: int | None = None,
+        limit: int = 2000,
+    ) -> dict[str, list[dict]]:
+        """Candles in [start_sec, end_sec], oldest-first, for exit reconstruction."""
+        out: dict[str, list[dict]] = {}
+
+        def fetch(sym: str) -> tuple[str, list[dict]]:
+            try:
+                bars = self.client.candles(sym, resolution=resolution, start_sec=start_sec, end_sec=end_sec) or []
+                bars.sort(key=lambda b: b.get("time", 0))
+                return sym, bars[-limit:]
             except Exception as exc:  # noqa: BLE001
                 log.warning("candles %s %s failed: %s", sym, resolution, exc)
                 return sym, []
