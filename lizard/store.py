@@ -25,13 +25,17 @@ CREATE TABLE IF NOT EXISTS trades (
     slippage_cost REAL NOT NULL DEFAULT 0,
     spread_cost REAL NOT NULL DEFAULT 0,
     funding REAL NOT NULL DEFAULT 0,
-    gross_pnl REAL NOT NULL DEFAULT 0
+    gross_pnl REAL NOT NULL DEFAULT 0,
+    notional REAL NOT NULL DEFAULT 0,
+    mfe REAL NOT NULL DEFAULT 0,
+    mae REAL NOT NULL DEFAULT 0,
+    return_pct REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy);
 """
 
-# Cost columns added after the initial schema; existing databases are migrated
-# in place so old trades keep working (missing values default to 0).
+# Columns added after the initial schema; existing databases are migrated in
+# place so old trades keep working (missing values default to 0).
 _COST_COLUMNS: dict[str, str] = {
     "entry_fee": "REAL NOT NULL DEFAULT 0",
     "exit_fee": "REAL NOT NULL DEFAULT 0",
@@ -39,6 +43,10 @@ _COST_COLUMNS: dict[str, str] = {
     "spread_cost": "REAL NOT NULL DEFAULT 0",
     "funding": "REAL NOT NULL DEFAULT 0",
     "gross_pnl": "REAL NOT NULL DEFAULT 0",
+    "notional": "REAL NOT NULL DEFAULT 0",
+    "mfe": "REAL NOT NULL DEFAULT 0",
+    "mae": "REAL NOT NULL DEFAULT 0",
+    "return_pct": "REAL NOT NULL DEFAULT 0",
 }
 
 
@@ -66,8 +74,9 @@ class Store:
         with self._lock:
             self.conn.execute(
                 "INSERT INTO trades (strategy, symbol, side, qty, entry_price, exit_price, pnl, reason,"
-                " opened_at, closed_at, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " opened_at, closed_at, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl,"
+                " notional, mfe, mae, return_pct)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     fill.strategy,
                     fill.symbol,
@@ -85,6 +94,10 @@ class Store:
                     getattr(fill, "spread_cost", 0.0),
                     getattr(fill, "funding", 0.0),
                     getattr(fill, "gross_pnl", 0.0),
+                    getattr(fill, "notional", 0.0),
+                    getattr(fill, "mfe", 0.0),
+                    getattr(fill, "mae", 0.0),
+                    getattr(fill, "return_pct", 0.0),
                 ),
             )
             self.conn.commit()
@@ -189,7 +202,11 @@ class Store:
                        COALESCE(SUM(entry_fee + exit_fee), 0.0) AS fees,
                        COALESCE(SUM(slippage_cost + spread_cost), 0.0) AS execution_cost,
                        COALESCE(SUM(funding), 0.0) AS funding,
-                       COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost
+                       COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost,
+                       COALESCE(AVG(mfe), 0.0) AS avg_mfe,
+                       COALESCE(AVG(mae), 0.0) AS avg_mae,
+                       COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
+                       COALESCE(AVG(notional), 0.0) AS avg_notional
                 FROM trades GROUP BY strategy
                 """
             ).fetchall()
@@ -217,7 +234,44 @@ class Store:
                 "execution_cost": r["execution_cost"] or 0.0,
                 "funding": r["funding"] or 0.0,
                 "total_cost": r["total_cost"] or 0.0,
+                "avg_mfe": r["avg_mfe"] or 0.0,
+                "avg_mae": r["avg_mae"] or 0.0,
+                "avg_return_pct": r["avg_return_pct"] or 0.0,
+                "avg_notional": r["avg_notional"] or 0.0,
             }
+        return out
+
+    def excursion_summary(self) -> dict:
+        """Aggregate MFE/MAE and return-on-invested-capital across closed trades."""
+        with self._lock:
+            r = self.conn.execute(
+                """
+                SELECT COUNT(*) AS trades,
+                       COALESCE(AVG(mfe), 0.0) AS avg_mfe,
+                       COALESCE(MAX(mfe), 0.0) AS best_mfe,
+                       COALESCE(AVG(mae), 0.0) AS avg_mae,
+                       COALESCE(MAX(mae), 0.0) AS worst_mae,
+                       COALESCE(SUM(mfe), 0.0) AS sum_mfe,
+                       COALESCE(SUM(mae), 0.0) AS sum_mae,
+                       COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
+                       COALESCE(MAX(return_pct), 0.0) AS best_return_pct,
+                       COALESCE(MIN(return_pct), 0.0) AS worst_return_pct,
+                       COALESCE(SUM(mfe), 0.0) AS total_mfe,
+                       COALESCE(SUM(mae), 0.0) AS total_mae
+                FROM trades
+                """
+            ).fetchone()
+        out = {
+            "trades": r["trades"] or 0,
+            "avg_mfe": r["avg_mfe"] or 0.0,
+            "best_mfe": r["best_mfe"] or 0.0,
+            "avg_mae": r["avg_mae"] or 0.0,
+            "worst_mae": r["worst_mae"] or 0.0,
+            "avg_return_pct": r["avg_return_pct"] or 0.0,
+            "best_return_pct": r["best_return_pct"] or 0.0,
+            "worst_return_pct": r["worst_return_pct"] or 0.0,
+        }
+        out["mfe_mae_ratio"] = (out["avg_mfe"] / out["avg_mae"]) if out["avg_mae"] else 0.0
         return out
 
     def cost_summary(self) -> dict:

@@ -50,6 +50,10 @@ class Fill:
     slippage_cost: float = 0.0
     spread_cost: float = 0.0
     gross_pnl: float = 0.0
+    notional: float = 0.0
+    mfe: float = 0.0
+    mae: float = 0.0
+    return_pct: float = 0.0
 
     @property
     def fees(self) -> float:
@@ -157,6 +161,7 @@ class PaperBroker:
         net = gross - pos.entry_fee - exit_fee - slippage_cost - spread_cost - funding_cost
         self.equity += net
         self.realized += net
+        return_pct = (net / pos.notional * 100.0) if pos.notional else 0.0
         return Fill(
             symbol=pos.symbol,
             strategy=pos.strategy,
@@ -176,6 +181,8 @@ class PaperBroker:
             slippage_cost=slippage_cost,
             spread_cost=spread_cost,
             gross_pnl=gross,
+            notional=pos.notional,
+            return_pct=return_pct,
         )
 
     def total_notional(self) -> float:

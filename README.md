@@ -139,6 +139,10 @@ Paper P&L is deliberately pessimistic so the learner is not fed optimistic evide
 - **Gross → costs → net**: realized PnL is reconciled on the dashboard as
   `gross PnL − total fees/costs = net PnL` (see the Realized PnL card and the Costs & Fees panel),
   so the fees and funding deducted from every trade are visible, not hidden inside the net number.
+- **MFE / MAE / return**: while a position is open, 1m bars are walked to record the maximum
+  favourable excursion (MFE) and maximum adverse excursion (MAE) in dollars, plus the return on
+  the invested (notional) capital. Every trade row shows `Invested · MFE · MAE · Return %`, and the
+  **Trade Excursions & Return** panel on the Overview aggregates avg/best/worst per strategy.
 - **Risk caps**: total notional is capped at `max_total_leverage`, and trading halts and
   flattens the book if realized equity breaches `max_drawdown_pct`.
 - **Candles are sorted oldest-first** before slicing, so signals always use the most recent

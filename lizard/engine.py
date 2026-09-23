@@ -244,9 +244,13 @@ class Engine:
     def _scan_bars(self, pos, bars: list[dict], opened_ts: float):
         """Walk 1m bars after entry, oldest-first, to find which level was hit first.
 
-        When a single bar spans both stop and target we assume the stop (the
-        pessimistic ordering). Gaps through a level fill at the bar open.
+        Also tracks the most favourable (`best`) and most adverse (`worst`) price
+        seen while the position was open, for MFE/MAE. When a single bar spans
+        both stop and target we assume the stop (the pessimistic ordering); gaps
+        through a level fill at the bar open.
         """
+        best: float | None = None
+        worst: float | None = None
         for b in bars:
             try:
                 t = float(b.get("time", 0))
@@ -258,16 +262,32 @@ class Engine:
             if t <= opened_ts:
                 continue
             if pos.side == "long":
+                best = h if best is None else max(best, h)
+                worst = low if worst is None else min(worst, low)
                 if low <= pos.stop_price:
-                    return min(pos.stop_price, o), "stop"
+                    return min(pos.stop_price, o), "stop", best, worst
                 if h >= pos.target_price:
-                    return max(pos.target_price, o), "target"
+                    return max(pos.target_price, o), "target", best, worst
             else:
+                best = low if best is None else min(best, low)
+                worst = h if worst is None else max(worst, h)
                 if h >= pos.stop_price:
-                    return max(pos.stop_price, o), "stop"
+                    return max(pos.stop_price, o), "stop", best, worst
                 if low <= pos.target_price:
-                    return min(pos.target_price, o), "target"
-        return None, None
+                    return min(pos.target_price, o), "target", best, worst
+        return None, None, best, worst
+
+    def _excursions(self, pos, best: float | None, worst: float | None) -> tuple[float, float]:
+        """MFE/MAE in currency terms, measured from the actual entry fill."""
+        contracts = pos.qty * pos.contract_value
+        entry = pos.entry_price
+        if pos.side == "long":
+            mfe = max(0.0, ((best - entry) if best is not None else 0.0) * contracts)
+            mae = max(0.0, ((entry - worst) if worst is not None else 0.0) * contracts)
+        else:
+            mfe = max(0.0, ((entry - best) if best is not None else 0.0) * contracts)
+            mae = max(0.0, ((worst - entry) if worst is not None else 0.0) * contracts)
+        return mfe, mae
 
     def reconcile(self) -> None:
         now = datetime.now(timezone.utc)
@@ -286,7 +306,7 @@ class Engine:
 
         for sym in list(positions):
             pos = positions[sym]
-            exit_ref, reason = self._scan_bars(pos, bars_by_sym.get(sym, []), opened_epochs[sym])
+            exit_ref, reason, best, worst = self._scan_bars(pos, bars_by_sym.get(sym, []), opened_epochs[sym])
             if exit_ref is None:
                 try:
                     held = now - datetime.fromisoformat(pos.opened_at)
@@ -299,10 +319,11 @@ class Engine:
                 continue
             fill = self.broker.close(sym, exit_ref, reason)
             if fill is not None:
+                fill.mfe, fill.mae = self._excursions(pos, best, worst)
                 self.store.record_trade(fill)
                 log.info(
-                    "CLOSE %s %s %s pnl=%.2f [%s]",
-                    fill.strategy, fill.side, fill.symbol, fill.pnl, reason,
+                    "CLOSE %s %s %s pnl=%.2f mfe=%.2f mae=%.2f [%s]",
+                    fill.strategy, fill.side, fill.symbol, fill.pnl, fill.mfe, fill.mae, reason,
                 )
 
     def _check_drawdown(self) -> None:
@@ -346,6 +367,10 @@ class Engine:
                 "execution_cost": round(st.get("execution_cost", 0.0), 2),
                 "funding": round(st.get("funding", 0.0), 2),
                 "total_cost": round(st.get("total_cost", 0.0), 2),
+                "avg_mfe": round(st.get("avg_mfe", 0.0), 2),
+                "avg_mae": round(st.get("avg_mae", 0.0), 2),
+                "avg_return_pct": round(st.get("avg_return_pct", 0.0), 3),
+                "avg_notional": round(st.get("avg_notional", 0.0), 2),
                 "win_rate": round(st.get("win_rate", 0.0), 3),
                 "expectancy": round(st.get("expectancy", 0.0), 2),
                 "profit_factor": None if pf == float("inf") else round(pf, 2),
@@ -378,6 +403,7 @@ class Engine:
         positions.sort(key=lambda x: x["upl"])
 
         costs = self.store.cost_summary()
+        excursions = self.store.excursion_summary()
         trades = self.store.list_trades(200)
         total_trades = sum(st["trades"] for st in strategies)
         total_wins = sum(st["wins"] for st in strategies)
@@ -397,6 +423,7 @@ class Engine:
             "total_win_rate": round(total_wins / total_trades, 3) if total_trades else 0.0,
             "total_pnl": round(gross_pnl, 2),
             "costs": costs,
+            "excursions": excursions,
             "gross_realized": round(costs["gross_pnl"], 2),
             "total_cost": round(costs["total_cost"], 2),
             "net_realized": round(costs["net_pnl"], 2),

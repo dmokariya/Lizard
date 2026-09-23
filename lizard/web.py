@@ -378,9 +378,18 @@ td.num{font-variant-numeric:tabular-nums}
     </div>
 
     <div class="section">
+      <div class="section-head">Trade Excursions &amp; Return <span class="count" id="excCount"></span></div>
+      <div class="cards" id="excCards"></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th class="num">MFE/MAE</th><th class="num">Avg Return %</th><th class="num">Avg Invested</th></tr></thead>
+        <tbody id="excBody"></tbody>
+      </table></div>
+    </div>
+
+    <div class="section">
       <div class="section-head">Recent Trade History <span class="count" id="tradeCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Closed</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Closed</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th>Reason</th></tr></thead>
         <tbody id="tradeBody"></tbody>
       </table></div>
     </div>
@@ -395,7 +404,7 @@ td.num{font-variant-numeric:tabular-nums}
         <input class="input" id="otSearch" placeholder="Search symbol / strategy / reason">
       </div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Closed</th><th>Opened</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Closed</th><th>Opened</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th>Reason</th></tr></thead>
         <tbody id="otBody"></tbody>
       </table></div>
       <div class="pager">
@@ -411,7 +420,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Exit Events <span class="count" id="exCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Closed</th><th>Symbol</th><th>Strategy</th><th>Side</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">Held</th><th>Exit</th></tr></thead>
+        <thead><tr><th>Closed</th><th>Symbol</th><th>Strategy</th><th>Side</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th class="num">Held</th><th>Exit</th></tr></thead>
         <tbody id="exBody"></tbody>
       </table></div>
     </div>
@@ -524,6 +533,9 @@ const execOf = (t) => (t.slippage_cost||0)+(t.spread_cost||0);
 const costCells = (t) => `<td class="num">${pnl(t.gross_pnl)}</td>`+
   `<td class="num">${fmt(feesOf(t))}</td><td class="num">${fmt(execOf(t))}</td>`+
   `<td class="num ${cls(t.funding)}">${pnl(t.funding)}</td>`;
+const excursionCells = (t) => `<td class="num pos">${fmt(t.mfe)}</td>`+
+  `<td class="num neg">${fmt(t.mae)}</td>`+
+  `<td class="num ${cls(t.return_pct)}">${fmt(t.return_pct)}%</td>`;
 
 let currentView='overview';
 let tradeOffset=0;
@@ -602,6 +614,28 @@ function renderOverview(d){
   document.getElementById('costBody').innerHTML=costRows;
   document.getElementById('costCount').textContent=fmtInt(c.trades||0)+' trades';
 
+  const x=d.excursions||{};
+  const excCards=[
+    ['Avg MFE', '$'+fmt(x.avg_mfe), 'best $'+fmt(x.best_mfe), 'pos'],
+    ['Avg MAE', '$'+fmt(x.avg_mae), 'worst $'+fmt(x.worst_mae), 'neg'],
+    ['MFE / MAE', (x.mfe_mae_ratio?x.mfe_mae_ratio.toFixed(2):'—'), 'reward vs heat', ''],
+    ['Avg Return %', fmt(x.avg_return_pct)+'%', 'per invested capital', cls(x.avg_return_pct)],
+    ['Best Return %', fmt(x.best_return_pct)+'%', 'single trade', 'pos'],
+    ['Worst Return %', fmt(x.worst_return_pct)+'%', 'single trade', 'neg'],
+  ].map(([label,val,sub,k])=>`<div class="card"><div class="label">${esc(label)}</div>`+
+    `<div class="val ${k}">${val}</div><div class="sub">${esc(sub)}</div></div>`).join('');
+  document.getElementById('excCards').innerHTML=excCards;
+  const excRows=(d.strategies||[]).map(s=>{
+    const ratio=(s.avg_mae? (s.avg_mfe/s.avg_mae):0);
+    return `<tr><td>${esc(s.name)}</td><td class="num">${s.trades}</td>`+
+      `<td class="num pos">${fmt(s.avg_mfe)}</td><td class="num neg">${fmt(s.avg_mae)}</td>`+
+      `<td class="num">${ratio?ratio.toFixed(2):'—'}</td>`+
+      `<td class="num ${cls(s.avg_return_pct)}">${fmt(s.avg_return_pct)}%</td>`+
+      `<td class="num">${fmt(s.avg_notional)}</td></tr>`;
+  }).join('');
+  document.getElementById('excBody').innerHTML=excRows||'<tr><td colspan="7" class="empty">No trades yet</td></tr>';
+  document.getElementById('excCount').textContent=fmtInt(x.trades||0)+' trades';
+
   const ps=(d.positions||[]).map(p=>`<tr>
     <td>${esc(p.symbol)}</td><td>${esc(p.strategy)}</td>
     <td class="${p.side==='long'?'side-l':'side-s'}">${esc(p.side)}</td>
@@ -628,10 +662,10 @@ function renderOverview(d){
     <td class="reason">${dt(t.closed_at)}</td>
     <td>${esc(t.strategy)}</td><td>${esc(t.symbol)}</td>
     <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
-    <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td>
+    <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td><td class="num">${fmt(t.notional)}</td>
     ${costCells(t)}
-    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td><td>${reasonBadge(t.reason)}</td></tr>`).join('');
-  document.getElementById('tradeBody').innerHTML=ts||'<tr><td colspan="13" class="empty">No closed trades yet</td></tr>';
+    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>${excursionCells(t)}<td>${reasonBadge(t.reason)}</td></tr>`).join('');
+  document.getElementById('tradeBody').innerHTML=ts||'<tr><td colspan="17" class="empty">No closed trades yet</td></tr>';
   document.getElementById('tradeCount').textContent=(d.trades||[]).length+' recent';
 }
 
@@ -658,10 +692,10 @@ async function loadTrades(reset){
     <td class="reason">${dt(t.opened_at)}</td>
     <td>${esc(t.strategy)}</td><td>${esc(t.symbol)}</td>
     <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
-    <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td>
+    <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td><td class="num">${fmt(t.notional)}</td>
     ${costCells(t)}
-    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td><td>${reasonBadge(t.reason)}</td></tr>`).join('');
-  document.getElementById('otBody').innerHTML=rows||'<tr><td colspan="14" class="empty">No trades match</td></tr>';
+    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>${excursionCells(t)}<td>${reasonBadge(t.reason)}</td></tr>`).join('');
+  document.getElementById('otBody').innerHTML=rows||'<tr><td colspan="18" class="empty">No trades match</td></tr>';
   document.getElementById('otCount').textContent=tradeTotal+' trades';
   const from=tradeTotal?tradeOffset+1:0, to=Math.min(tradeOffset+tradeLimit,tradeTotal);
   document.getElementById('otPage').textContent=from+'–'+to+' of '+tradeTotal;
@@ -689,12 +723,12 @@ async function loadExits(){
     <td class="reason">${dt(t.closed_at)}</td>
     <td>${esc(t.symbol)}</td><td>${esc(t.strategy)}</td>
     <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
-    <td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td>
+    <td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td><td class="num">${fmt(t.notional)}</td>
     ${costCells(t)}
-    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>
+    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>${excursionCells(t)}
     <td class="num reason">${dur(t.holding_seconds)}</td>
     <td>${reasonBadge(t.reason)}</td></tr>`).join('');
-  document.getElementById('exBody').innerHTML=rows||'<tr><td colspan="13" class="empty">No exit events yet</td></tr>';
+  document.getElementById('exBody').innerHTML=rows||'<tr><td colspan="17" class="empty">No exit events yet</td></tr>';
   document.getElementById('exCount').textContent=(d.trades||[]).length+' exits';
 }
 
