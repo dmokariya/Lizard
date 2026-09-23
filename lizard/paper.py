@@ -26,6 +26,8 @@ class Position:
     reason: str
     half_spread: float = 0.0
     funding_rate: float = 0.0
+    entry_ref: float = 0.0
+    entry_slippage: float = 0.0
 
 
 @dataclass
@@ -43,6 +45,23 @@ class Fill:
     opened_at: str
     closed_at: str
     funding: float = 0.0
+    entry_fee: float = 0.0
+    exit_fee: float = 0.0
+    slippage_cost: float = 0.0
+    spread_cost: float = 0.0
+    gross_pnl: float = 0.0
+
+    @property
+    def fees(self) -> float:
+        return self.entry_fee + self.exit_fee
+
+    @property
+    def execution_cost(self) -> float:
+        return self.slippage_cost + self.spread_cost
+
+    @property
+    def total_cost(self) -> float:
+        return self.fees + self.execution_cost + self.funding
 
 
 class PaperBroker:
@@ -72,7 +91,8 @@ class PaperBroker:
         half_spread: float = 0.0,
         funding_rate: float = 0.0,
     ) -> Position:
-        adverse = self.slippage(entry_price) + half_spread
+        slip = self.slippage(entry_price)
+        adverse = slip + half_spread
         fill = entry_price + adverse if side == "long" else entry_price - adverse
         notional = qty * contract_value * fill
         fee = notional * self.s.taker_fee
@@ -91,6 +111,8 @@ class PaperBroker:
             reason=reason,
             half_spread=half_spread,
             funding_rate=funding_rate,
+            entry_ref=entry_price,
+            entry_slippage=slip,
         )
         self.positions[symbol] = pos
         self.equity -= fee
@@ -116,17 +138,23 @@ class PaperBroker:
         if pos is None:
             return None
         closed_at = datetime.now(timezone.utc).isoformat()
-        adverse = self.slippage(exit_ref) + pos.half_spread
+        exit_slip = self.slippage(exit_ref)
+        adverse = exit_slip + pos.half_spread
         exit_price = exit_ref - adverse if pos.side == "long" else exit_ref + adverse
         direction = 1.0 if pos.side == "long" else -1.0
-        gross = (exit_price - pos.entry_price) * direction * pos.qty * pos.contract_value
+        contracts = pos.qty * pos.contract_value
+        # Gross is measured at the reference/mid prices; every execution cost is
+        # tracked explicitly below so the UI can show where PnL went.
+        gross = (exit_ref - pos.entry_ref) * direction * contracts
+        slippage_cost = (pos.entry_slippage + exit_slip) * contracts
+        spread_cost = (pos.half_spread + pos.half_spread) * contracts
         exit_fee = pos.notional * self.s.taker_fee
         # Positive funding: longs pay shorts. Applied per settlement crossed.
         periods = self._funding_periods(pos.opened_at, closed_at)
         funding_cost = pos.funding_rate * pos.notional * periods
         if pos.side == "short":
             funding_cost = -funding_cost
-        net = gross - pos.entry_fee - exit_fee - funding_cost
+        net = gross - pos.entry_fee - exit_fee - slippage_cost - spread_cost - funding_cost
         self.equity += net
         self.realized += net
         return Fill(
@@ -143,6 +171,11 @@ class PaperBroker:
             opened_at=pos.opened_at,
             closed_at=closed_at,
             funding=funding_cost,
+            entry_fee=pos.entry_fee,
+            exit_fee=exit_fee,
+            slippage_cost=slippage_cost,
+            spread_cost=spread_cost,
+            gross_pnl=gross,
         )
 
     def total_notional(self) -> float:

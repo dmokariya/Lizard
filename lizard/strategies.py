@@ -33,8 +33,12 @@ def _arrays(bars: list[dict]) -> dict[str, np.ndarray]:
 class BaseStrategy:
     name = "base"
     baseline = False
+    # Delta endpoint(s) this strategy derives its signal from. The engine fetches
+    # exactly these so a strategy always consumes the data its name implies
+    # (e.g. FundingFarmer reads the funding-rate history, not a price feed).
+    endpoints: tuple[str, ...] = ("candles",)
 
-    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         raise NotImplementedError
 
     def _sig(self, symbol: str, side: str, entry: float, stop: float, rr: float, reason: str) -> Signal:
@@ -51,7 +55,7 @@ class MomentumRider(BaseStrategy):
 
     name = "MomentumRider"
 
-    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
         if a["n"] < settings.trend_ma + 2:
             return []
@@ -77,7 +81,7 @@ class GoldenCross(BaseStrategy):
 
     name = "GoldenCross"
 
-    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
         if a["n"] < settings.slow_ma + 2:
             return []
@@ -102,7 +106,7 @@ class BreakoutBlitz(BaseStrategy):
 
     name = "BreakoutBlitz"
 
-    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
         lb = settings.breakout_lookback
         if a["n"] < lb + 2:
@@ -128,7 +132,7 @@ class ReversionReaper(BaseStrategy):
 
     name = "ReversionReaper"
 
-    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
         if a["n"] < settings.zscore_period + 2:
             return []
@@ -152,7 +156,7 @@ class RSISwing(BaseStrategy):
 
     name = "RSISwing"
 
-    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
         if a["n"] < settings.rsi_period + 2:
             return []
@@ -176,7 +180,7 @@ class SqueezePlay(BaseStrategy):
 
     name = "SqueezePlay"
 
-    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
         if a["n"] < settings.bb_period + 2:
             return []
@@ -202,7 +206,7 @@ class VolumeVortex(BaseStrategy):
 
     name = "VolumeVortex"
 
-    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
         if a["n"] < 22:
             return []
@@ -228,7 +232,7 @@ class TrendTrail(BaseStrategy):
 
     name = "TrendTrail"
 
-    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
         if a["n"] < 12:
             return []
@@ -248,11 +252,16 @@ class TrendTrail(BaseStrategy):
 
 
 class FundingFarmer(BaseStrategy):
-    """Position against extreme funding rates (mean-revert on carry)."""
+    """Position against extreme funding rates (mean-revert on carry).
+
+    Reads the funding-rate history endpoint (`FUNDING:` candles), not the spot
+    price feed, so the signal is genuinely driven by carry.
+    """
 
     name = "FundingFarmer"
+    endpoints = ("funding",)
 
-    def generate(self, symbol: str, bars: list[dict], settings: Settings, funding_rate: float = 0.0) -> list[Signal]:
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
         if a["n"] < settings.atr_period + 2:
             return []
@@ -261,6 +270,7 @@ class FundingFarmer(BaseStrategy):
         if np.isnan(atr_[-1]) or atr_[-1] <= 0:
             return []
         entry = float(close[-1])
+        funding_rate = float((context or {}).get("funding_rate", 0.0) or 0.0)
         if funding_rate <= -0.001:
             stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
             return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "negative funding")]
@@ -281,7 +291,7 @@ class RandomScout(BaseStrategy):
     name = "RandomScout"
     baseline = True
 
-    def generate(self, symbol: str, bars: list[dict], settings: Settings) -> list[Signal]:
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
         if a["n"] < settings.atr_period + 2:
             return []

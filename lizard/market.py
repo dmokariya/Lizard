@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
@@ -25,6 +26,8 @@ class Market:
         self.settings = settings
         self._universe: list[dict] = []
         self._universe_at: datetime | None = None
+        self._funding: dict[str, float] = {}
+        self._funding_at: float = 0.0
 
     def refresh_universe(self, force: bool = False) -> list[dict]:
         now = datetime.now(timezone.utc)
@@ -91,6 +94,49 @@ class Market:
                 "volume": _f(t.get("volume")),
             }
         return out
+
+    def funding_rates(self, symbols: list[str], resolution: str = "1h") -> dict[str, float]:
+        """Latest funding rate per symbol from Delta's funding-rate history.
+
+        Uses the `FUNDING:` candle endpoint (the correct source for carry) and
+        falls back to the ticker's snapshotted funding rate when history is
+        unavailable. Cached for `funding_refresh_seconds`.
+        """
+        now = time.monotonic()
+        if self._funding and (now - self._funding_at) < self.settings.funding_refresh_seconds:
+            return {s: self._funding.get(s, 0.0) for s in symbols}
+
+        rates: dict[str, float] = {}
+
+        def fetch(sym: str) -> tuple[str, float]:
+            try:
+                bars = self.client.candles(f"FUNDING:{sym}", resolution=resolution) or []
+                bars.sort(key=lambda b: b.get("time", 0))
+                if bars:
+                    return sym, _f(bars[-1].get("close"))
+            except Exception as exc:  # noqa: BLE001
+                log.debug("funding history %s failed: %s", sym, exc)
+            return sym, 0.0
+
+        workers = max(1, self.settings.fetch_workers)
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(fetch, sym): sym for sym in symbols}
+            for fut in as_completed(futures):
+                sym, rate = fut.result()
+                rates[sym] = rate
+
+        missing = [s for s in symbols if not rates.get(s)]
+        if missing:
+            try:
+                fallback = self.tickers_map(missing)
+                for sym in missing:
+                    rates[sym] = fallback.get(sym, {}).get("funding_rate", 0.0)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("funding fallback failed: %s", exc)
+
+        self._funding = rates
+        self._funding_at = now
+        return rates
 
     def candles(self, symbols: list[str], resolution: str, limit: int) -> dict[str, list[dict]]:
         """Most-recent `limit` candles per symbol, oldest-first.

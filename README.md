@@ -17,7 +17,10 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
 - Intraday focus: takes profit on target, exits losers on stop/time, and rolls into the next trade.
 - Records every trade in SQLite and scores each strategy by trades, win rate, expectancy, profit factor.
 - Adapts allocation: `learning` (low sample → small risk), `active` (positive edge → full risk),
-  `probation` (no edge → benched, but keeps sampling at `explore_weight` so it can recover).
+  `probation` (no edge → reduced risk, but keeps sampling at `explore_weight` so it can recover).
+- **All strategies keep trading** — learning state only scales risk, it never benches a strategy.
+- Promotion/demotion is decided only after a strategy has taken **10 trades across 10 continuous
+  calendar days** (`min_sample_size` / `promotion_days`).
 - RandomScout is a control group: it runs at reduced risk and is capped to
   `max_random_positions` concurrent positions instead of consuming the whole book.
 - Professional local dashboard with **Start / Stop trading** buttons, live equity/PnL,
@@ -36,17 +39,20 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
 
 ## Strategies
 
-| Name | Style |
-| --- | --- |
-| MomentumRider | Trend following (EMA stack + trend MA) |
-| GoldenCross | EMA fast/slow crossover |
-| BreakoutBlitz | N-bar high/low breakout |
-| ReversionReaper | Z-score mean reversion |
-| RSISwing | RSI overbought/oversold |
-| SqueezePlay | Bollinger Band squeeze breakout |
-| VolumeVortex | Volume spike + directional candle |
-| TrendTrail | Supertrend flip |
-| FundingFarmer | Fade extreme funding rates |
+Each strategy declares the Delta endpoint it derives signals from, and the engine fetches exactly
+that data (`BaseStrategy.endpoints`), so the feed matches what the strategy's name implies.
+
+| Name | Style | Delta endpoint |
+| --- | --- | --- |
+| MomentumRider | Trend following (EMA stack + trend MA) | `candles` |
+| GoldenCross | EMA fast/slow crossover | `candles` |
+| BreakoutBlitz | N-bar high/low breakout | `candles` |
+| ReversionReaper | Z-score mean reversion | `candles` |
+| RSISwing | RSI overbought/oversold | `candles` |
+| SqueezePlay | Bollinger Band squeeze breakout | `candles` |
+| VolumeVortex | Volume spike + directional candle | `candles` (OHLCV volume) |
+| TrendTrail | Supertrend flip | `candles` |
+| FundingFarmer | Fade extreme funding rates | `candles` (`FUNDING:` history) |
 
 ## Requirements
 
@@ -115,8 +121,9 @@ falls back to `DELTA_PROXY_URL`.
 
 Edit `lizard/config.py` for strategy tuning: `risk_pct` (default 2%), `reward_risk` (2.0),
 `max_open_positions` (20), `max_total_leverage` (5x), `max_drawdown_pct` (30% halt),
-`universe_size`, `min_sample_size` (50), `promote_profit_factor` (1.2), ATR/RSI/BB periods,
-the intraday timeframe set (`1m`, `5m`, `15m`), and `max_holding_hours` (6h time-exit).
+`universe_size`, `min_sample_size` (10), `promotion_days` (10), `promote_profit_factor` (1.2),
+ATR/RSI/BB periods, the intraday timeframe set (`1m`, `5m`, `15m`), and `max_holding_hours`
+(6h time-exit).
 
 ## Realism model
 
@@ -126,6 +133,12 @@ Paper P&L is deliberately pessimistic so the learner is not fed optimistic evide
   stop and the target the stop is assumed, and gaps through a level fill at the bar open.
 - **Costs**: half the quoted bid/ask spread plus `slippage_bps` on every fill, taker fees on
   both sides, and funding charged/received per settlement crossed while a position is held.
+- **Per-trade cost breakdown**: every closed trade stores its entry/exit fees, slippage, spread
+  and funding alongside gross and net PnL. The **Costs & Fees** panel (Overview) and the trade/
+  exit/strategy tables show each component, its share of gross, and the total cost per trade.
+- **Gross → costs → net**: realized PnL is reconciled on the dashboard as
+  `gross PnL − total fees/costs = net PnL` (see the Realized PnL card and the Costs & Fees panel),
+  so the fees and funding deducted from every trade are visible, not hidden inside the net number.
 - **Risk caps**: total notional is capped at `max_total_leverage`, and trading halts and
   flattens the book if realized equity breaches `max_drawdown_pct`.
 - **Candles are sorted oldest-first** before slicing, so signals always use the most recent

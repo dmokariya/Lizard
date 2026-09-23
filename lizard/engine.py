@@ -12,7 +12,7 @@ from .learning import plan
 from .market import Market
 from .paper import PaperBroker
 from .store import Store
-from .strategies import STRATEGIES, FundingFarmer
+from .strategies import STRATEGIES
 
 log = logging.getLogger(__name__)
 
@@ -63,23 +63,38 @@ class Engine:
             self.market._universe_at = None
             log.info("reset: learning history and paper account cleared")
 
-    def _best_signal(self, cls, name: str, sym: str, bars_by_tf: dict, ticker: dict | None):
+    def _context(self, cls, sym: str, ticker: dict | None, funding: dict[str, float]) -> dict:
+        """Data payload for one strategy, sourced from the endpoints it declares."""
+        context: dict = {}
+        if "funding" in cls.endpoints:
+            context["funding_rate"] = funding.get(sym, 0.0)
+        return context
+
+    def _best_signal(self, cls, name: str, sym: str, bars_by_tf: dict, ticker: dict | None,
+                     funding: dict[str, float] | None = None):
+        context = self._context(cls, sym, ticker, funding or {})
         for tf in self.s.timeframes:
             bars = bars_by_tf.get(tf, {}).get(sym)
             if not bars:
                 continue
             try:
-                if issubclass(cls, FundingFarmer):
-                    fr = (ticker or {}).get("funding_rate", 0.0) if ticker else 0.0
-                    signals = cls().generate(sym, bars, self.s, funding_rate=fr)
-                else:
-                    signals = cls().generate(sym, bars, self.s)
+                signals = cls().generate(sym, bars, self.s, context=context)
             except Exception as exc:  # noqa: BLE001
                 log.debug("%s %s generate failed: %s", name, sym, exc)
                 continue
             if signals:
                 return signals[0]
         return None
+
+    def _funding_rates(self, strategy_names: list[str], symbols: list[str]) -> dict[str, float]:
+        """Funding rates from the funding endpoint, but only when a strategy needs them."""
+        if not any("funding" in STRATEGIES[n].endpoints for n in strategy_names):
+            return {}
+        try:
+            return self.market.funding_rates(symbols)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("funding rates fetch failed: %s", exc)
+            return {}
 
     def _mid(self, ticker: dict | None, fallback: float) -> float:
         if not ticker:
@@ -126,8 +141,11 @@ class Engine:
             for tf in s.timeframes:
                 bars_by_tf[tf] = self.market.candles(symbols, tf, s.bar_limit)
 
-            strategy_names = [n for n in STRATEGIES if allocations[n]["weight"] > 0 and not STRATEGIES[n].baseline]
+            # Every strategy is allowed to take trades again. Learning state
+            # only scales risk (`weight`), it never benches a strategy outright.
+            strategy_names = [n for n in STRATEGIES if not STRATEGIES[n].baseline]
             per_strategy: dict[str, int] = {n: 0 for n in strategy_names}
+            funding = self._funding_rates(strategy_names, symbols)
 
             # Symbol-major, strategy-shuffled: each symbol is assigned to the first
             # strategy (in a fresh random order) that has a signal. This spreads
@@ -147,7 +165,7 @@ class Engine:
                     if per_strategy[name] >= s.max_per_strategy:
                         continue
                     cls = STRATEGIES[name]
-                    sig = self._best_signal(cls, name, sym, bars_by_tf, ticker)
+                    sig = self._best_signal(cls, name, sym, bars_by_tf, ticker, funding)
                     if sig is None:
                         continue
                     if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"]):
@@ -316,10 +334,18 @@ class Engine:
             pf = st.get("profit_factor", 0.0)
             strategies.append({
                 "name": name,
+                "endpoints": list(STRATEGIES[name].endpoints),
                 "trades": st.get("trades", 0),
                 "wins": st.get("wins", 0),
                 "losses": st.get("losses", 0),
+                "days": st.get("active_days", 0),
+                "span_days": round(st.get("span_days", 0.0), 2),
                 "gross_pnl": round(st.get("gross_pnl", 0.0), 2),
+                "gross_before_cost": round(st.get("gross_before_cost", 0.0), 2),
+                "fees": round(st.get("fees", 0.0), 2),
+                "execution_cost": round(st.get("execution_cost", 0.0), 2),
+                "funding": round(st.get("funding", 0.0), 2),
+                "total_cost": round(st.get("total_cost", 0.0), 2),
                 "win_rate": round(st.get("win_rate", 0.0), 3),
                 "expectancy": round(st.get("expectancy", 0.0), 2),
                 "profit_factor": None if pf == float("inf") else round(pf, 2),
@@ -327,6 +353,7 @@ class Engine:
                 "weight": alloc["weight"],
                 "reason": alloc["reason"],
                 "min_sample_size": self.s.min_sample_size,
+                "required_days": self.s.promotion_days,
             })
         return strategies
 
@@ -350,6 +377,7 @@ class Engine:
             })
         positions.sort(key=lambda x: x["upl"])
 
+        costs = self.store.cost_summary()
         trades = self.store.list_trades(200)
         total_trades = sum(st["trades"] for st in strategies)
         total_wins = sum(st["wins"] for st in strategies)
@@ -368,6 +396,10 @@ class Engine:
             "total_wins": total_wins,
             "total_win_rate": round(total_wins / total_trades, 3) if total_trades else 0.0,
             "total_pnl": round(gross_pnl, 2),
+            "costs": costs,
+            "gross_realized": round(costs["gross_pnl"], 2),
+            "total_cost": round(costs["total_cost"], 2),
+            "net_realized": round(costs["net_pnl"], 2),
             "strategies": strategies,
             "universe": self.market.symbols(),
             "last_pass_at": self.last_pass_at.isoformat() if self.last_pass_at else None,

@@ -19,10 +19,27 @@ CREATE TABLE IF NOT EXISTS trades (
     pnl REAL NOT NULL,
     reason TEXT,
     opened_at TEXT NOT NULL,
-    closed_at TEXT NOT NULL
+    closed_at TEXT NOT NULL,
+    entry_fee REAL NOT NULL DEFAULT 0,
+    exit_fee REAL NOT NULL DEFAULT 0,
+    slippage_cost REAL NOT NULL DEFAULT 0,
+    spread_cost REAL NOT NULL DEFAULT 0,
+    funding REAL NOT NULL DEFAULT 0,
+    gross_pnl REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy);
 """
+
+# Cost columns added after the initial schema; existing databases are migrated
+# in place so old trades keep working (missing values default to 0).
+_COST_COLUMNS: dict[str, str] = {
+    "entry_fee": "REAL NOT NULL DEFAULT 0",
+    "exit_fee": "REAL NOT NULL DEFAULT 0",
+    "slippage_cost": "REAL NOT NULL DEFAULT 0",
+    "spread_cost": "REAL NOT NULL DEFAULT 0",
+    "funding": "REAL NOT NULL DEFAULT 0",
+    "gross_pnl": "REAL NOT NULL DEFAULT 0",
+}
 
 
 class Store:
@@ -32,7 +49,14 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         self.conn.executescript(_SCHEMA)
+        self._migrate()
         self.conn.commit()
+
+    def _migrate(self) -> None:
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(trades)").fetchall()}
+        for name, ddl in _COST_COLUMNS.items():
+            if name not in cols:
+                self.conn.execute(f"ALTER TABLE trades ADD COLUMN {name} {ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -41,8 +65,9 @@ class Store:
     def record_trade(self, fill) -> None:
         with self._lock:
             self.conn.execute(
-                "INSERT INTO trades (strategy, symbol, side, qty, entry_price, exit_price, pnl, reason, opened_at, closed_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO trades (strategy, symbol, side, qty, entry_price, exit_price, pnl, reason,"
+                " opened_at, closed_at, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     fill.strategy,
                     fill.symbol,
@@ -54,6 +79,12 @@ class Store:
                     fill.reason,
                     fill.opened_at,
                     fill.closed_at,
+                    getattr(fill, "entry_fee", 0.0),
+                    getattr(fill, "exit_fee", 0.0),
+                    getattr(fill, "slippage_cost", 0.0),
+                    getattr(fill, "spread_cost", 0.0),
+                    getattr(fill, "funding", 0.0),
+                    getattr(fill, "gross_pnl", 0.0),
                 ),
             )
             self.conn.commit()
@@ -149,7 +180,16 @@ class Store:
                        SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) AS losses,
                        SUM(pnl) AS gross_pnl,
                        SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END) AS gross_win,
-                       SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END) AS gross_loss
+                       SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END) AS gross_loss,
+                       COUNT(DISTINCT date(closed_at)) AS active_days,
+                       COALESCE((julianday(MAX(closed_at)) - julianday(MIN(closed_at))), 0.0) AS span_days,
+                       MIN(closed_at) AS first_at,
+                       MAX(closed_at) AS last_at,
+                       COALESCE(SUM(gross_pnl), 0.0) AS gross_before_cost,
+                       COALESCE(SUM(entry_fee + exit_fee), 0.0) AS fees,
+                       COALESCE(SUM(slippage_cost + spread_cost), 0.0) AS execution_cost,
+                       COALESCE(SUM(funding), 0.0) AS funding,
+                       COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost
                 FROM trades GROUP BY strategy
                 """
             ).fetchall()
@@ -168,7 +208,52 @@ class Store:
                 "win_rate": (r["wins"] / trades) if trades else 0.0,
                 "expectancy": (r["gross_pnl"] / trades) if trades else 0.0,
                 "profit_factor": (gross_win / abs(gross_loss)) if gross_loss < 0 else float("inf"),
+                "active_days": r["active_days"] or 0,
+                "span_days": r["span_days"] or 0.0,
+                "first_at": r["first_at"],
+                "last_at": r["last_at"],
+                "gross_before_cost": r["gross_before_cost"] or 0.0,
+                "fees": r["fees"] or 0.0,
+                "execution_cost": r["execution_cost"] or 0.0,
+                "funding": r["funding"] or 0.0,
+                "total_cost": r["total_cost"] or 0.0,
             }
+        return out
+
+    def cost_summary(self) -> dict:
+        """Aggregate trading costs across every closed trade."""
+        with self._lock:
+            r = self.conn.execute(
+                """
+                SELECT COUNT(*) AS trades,
+                       COALESCE(SUM(entry_fee), 0.0) AS entry_fees,
+                       COALESCE(SUM(exit_fee), 0.0) AS exit_fees,
+                       COALESCE(SUM(entry_fee + exit_fee), 0.0) AS fees,
+                       COALESCE(SUM(slippage_cost), 0.0) AS slippage_cost,
+                       COALESCE(SUM(spread_cost), 0.0) AS spread_cost,
+                       COALESCE(SUM(slippage_cost + spread_cost), 0.0) AS execution_cost,
+                       COALESCE(SUM(funding), 0.0) AS funding,
+                       COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost,
+                       COALESCE(SUM(gross_pnl), 0.0) AS gross_pnl,
+                       COALESCE(SUM(pnl), 0.0) AS net_pnl
+                FROM trades
+                """
+            ).fetchone()
+        trades = r["trades"] or 0
+        out = {
+            "trades": trades,
+            "entry_fees": r["entry_fees"] or 0.0,
+            "exit_fees": r["exit_fees"] or 0.0,
+            "fees": r["fees"] or 0.0,
+            "slippage_cost": r["slippage_cost"] or 0.0,
+            "spread_cost": r["spread_cost"] or 0.0,
+            "execution_cost": r["execution_cost"] or 0.0,
+            "funding": r["funding"] or 0.0,
+            "total_cost": r["total_cost"] or 0.0,
+            "gross_pnl": r["gross_pnl"] or 0.0,
+            "net_pnl": r["net_pnl"] or 0.0,
+        }
+        out["avg_cost_per_trade"] = (out["total_cost"] / trades) if trades else 0.0
         return out
 
     def reset(self) -> None:

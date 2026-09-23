@@ -63,11 +63,15 @@ class Settings:
     bar_limit: int = 300
     max_holding_hours: float = 6.0
 
-    # Learning.
-    min_sample_size: int = 50
+    # Learning. A strategy must take at least `min_sample_size` trades spread
+    # over `promotion_days` consecutive calendar days before it can be promoted
+    # or demoted; until then it stays in `learning` and keeps trading.
+    min_sample_size: int = 10
+    promotion_days: int = 10
     promote_expectancy: float = 0.0
     promote_profit_factor: float = 1.2
     explore_weight: float = 0.05    # benched strategies keep sampling at this weight
+    funding_refresh_seconds: int = 3600  # funding-rate history cache TTL
 
     # Indicators.
     atr_period: int = 14

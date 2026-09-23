@@ -99,12 +99,17 @@ class Dashboard:
     def _exits_payload(self) -> dict:
         return {
             "summary": self.engine.store.exit_summary(),
+            "costs": self.engine.store.cost_summary(),
             "trades": self.engine.store.list_trades(limit=500),
         }
 
     def _learning_payload(self) -> dict:
         strategies = [s for s in self.engine.strategy_view() if s["state"] in ("learning", "probation")]
-        return {"min_sample_size": self.engine.s.min_sample_size, "strategies": strategies}
+        return {
+            "min_sample_size": self.engine.s.min_sample_size,
+            "promotion_days": self.engine.s.promotion_days,
+            "strategies": strategies,
+        }
 
     def _decisions_payload(self) -> dict:
         return {"strategies": self.engine.strategy_view()}
@@ -340,11 +345,12 @@ td.num{font-variant-numeric:tabular-nums}
   <section id="view-overview" class="view active">
     <div class="cards">
       <div class="card"><div class="label">Total Equity</div><div class="val" id="c_equity">—</div><div class="sub" id="c_equitySub">—</div></div>
-      <div class="card"><div class="label">Realized PnL</div><div class="val" id="c_realized">—</div><div class="sub">closed trades</div></div>
+      <div class="card"><div class="label">Realized PnL (net)</div><div class="val" id="c_realized">—</div><div class="sub" id="c_realizedSub">gross — − costs —</div></div>
       <div class="card"><div class="label">Unrealized PnL</div><div class="val" id="c_unrealized">—</div><div class="sub" id="c_openSub">—</div></div>
       <div class="card"><div class="label">Open Positions</div><div class="val" id="c_open">—</div><div class="sub">of universe</div></div>
       <div class="card"><div class="label">Total Trades</div><div class="val" id="c_trades">—</div><div class="sub" id="c_winrate">—</div></div>
-      <div class="card"><div class="label">Net PnL (all)</div><div class="val" id="c_totalpnl">—</div><div class="sub" id="c_avg">—</div></div>
+      <div class="card"><div class="label">Gross Realized</div><div class="val" id="c_grossrealized">—</div><div class="sub">before fees &amp; costs</div></div>
+      <div class="card"><div class="label">Total Costs</div><div class="val neg" id="c_costs">—</div><div class="sub" id="c_costsSub">fees + slippage + funding</div></div>
     </div>
 
     <div class="section">
@@ -358,15 +364,23 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Strategies &amp; Learning Decisions <span class="count" id="stratCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>State</th><th>Weight</th><th class="num">Trades</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th>Decision</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
         <tbody id="stratBody"></tbody>
+      </table></div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">Costs &amp; Fees <span class="count" id="costCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Component</th><th class="num">Total</th><th class="num">Avg / Trade</th><th class="num">% of Gross</th></tr></thead>
+        <tbody id="costBody"></tbody>
       </table></div>
     </div>
 
     <div class="section">
       <div class="section-head">Recent Trade History <span class="count" id="tradeCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Closed</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">PnL</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Closed</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th>Reason</th></tr></thead>
         <tbody id="tradeBody"></tbody>
       </table></div>
     </div>
@@ -381,7 +395,7 @@ td.num{font-variant-numeric:tabular-nums}
         <input class="input" id="otSearch" placeholder="Search symbol / strategy / reason">
       </div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Closed</th><th>Opened</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">PnL</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Closed</th><th>Opened</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th>Reason</th></tr></thead>
         <tbody id="otBody"></tbody>
       </table></div>
       <div class="pager">
@@ -397,7 +411,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Exit Events <span class="count" id="exCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Closed</th><th>Symbol</th><th>Strategy</th><th>Side</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">PnL</th><th class="num">Held</th><th>Exit</th></tr></thead>
+        <thead><tr><th>Closed</th><th>Symbol</th><th>Strategy</th><th>Side</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">Held</th><th>Exit</th></tr></thead>
         <tbody id="exBody"></tbody>
       </table></div>
     </div>
@@ -407,7 +421,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Learning — strategies accumulating evidence <span class="count" id="lnCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>State</th><th>Progress</th><th class="num">Trades</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Gross PnL</th><th>Decision</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Progress</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Gross PnL</th><th>Decision</th></tr></thead>
         <tbody id="lnBody"></tbody>
       </table></div>
     </div>
@@ -417,7 +431,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Decisions — allocation per strategy <span class="count" id="dcCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>State</th><th>Weight</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th>Decision</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
         <tbody id="dcBody"></tbody>
       </table></div>
     </div>
@@ -505,6 +519,11 @@ const reasonBadge = (r) => {
   const k = (r==='stop'||r==='target'||r==='time'||r==='liquidation') ? r : 'other';
   return '<span class="rb '+k+'">'+esc(r||'—')+'</span>';
 };
+const feesOf = (t) => (t.entry_fee||0)+(t.exit_fee||0);
+const execOf = (t) => (t.slippage_cost||0)+(t.spread_cost||0);
+const costCells = (t) => `<td class="num">${pnl(t.gross_pnl)}</td>`+
+  `<td class="num">${fmt(feesOf(t))}</td><td class="num">${fmt(execOf(t))}</td>`+
+  `<td class="num ${cls(t.funding)}">${pnl(t.funding)}</td>`;
 
 let currentView='overview';
 let tradeOffset=0;
@@ -552,17 +571,36 @@ async function poll(){
 function renderOverview(d){
   document.getElementById('c_equity').textContent='$'+fmt(d.total_equity);
   document.getElementById('c_equitySub').textContent='base $'+fmt(d.equity);
-  document.getElementById('c_realized').textContent='$'+pnl(d.realized);
-  document.getElementById('c_realized').className='val '+cls(d.realized);
+  const c=d.costs||{};
+  document.getElementById('c_realized').textContent='$'+pnl(c.net_pnl);
+  document.getElementById('c_realized').className='val '+cls(c.net_pnl);
+  document.getElementById('c_realizedSub').textContent='gross $'+pnl(c.gross_pnl)+' − costs $'+fmt(c.total_cost);
   document.getElementById('c_unrealized').textContent='$'+pnl(d.unrealized);
   document.getElementById('c_unrealized').className='val '+cls(d.unrealized);
   document.getElementById('c_open').textContent=d.open_positions;
   document.getElementById('c_openSub').textContent=(d.universe||[]).length+' symbols';
   document.getElementById('c_trades').textContent=d.total_trades;
   document.getElementById('c_winrate').textContent='win rate '+(d.total_win_rate*100).toFixed(1)+'%';
-  document.getElementById('c_totalpnl').textContent='$'+pnl(d.total_pnl);
-  document.getElementById('c_totalpnl').className='val '+cls(d.total_pnl);
-  document.getElementById('c_avg').textContent='avg '+(d.total_trades?'$'+pnl(d.total_pnl/d.total_trades):'—');
+  document.getElementById('c_grossrealized').textContent='$'+pnl(c.gross_pnl);
+  document.getElementById('c_grossrealized').className='val '+cls(c.gross_pnl);
+  document.getElementById('c_costs').textContent='$'+fmt(c.total_cost);
+  document.getElementById('c_costsSub').textContent='fees $'+fmt(c.fees)+' · exec $'+fmt(c.execution_cost)+' · funding $'+fmt(c.funding);
+  const cg=Math.abs(c.gross_pnl)||0;
+  const costRows=`<tr><td class="reason">Gross PnL (pre-cost)</td>`+
+    `<td class="num ${cls(c.gross_pnl)}">${pnl(c.gross_pnl)}</td><td class="num">—</td><td class="num">—</td></tr>`+
+    [
+      ['Entry fees', c.entry_fees],['Exit fees', c.exit_fees],['Slippage', c.slippage_cost],
+      ['Spread', c.spread_cost],['Funding', c.funding],
+    ].map(([label,val])=>`<tr><td>${label}</td><td class="num">${fmt(val)}</td>`+
+      `<td class="num">${fmt(c.trades?val/c.trades:0)}</td>`+
+      `<td class="num">${cg?(Math.abs(val)/cg*100).toFixed(1)+'%':'—'}</td></tr>`).join('')+
+    `<tr><td class="reason">Total cost (−)</td><td class="num neg">${fmt(c.total_cost)}</td>`+
+    `<td class="num">${fmt(c.trades?c.total_cost/c.trades:0)}</td>`+
+    `<td class="num">${cg?(c.total_cost/cg*100).toFixed(1)+'%':'—'}</td></tr>`+
+    `<tr><td class="reason">Net PnL (= gross − cost)</td>`+
+    `<td class="num ${cls(c.net_pnl)}">${pnl(c.net_pnl)}</td><td class="num">—</td><td class="num">—</td></tr>`;
+  document.getElementById('costBody').innerHTML=costRows;
+  document.getElementById('costCount').textContent=fmtInt(c.trades||0)+' trades';
 
   const ps=(d.positions||[]).map(p=>`<tr>
     <td>${esc(p.symbol)}</td><td>${esc(p.strategy)}</td>
@@ -575,11 +613,13 @@ function renderOverview(d){
 
   const ss=(d.strategies||[]).map(s=>`<tr>
     <td>${esc(s.name)}</td>
+    <td class="reason">${esc((s.endpoints||[]).join(', '))}</td>
     <td><span class="badge ${s.state}">${s.state}</span></td>
-    <td>${s.weight}</td><td class="num">${s.trades}</td><td class="num">${s.wins}</td>
+    <td>${s.weight}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td><td class="num">${s.wins}</td>
     <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
     <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
+    <td class="num neg">${fmt(s.total_cost)}</td>
     <td class="reason">${esc(s.reason)}</td></tr>`).join('');
   document.getElementById('stratBody').innerHTML=ss;
   document.getElementById('stratCount').textContent=(d.strategies||[]).length+' strategies';
@@ -589,8 +629,9 @@ function renderOverview(d){
     <td>${esc(t.strategy)}</td><td>${esc(t.symbol)}</td>
     <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
     <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td>
+    ${costCells(t)}
     <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td><td>${reasonBadge(t.reason)}</td></tr>`).join('');
-  document.getElementById('tradeBody').innerHTML=ts||'<tr><td colspan="9" class="empty">No closed trades yet</td></tr>';
+  document.getElementById('tradeBody').innerHTML=ts||'<tr><td colspan="13" class="empty">No closed trades yet</td></tr>';
   document.getElementById('tradeCount').textContent=(d.trades||[]).length+' recent';
 }
 
@@ -618,8 +659,9 @@ async function loadTrades(reset){
     <td>${esc(t.strategy)}</td><td>${esc(t.symbol)}</td>
     <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
     <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td>
+    ${costCells(t)}
     <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td><td>${reasonBadge(t.reason)}</td></tr>`).join('');
-  document.getElementById('otBody').innerHTML=rows||'<tr><td colspan="10" class="empty">No trades match</td></tr>';
+  document.getElementById('otBody').innerHTML=rows||'<tr><td colspan="14" class="empty">No trades match</td></tr>';
   document.getElementById('otCount').textContent=tradeTotal+' trades';
   const from=tradeTotal?tradeOffset+1:0, to=Math.min(tradeOffset+tradeLimit,tradeTotal);
   document.getElementById('otPage').textContent=from+'–'+to+' of '+tradeTotal;
@@ -630,21 +672,29 @@ async function loadTrades(reset){
 async function loadExits(){
   let d={};
   try{ d=await (await fetch('/api/exits')).json(); }catch(e){ return; }
+  const c=d.costs||{};
+  const costCards=[
+    ['Fees', c.fees], ['Execution (slip+spread)', c.execution_cost],
+    ['Funding', c.funding], ['Total cost', c.total_cost],
+  ].map(([label,val])=>`<div class="card"><div class="label">${esc(label)}</div>
+    <div class="val neg">$${fmt(val)}</div>
+    <div class="sub">${fmtInt(c.trades||0)} trades · avg $${fmt(c.trades?val/c.trades:0)}</div></div>`).join('');
   const cards=(d.summary||[]).map(s=>`<div class="card">
     <div class="label">${esc(s.reason)} exit</div>
     <div class="val ${cls(s.pnl)}">${pnl(s.pnl)}</div>
     <div class="sub">${s.trades} trades · ${(s.win_rate*100).toFixed(0)}% win · avg ${pnl(s.avg_pnl)}</div>
     <div class="sub">avg hold ${dur(s.avg_holding_seconds)}</div></div>`).join('');
-  document.getElementById('exSummary').innerHTML=cards||'<div class="empty" style="grid-column:1/-1">No exits yet</div>';
+  document.getElementById('exSummary').innerHTML=costCards+cards;
   const rows=(d.trades||[]).map(t=>`<tr>
     <td class="reason">${dt(t.closed_at)}</td>
     <td>${esc(t.symbol)}</td><td>${esc(t.strategy)}</td>
     <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
     <td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td>
+    ${costCells(t)}
     <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>
     <td class="num reason">${dur(t.holding_seconds)}</td>
     <td>${reasonBadge(t.reason)}</td></tr>`).join('');
-  document.getElementById('exBody').innerHTML=rows||'<tr><td colspan="9" class="empty">No exit events yet</td></tr>';
+  document.getElementById('exBody').innerHTML=rows||'<tr><td colspan="13" class="empty">No exit events yet</td></tr>';
   document.getElementById('exCount').textContent=(d.trades||[]).length+' exits';
 }
 
@@ -654,18 +704,24 @@ async function loadLearning(){
   const list=d.strategies||[];
   const rows=list.map(s=>{
     const need=s.min_sample_size||1;
+    const needDays=s.required_days||1;
     const pct=Math.min(100,(s.trades/need)*100);
+    const pctDays=Math.min(100,((s.days||0)/needDays)*100);
+    const ep=(s.endpoints||[]).join(', ');
     return `<tr>
       <td>${esc(s.name)}</td>
+      <td class="reason">${esc(ep)}</td>
       <td><span class="badge ${s.state}">${s.state}</span></td>
-      <td style="min-width:170px"><div class="bar"><div style="width:${pct}%;background:var(--amber)"></div></div></td>
+      <td style="min-width:170px"><div class="bar"><div style="width:${pct}%;background:var(--amber)"></div></div>
+        <div class="bar" style="margin-top:4px"><div style="width:${pctDays}%;background:var(--accent)"></div></div></td>
       <td class="num">${s.trades}/${need}</td>
+      <td class="num">${s.days||0}/${needDays}</td>
       <td class="num">${s.wins}</td>
       <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
       <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
       <td class="reason">${esc(s.reason)}</td></tr>`;
   }).join('');
-  document.getElementById('lnBody').innerHTML=rows||'<tr><td colspan="8" class="empty">No strategies are learning right now</td></tr>';
+  document.getElementById('lnBody').innerHTML=rows||'<tr><td colspan="10" class="empty">No strategies are learning right now</td></tr>';
   document.getElementById('lnCount').textContent=list.length+' learning';
 }
 
@@ -675,13 +731,15 @@ async function loadDecisions(){
   const list=d.strategies||[];
   const rows=list.map(s=>`<tr>
     <td>${esc(s.name)}</td>
+    <td class="reason">${esc((s.endpoints||[]).join(', '))}</td>
     <td><span class="badge ${s.state}">${s.state}</span></td>
-    <td>${s.weight}</td><td class="num">${s.trades}</td>
+    <td>${s.weight}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td>
     <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
     <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
+    <td class="num neg">${fmt(s.total_cost)}</td>
     <td class="reason">${esc(s.reason)}</td></tr>`).join('');
-  document.getElementById('dcBody').innerHTML=rows||'<tr><td colspan="9" class="empty">No strategies</td></tr>';
+  document.getElementById('dcBody').innerHTML=rows||'<tr><td colspan="12" class="empty">No strategies</td></tr>';
   document.getElementById('dcCount').textContent=list.length+' decisions';
 }
 
