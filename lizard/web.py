@@ -179,6 +179,8 @@ class Dashboard:
                     self._json(dashboard._exits_payload())
                 elif parsed.path == "/api/pnl":
                     self._json(dashboard._pnl_payload())
+                elif parsed.path == "/api/wallet":
+                    self._json(dashboard.engine.wallet_view())
                 elif parsed.path == "/api/learning":
                     self._json(dashboard._learning_payload())
                 elif parsed.path == "/api/decisions":
