@@ -224,6 +224,17 @@ class Dashboard:
                 elif self.path == "/api/reset":
                     dashboard.engine.request_reset()
                     self._json({"ok": True, "reset": True})
+                elif self.path in ("/api/wallet/deposit", "/api/wallet/withdraw"):
+                    body = self._body()
+                    try:
+                        amount = float(body.get("amount") or 0)
+                    except (TypeError, ValueError):
+                        amount = 0.0
+                    note = str(body.get("note") or "")
+                    if self.path.endswith("/deposit"):
+                        self._json(dashboard.engine.wallet_deposit(amount, note))
+                    else:
+                        self._json(dashboard.engine.wallet_withdraw(amount, note))
                 else:
                     self._json({"ok": False, "error": "not found"}, 404)
 
@@ -384,6 +395,26 @@ td.num{font-variant-numeric:tabular-nums}
       <div class="card"><div class="label">Book Leverage</div><div class="val" id="c_lev">—</div><div class="sub" id="c_levSub">gross exposure</div></div>
       <div class="card"><div class="label">Entry Skips</div><div class="val" id="c_skips">—</div><div class="sub" id="c_skipsSub">cooldown / width gate</div></div>
       <div class="card"><div class="label">Open Questions</div><div class="val" id="c_questions">—</div><div class="sub" id="c_questionsSub">tap for details</div></div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">Wallet <span class="count" id="walletCount"></span></div>
+      <div class="cards">
+        <div class="card"><div class="label">Wallet Balance</div><div class="val" id="w_balance">—</div><div class="sub" id="w_balanceSub">—</div></div>
+        <div class="card"><div class="label">Total Deposited</div><div class="val pos" id="w_deposits">—</div><div class="sub">into wallet</div></div>
+        <div class="card"><div class="label">Total Withdrawn</div><div class="val neg" id="w_withdrawals">—</div><div class="sub">out of wallet</div></div>
+        <div class="card"><div class="label">Realized PnL</div><div class="val" id="w_pnl">—</div><div class="sub">trading result</div></div>
+      </div>
+      <div class="controls">
+        <input class="input" id="w_amount" type="number" step="0.01" min="0" placeholder="Amount (USD)">
+        <button class="btn" onclick="walletTx('deposit')">Deposit</button>
+        <button class="btn" onclick="walletTx('withdraw')">Withdraw</button>
+        <span class="logpath" id="w_msg"></span>
+      </div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>At</th><th>Kind</th><th class="num">Amount</th><th>Note</th></tr></thead>
+        <tbody id="walletBody"></tbody>
+      </table></div>
     </div>
 
     <div class="section">
@@ -653,9 +684,37 @@ async function poll(){
   if(currentView==='overview') renderOverview(d);
 }
 
+function renderWallet(w){
+  if(!document.getElementById('w_balance')) return;
+  document.getElementById('w_balance').textContent='$'+fmt(w.balance);
+  document.getElementById('w_balanceSub').textContent='starting $'+fmt(w.starting_equity)+' · net deposits $'+fmt(w.net_deposits);
+  document.getElementById('w_deposits').textContent='$'+fmt(w.deposits);
+  document.getElementById('w_withdrawals').textContent='$'+fmt(w.withdrawals);
+  document.getElementById('w_pnl').textContent='$'+pnl(w.realized_pnl);
+  document.getElementById('w_pnl').className='val '+cls(w.realized_pnl);
+  const rows=(w.transactions||[]).map(t=>`<tr>
+    <td class="reason">${dt(t.at)}</td>
+    <td>${esc(t.kind)}</td>
+    <td class="num ${t.kind==='deposit'?'pos':'neg'}">${t.kind==='deposit'?'+':'−'}${fmt(t.amount)}</td>
+    <td class="reason">${esc(t.note||'')}</td></tr>`).join('');
+  document.getElementById('walletBody').innerHTML=rows||'<tr><td colspan="4" class="empty">No transactions</td></tr>';
+  document.getElementById('walletCount').textContent=(w.transactions||[]).length+' transactions';
+}
+
+async function walletTx(kind){
+  const amt=parseFloat(document.getElementById('w_amount').value);
+  const msg=document.getElementById('w_msg');
+  if(!amt||amt<=0){ msg.textContent='enter a positive amount'; return; }
+  let d={};
+  try{ d=await (await fetch('/api/wallet/'+kind,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({amount:amt})})).json(); }catch(e){ return; }
+  msg.textContent = d.ok ? (kind+' recorded — balance $'+fmt(d.balance)) : (d.error||'failed');
+  if(d.ok) poll();
+}
+
 function renderOverview(d){
   document.getElementById('c_equity').textContent='$'+fmt(d.total_equity);
   document.getElementById('c_equitySub').textContent='base $'+fmt(d.equity);
+  renderWallet(d.wallet||{});
   const c=d.costs||{};
   document.getElementById('c_realized').textContent='$'+pnl(c.net_pnl);
   document.getElementById('c_realized').className='val '+cls(c.net_pnl);

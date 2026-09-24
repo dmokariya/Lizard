@@ -74,11 +74,18 @@ class PaperBroker:
     """Local paper broker. Fills at mid + slippage and charges taker fees, so
     the evidence the learner consumes reflects realistic costs."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, starting_equity: float | None = None,
+                 realized: float = 0.0) -> None:
         self.s = settings
-        self.equity = settings.starting_equity
-        self.realized = 0.0
+        self.equity = settings.starting_equity if starting_equity is None else starting_equity
+        self.realized = realized
         self.positions: dict[str, Position] = {}
+
+    def deposit(self, amount: float) -> None:
+        self.equity += amount
+
+    def withdraw(self, amount: float) -> None:
+        self.equity -= amount
 
     def slippage(self, price: float) -> float:
         return price * (self.s.slippage_bps / 10_000.0)
@@ -161,7 +168,10 @@ class PaperBroker:
         if pos.side == "short":
             funding_cost = -funding_cost
         net = gross - pos.entry_fee - exit_fee - slippage_cost - spread_cost - funding_cost
-        self.equity += net
+        # The entry fee was already deducted from equity at open, but it is still
+        # part of `net` here, so add it back to avoid double-counting it in the
+        # wallet balance.
+        self.equity += net + pos.entry_fee
         self.realized += net
         return_pct = (net / pos.notional * 100.0) if pos.notional else 0.0
         return Fill(

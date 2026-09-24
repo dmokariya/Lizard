@@ -31,8 +31,9 @@ class Engine:
         self.market = Market(self.client, settings)
         self.desk = DeltaDesk(self.client, settings)
         self.feed = DeltaFeed(self.client, settings)
-        self.broker = PaperBroker(settings)
         self.store = Store(settings.db_path)
+        wallet = self.store.wallet_summary(settings.starting_equity)
+        self.broker = PaperBroker(settings, starting_equity=wallet["balance"], realized=wallet["realized_pnl"])
         self.last_pass_at: datetime | None = None
         self.trading_enabled = True
         self._reset_pending = False
@@ -61,6 +62,47 @@ class Engine:
 
     def request_reset(self) -> None:
         self._reset_pending = True
+
+    def wallet_deposit(self, amount: float, note: str = "") -> dict:
+        if amount <= 0:
+            return {"ok": False, "error": "amount must be positive"}
+        tx = self.store.wallet_deposit(amount, note)
+        self.broker.deposit(amount)
+        log.info("WALLET deposit %.2f (%s)", amount, note or "-")
+        return {"ok": True, "transaction": tx, "balance": round(self.broker.equity, 2)}
+
+    def wallet_withdraw(self, amount: float, note: str = "") -> dict:
+        if amount <= 0:
+            return {"ok": False, "error": "amount must be positive"}
+        if amount > self.broker.equity:
+            return {"ok": False, "error": "insufficient wallet balance",
+                    "balance": round(self.broker.equity, 2)}
+        tx = self.store.wallet_withdraw(amount, note)
+        self.broker.withdraw(amount)
+        log.info("WALLET withdraw %.2f (%s)", amount, note or "-")
+        return {"ok": True, "transaction": tx, "balance": round(self.broker.equity, 2)}
+
+    def wallet_view(self) -> dict:
+        summary = self.store.wallet_summary(self.s.starting_equity)
+        return {
+            "starting_equity": self.s.starting_equity,
+            "balance": round(self.broker.equity, 2),
+            "total_equity": round(self.broker.equity + self._unrealized(), 2),
+            "deposits": round(summary["deposits"], 2),
+            "withdrawals": round(summary["withdrawals"], 2),
+            "net_deposits": round(summary["net_deposits"], 2),
+            "realized_pnl": round(self.broker.realized, 2),
+            "transactions": self.store.wallet_transactions(100),
+        }
+
+    def _unrealized(self) -> float:
+        total = 0.0
+        for sym, p in self.broker.positions.items():
+            ticker = self._last_tickers.get(sym)
+            mark = self._mid(ticker, p.entry_price)
+            direction = 1.0 if p.side == "long" else -1.0
+            total += (mark - p.entry_price) * direction * p.qty * p.contract_value
+        return total
 
     def drain_actions(self) -> None:
         if self._reset_pending:
@@ -568,6 +610,7 @@ class Engine:
             "unrealized": round(unrealized_total, 2),
             "total_equity": round(self.broker.equity + unrealized_total, 2),
             "open_positions": len(self.broker.positions),
+            "wallet": self.wallet_view(),
             "skips": dict(self._skips),
             "reentry_cooldown_min": self.s.reentry_cooldown_min,
             "min_risk_cost_mult": self.s.min_risk_cost_mult,

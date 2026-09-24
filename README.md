@@ -51,6 +51,11 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
   stop distance is smaller than `min_risk_cost_mult` (3) x the round-trip execution cost
   (fees + slippage + spread). RandomScout is exempt from both filters so the control sample stays
   unbiased. The dashboard shows running **Entry Skips** counts.
+- **Wallet**: the paper account is a wallet — it starts at `starting_equity` (10,000) and the
+  broker sizes every position from the live wallet balance, so it can only trade what is actually
+  in the wallet. Realized gains flow back into it, and you can deposit/withdraw from the dashboard
+  (persisted to the store, so the balance survives restarts). The Wallet panel shows balance,
+  deposits, withdrawals, realized PnL, and the transaction history.
 - **PnL dashboard tab**: splits every closed trade into **today** vs **all-time** at the day
   boundary (`pnl_day_offset_hours`, default UTC midnight), and into **winning vs losing** lists
   (today's winners/losers and prior-day winners/losers separately). Fees are broken out line-by-line
@@ -153,7 +158,8 @@ falls back to `DELTA_PROXY_URL`.
 
 ## Configuration
 
-Edit `lizard/config.py` for strategy tuning: `risk_pct` (default 2%), `reward_risk` (2.0),
+Edit `lizard/config.py` for strategy tuning: `starting_equity` (10,000 — initial wallet),
+`risk_pct` (default 2%), `reward_risk` (2.0),
 `max_open_positions` (100 soft cap — the leverage bound is what limits the book),
 `max_total_leverage` (10x), `max_drawdown_pct` (50% halt),
 `universe_size`, `min_sample_size` (10), `promotion_days` (10), `promote_profit_factor` (1.2),

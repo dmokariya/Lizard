@@ -31,8 +31,10 @@ class Settings:
     log_path: str = str(ROOT / "lizard.log")
     port: int = 4002
 
-    # Paper account.
-    starting_equity: float = 100_000.0
+    # Paper account. `starting_equity` is the initial wallet balance; the broker
+    # sizes every position from the live wallet (equity), so it can only trade
+    # what is actually in the wallet.
+    starting_equity: float = 10_000.0
     taker_fee: float = 0.0005
     maker_fee: float = 0.0002
     slippage_bps: float = 3.0       # market-impact slippage per side

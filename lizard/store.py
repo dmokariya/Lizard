@@ -34,6 +34,13 @@ CREATE TABLE IF NOT EXISTS trades (
     return_pct REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy);
+CREATE TABLE IF NOT EXISTS wallet (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    amount REAL NOT NULL,
+    note TEXT,
+    at TEXT NOT NULL
+);
 """
 
 # Columns added after the initial schema; existing databases are migrated in
@@ -437,4 +444,56 @@ class Store:
     def reset(self) -> None:
         with self._lock:
             self.conn.execute("DELETE FROM trades")
+            self.conn.execute("DELETE FROM wallet")
             self.conn.commit()
+
+    def wallet_deposit(self, amount: float, note: str = "") -> dict:
+        at = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO wallet (kind, amount, note, at) VALUES (?,?,?,?)",
+                ("deposit", amount, note, at),
+            )
+            self.conn.commit()
+        return {"kind": "deposit", "amount": amount, "note": note, "at": at}
+
+    def wallet_withdraw(self, amount: float, note: str = "") -> dict:
+        at = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO wallet (kind, amount, note, at) VALUES (?,?,?,?)",
+                ("withdraw", amount, note, at),
+            )
+            self.conn.commit()
+        return {"kind": "withdraw", "amount": amount, "note": note, "at": at}
+
+    def wallet_transactions(self, limit: int = 100) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM wallet ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def realized_pnl(self) -> float:
+        with self._lock:
+            row = self.conn.execute("SELECT COALESCE(SUM(pnl), 0.0) AS v FROM trades").fetchone()
+        return float(row["v"] or 0.0)
+
+    def wallet_summary(self, starting_equity: float) -> dict:
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN kind='deposit' THEN amount ELSE 0 END), 0.0) AS dep,"
+                " COALESCE(SUM(CASE WHEN kind='withdraw' THEN amount ELSE 0 END), 0.0) AS wd"
+                " FROM wallet"
+            ).fetchone()
+        deposits = float(r["dep"] or 0.0)
+        withdrawals = float(r["wd"] or 0.0)
+        net = deposits - withdrawals
+        realized = self.realized_pnl()
+        return {
+            "deposits": deposits,
+            "withdrawals": withdrawals,
+            "net_deposits": net,
+            "realized_pnl": realized,
+            "balance": starting_equity + net + realized,
+        }
