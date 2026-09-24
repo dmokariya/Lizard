@@ -274,6 +274,9 @@ class Engine:
         """
         best: float | None = None
         worst: float | None = None
+        risk = abs(pos.entry_price - pos.stop_price)
+        trigger = self.s.trail_trigger_r * risk
+        trail = self.s.trail_distance_r * risk
         for b in bars:
             try:
                 t = float(b.get("time", 0))
@@ -287,15 +290,21 @@ class Engine:
             if pos.side == "long":
                 best = h if best is None else max(best, h)
                 worst = low if worst is None else min(worst, low)
-                if low <= pos.stop_price:
-                    return min(pos.stop_price, o), "stop", best, worst
+                eff_stop = pos.stop_price
+                if risk > 0 and best - pos.entry_price >= trigger:
+                    eff_stop = max(eff_stop, best - trail)
+                if low <= eff_stop:
+                    return min(eff_stop, o), ("trail" if eff_stop > pos.stop_price else "stop"), best, worst
                 if h >= pos.target_price:
                     return max(pos.target_price, o), "target", best, worst
             else:
                 best = low if best is None else min(best, low)
                 worst = h if worst is None else max(worst, h)
-                if h >= pos.stop_price:
-                    return max(pos.stop_price, o), "stop", best, worst
+                eff_stop = pos.stop_price
+                if risk > 0 and pos.entry_price - best >= trigger:
+                    eff_stop = min(eff_stop, best + trail)
+                if h >= eff_stop:
+                    return max(eff_stop, o), ("trail" if eff_stop < pos.stop_price else "stop"), best, worst
                 if low <= pos.target_price:
                     return min(pos.target_price, o), "target", best, worst
         return None, None, best, worst
@@ -432,6 +441,7 @@ class Engine:
 
         costs = self.store.cost_summary()
         excursions = self.store.excursion_summary()
+        gross_exposure = self.broker.total_notional()
         trades = self.store.list_trades(200)
         total_trades = sum(st["trades"] for st in strategies)
         total_wins = sum(st["wins"] for st in strategies)
@@ -444,6 +454,10 @@ class Engine:
             "unrealized": round(unrealized_total, 2),
             "total_equity": round(self.broker.equity + unrealized_total, 2),
             "open_positions": len(self.broker.positions),
+            "gross_exposure": round(gross_exposure, 2),
+            "book_leverage": round(gross_exposure / self.broker.equity, 2) if self.broker.equity else 0.0,
+            "max_total_leverage": self.s.max_total_leverage,
+            "notional_frac": self.s.notional_frac,
             "positions": positions,
             "trades": trades,
             "total_trades": total_trades,

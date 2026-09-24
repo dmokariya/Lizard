@@ -296,6 +296,7 @@ td.num{font-variant-numeric:tabular-nums}
 .rb.stop{background:#3a1518;color:#f87171}
 .rb.target{background:#0f3a24;color:#4ade80}
 .rb.time{background:#3a2f10;color:#fbbf24}
+.rb.trail{background:#16283a;color:#7ab8ff}
 .rb.liquidation{background:#4b1a1a;color:#fca5a5}
 .rb.other{background:#1b2430;color:#8b98a9}
 .reason{color:var(--muted);font-size:12px}
@@ -351,12 +352,13 @@ td.num{font-variant-numeric:tabular-nums}
       <div class="card"><div class="label">Total Trades</div><div class="val" id="c_trades">—</div><div class="sub" id="c_winrate">—</div></div>
       <div class="card"><div class="label">Gross Realized</div><div class="val" id="c_grossrealized">—</div><div class="sub">before fees &amp; costs</div></div>
       <div class="card"><div class="label">Total Costs</div><div class="val neg" id="c_costs">—</div><div class="sub" id="c_costsSub">fees + slippage + funding</div></div>
+      <div class="card"><div class="label">Book Leverage</div><div class="val" id="c_lev">—</div><div class="sub" id="c_levSub">gross exposure</div></div>
     </div>
 
     <div class="section">
       <div class="section-head">Open Positions <span class="count" id="posCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Symbol</th><th>Strategy</th><th>Side</th><th>Qty</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">Stop</th><th class="num">Target</th><th class="num">UPL</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Symbol</th><th>Strategy</th><th>Side</th><th class="num">Qty</th><th class="num">Notional</th><th class="num">Lev</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">Stop</th><th class="num">Target</th><th class="num">UPL</th><th>Reason</th></tr></thead>
         <tbody id="posBody"></tbody>
       </table></div>
     </div>
@@ -525,7 +527,7 @@ const dur = (sec) => {
   return s+'s';
 };
 const reasonBadge = (r) => {
-  const k = (r==='stop'||r==='target'||r==='time'||r==='liquidation') ? r : 'other';
+  const k = (r==='stop'||r==='target'||r==='time'||r==='liquidation'||r==='trail') ? r : 'other';
   return '<span class="rb '+k+'">'+esc(r||'—')+'</span>';
 };
 const feesOf = (t) => (t.entry_fee||0)+(t.exit_fee||0);
@@ -597,6 +599,8 @@ function renderOverview(d){
   document.getElementById('c_grossrealized').className='val '+cls(c.gross_pnl);
   document.getElementById('c_costs').textContent='$'+fmt(c.total_cost);
   document.getElementById('c_costsSub').textContent='fees $'+fmt(c.fees)+' · exec $'+fmt(c.execution_cost)+' · funding $'+fmt(c.funding);
+  document.getElementById('c_lev').textContent=(d.book_leverage||0).toFixed(2)+'x / '+(d.max_total_leverage||0)+'x';
+  document.getElementById('c_levSub').textContent='gross $'+fmt(d.gross_exposure)+' · '+((d.notional_frac||0)*100).toFixed(0)+'%/pos';
   const cg=Math.abs(c.gross_pnl)||0;
   const costRows=`<tr><td class="reason">Gross PnL (pre-cost)</td>`+
     `<td class="num ${cls(c.gross_pnl)}">${pnl(c.gross_pnl)}</td><td class="num">—</td><td class="num">—</td></tr>`+
@@ -639,10 +643,12 @@ function renderOverview(d){
   const ps=(d.positions||[]).map(p=>`<tr>
     <td>${esc(p.symbol)}</td><td>${esc(p.strategy)}</td>
     <td class="${p.side==='long'?'side-l':'side-s'}">${esc(p.side)}</td>
-    <td class="num">${fmtInt(p.qty)}</td><td class="num">${fmt(p.entry)}</td><td class="num">${fmt(p.mark)}</td>
+    <td class="num">${fmtInt(p.qty)}</td><td class="num">${fmt(p.notional)}</td>
+    <td class="num">${(d.equity?(p.notional/d.equity):0).toFixed(2)}x</td>
+    <td class="num">${fmt(p.entry)}</td><td class="num">${fmt(p.mark)}</td>
     <td class="num">${fmt(p.stop)}</td><td class="num">${fmt(p.target)}</td>
     <td class="num ${cls(p.upl)}">${pnl(p.upl)}</td><td class="reason">${esc(p.reason)}</td></tr>`).join('');
-  document.getElementById('posBody').innerHTML=ps||'<tr><td colspan="10" class="empty">No open positions</td></tr>';
+  document.getElementById('posBody').innerHTML=ps||'<tr><td colspan="12" class="empty">No open positions</td></tr>';
   document.getElementById('posCount').textContent=(d.positions||[]).length+' open';
 
   const ss=(d.strategies||[]).map(s=>`<tr>

@@ -48,12 +48,20 @@ class Settings:
     max_open_per_strategy: int = 4   # global cap on a strategy's open positions
     max_random_positions: int = 10   # cap on baseline (RandomScout) positions
     random_reserve: int = 4          # slots held back so the baseline can sample
-    notional_frac: float = 0.5      # target notional per position as fraction of equity
+    # Target notional per position as a fraction of equity. Kept at
+    # max_total_leverage / max_open_positions so the configured book can
+    # actually fill (20 x 0.25 = 5x) instead of the leverage cap binding early.
+    notional_frac: float = 0.25
     max_total_leverage: float = 5.0
     max_drawdown_pct: float = 0.30  # halt trading if realized equity falls this far
 
     # Exits.
     exit_resolution: str = "1m"
+    # Move the stop to trail the peak once the trade is in profit by
+    # `trail_trigger_r` x the initial risk, keeping it `trail_distance_r` x risk
+    # behind the best price (breakeven at trigger when trigger == distance).
+    trail_trigger_r: float = 1.0
+    trail_distance_r: float = 0.75
 
     # Universe.
     universe_size: int = 50

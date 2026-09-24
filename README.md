@@ -127,8 +127,10 @@ falls back to `DELTA_PROXY_URL`.
 Edit `lizard/config.py` for strategy tuning: `risk_pct` (default 2%), `reward_risk` (2.0),
 `max_open_positions` (20), `max_total_leverage` (5x), `max_drawdown_pct` (30% halt),
 `universe_size`, `min_sample_size` (10), `promotion_days` (10), `promote_profit_factor` (1.2),
-`max_open_per_strategy` (4), `random_reserve` (4), ATR/RSI/BB periods, the intraday timeframe set
-(`1m`, `5m`, `15m`), `max_holding_hours` (6h time-exit), and the funding-extreme knobs
+`max_open_per_strategy` (4), `random_reserve` (4), `notional_frac` (0.25, kept at
+`max_total_leverage / max_open_positions` so the configured book can fill), the exit knobs
+`trail_trigger_r` (1.0) / `trail_distance_r` (0.75) and `max_holding_hours` (6h time-exit), ATR/RSI/BB
+periods, the intraday timeframe set (`1m`, `5m`, `15m`), and the funding-extreme knobs
 `funding_zscore_period` (20) / `funding_zscore` (2.0).
 
 ## Realism model
@@ -137,6 +139,9 @@ Paper P&L is deliberately pessimistic so the learner is not fed optimistic evide
 
 - **Bar-based exits**: positions are walked against 1m candles; when one bar spans both the
   stop and the target the stop is assumed, and gaps through a level fill at the bar open.
+- **Trailing stop**: once a trade is up by `trail_trigger_r` (1.0) x its initial risk, the stop
+  trails the best price by `trail_distance_r` (0.75) x risk (so it is at/above breakeven at the
+  trigger). Trailing exits are labelled `trail` in the UI.
 - **Costs**: half the quoted bid/ask spread plus `slippage_bps` on every fill, taker fees on
   both sides, and funding charged/received per settlement crossed while a position is held.
 - **Per-trade cost breakdown**: every closed trade stores its entry/exit fees, slippage, spread
