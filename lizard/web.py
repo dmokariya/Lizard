@@ -4,7 +4,7 @@ import json
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 from .delta_client import ENDPOINTS
 from .engine import Engine
@@ -190,7 +190,7 @@ class Dashboard:
                 elif parsed.path == "/api/logs":
                     self._json(dashboard._logs_payload(qs))
                 else:
-                    body = _PAGE.encode()
+                    body = _PAGE.replace("__FAVICON__", _FAVICON_URI).replace("__LOGOMARK__", _LOGO_SVG).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
@@ -239,12 +239,34 @@ class Dashboard:
             self._server = None
 
 
+_LOGO_SVG = (
+    '<svg viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
+    '<g fill="#34d399">'
+    '<path d="M24 38c.6 2.4-.4 4.6-2.7 5.6-2 .9-4.3-.3-4.7-2.3-.4-1.9.9-3.5 2.8-3.6 1.6-.1 2.6 1 2.2 2.4z"/>'
+    '<ellipse cx="24" cy="25.5" rx="9" ry="12"/>'
+    '<ellipse cx="24" cy="12.5" rx="8" ry="7"/>'
+    '</g>'
+    '<g fill="none" stroke="#34d399" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M17 22l-8 2.5-1.6 3.6"/>'
+    '<path d="M31 22l8 2.5 1.6 3.6"/>'
+    '<path d="M17.5 29.5l-6.5 6-1 3.6"/>'
+    '<path d="M30.5 29.5l6.5 6 1 3.6"/>'
+    '</g>'
+    '<g fill="#0a0e14">'
+    '<circle cx="20.3" cy="10.8" r="1.8"/>'
+    '<circle cx="27.7" cy="10.8" r="1.8"/>'
+    '</g>'
+    '</svg>'
+)
+_FAVICON_URI = "data:image/svg+xml," + quote(_LOGO_SVG)
+
 _PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Lizard — Crypto Trading Terminal</title>
+<link rel="icon" type="image/svg+xml" href="__FAVICON__">
 <style>
 :root{
   --bg:#0a0e14; --panel:#11161f; --panel2:#0d121b; --border:#1f2937; --border2:#2a3542;
@@ -256,7 +278,8 @@ body{margin:0;background:var(--bg);color:var(--text);font-family:var(--mono);fon
 a{color:var(--accent)}
 .topbar{display:flex;align-items:center;gap:16px;padding:14px 22px;border-bottom:1px solid var(--border);background:linear-gradient(180deg,#0d121b,#0a0e14);position:sticky;top:0;z-index:10}
 .logo{display:flex;align-items:center;gap:9px;font-size:17px;font-weight:700;letter-spacing:.3px}
-.logo .dot{width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent)}
+.logomark{display:flex;width:24px;height:24px}
+.logomark svg{width:100%;height:100%}
 .status{margin-left:auto;display:flex;align-items:center;gap:12px}
 .pill{display:inline-flex;align-items:center;gap:7px;padding:5px 12px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--border2)}
 .pill .led{width:8px;height:8px;border-radius:50%}
@@ -326,7 +349,7 @@ td.num{font-variant-numeric:tabular-nums}
 </head>
 <body>
 <div class="topbar">
-  <div class="logo"><span class="dot"></span>LIZARD</div>
+  <div class="logo"><span class="logomark">__LOGOMARK__</span>LIZARD</div>
   <span class="pill stopped" id="statusPill"><span class="led"></span><span id="statusText">—</span></span>
   <div class="status">
     <button class="btn start" id="btnStart" onclick="control('start')">&#9654; Start Trading</button>
