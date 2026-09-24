@@ -103,6 +103,9 @@ class Dashboard:
             "trades": self.engine.store.list_trades(limit=500),
         }
 
+    def _pnl_payload(self) -> dict:
+        return self.engine.store.pnl_breakdown(self.engine.s.pnl_day_offset_hours)
+
     def _learning_payload(self) -> dict:
         strategies = [s for s in self.engine.strategy_view() if s["state"] in ("learning", "probation")]
         return {
@@ -174,6 +177,8 @@ class Dashboard:
                     self._json(dashboard._trades_payload(qs))
                 elif parsed.path == "/api/exits":
                     self._json(dashboard._exits_payload())
+                elif parsed.path == "/api/pnl":
+                    self._json(dashboard._pnl_payload())
                 elif parsed.path == "/api/learning":
                     self._json(dashboard._learning_payload())
                 elif parsed.path == "/api/decisions":
@@ -332,6 +337,7 @@ td.num{font-variant-numeric:tabular-nums}
 
 <nav class="tabs">
   <button class="tab active" data-view="overview">Overview</button>
+  <button class="tab" data-view="pnl">PnL</button>
   <button class="tab" data-view="oldtrades">Old Trades</button>
   <button class="tab" data-view="exits">Exits</button>
   <button class="tab" data-view="learning">Learning</button>
@@ -395,6 +401,45 @@ td.num{font-variant-numeric:tabular-nums}
       <div style="overflow-x:auto"><table>
         <thead><tr><th>Closed</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th>Reason</th></tr></thead>
         <tbody id="tradeBody"></tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section id="view-pnl" class="view">
+    <div class="cards" id="pnlCards"></div>
+    <div class="section">
+      <div class="section-head">Day vs All — PnL &amp; charges <span class="count" id="pnlDay"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Component</th><th class="num">Today</th><th class="num">All-time</th></tr></thead>
+        <tbody id="pnlCompare"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Today — Winning Trades <span class="count" id="pnlTodayW"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead id="pnlTodayWHead"></thead>
+        <tbody id="pnlTodayWBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Today — Losing Trades <span class="count" id="pnlTodayL"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead id="pnlTodayLHead"></thead>
+        <tbody id="pnlTodayLBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Old — Winning Trades <span class="count" id="pnlOldW"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead id="pnlOldWHead"></thead>
+        <tbody id="pnlOldWBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Old — Losing Trades <span class="count" id="pnlOldL"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead id="pnlOldLHead"></thead>
+        <tbody id="pnlOldLBody"></tbody>
       </table></div>
     </div>
   </section>
@@ -568,6 +613,7 @@ function showView(name){
   document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active', b.dataset.view===name));
   document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active', v.id==='view-'+name));
   if(name==='oldtrades') loadTrades(true);
+  else if(name==='pnl') loadPnL();
   else if(name==='exits') loadExits();
   else if(name==='learning') loadLearning();
   else if(name==='decisions') loadDecisions();
@@ -747,6 +793,62 @@ async function loadExits(){
     <td>${reasonBadge(t.reason)}</td></tr>`).join('');
   document.getElementById('exBody').innerHTML=rows||'<tr><td colspan="17" class="empty">No exit events yet</td></tr>';
   document.getElementById('exCount').textContent=(d.trades||[]).length+' exits';
+}
+
+const pnlRow=(t)=>`<tr>
+    <td class="reason">${dt(t.closed_at)}</td>
+    <td>${esc(t.strategy)}</td><td>${esc(t.symbol)}</td>
+    <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
+    <td class="num">${fmtInt(t.qty)}</td>
+    <td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td>
+    <td class="num">${fmt(t.notional)}</td>
+    <td class="num ${cls(t.gross_pnl)}">${pnl(t.gross_pnl)}</td>
+    <td class="num">${fmt(t.entry_fee)}</td><td class="num">${fmt(t.exit_fee)}</td>
+    <td class="num">${fmt(t.slippage_cost)}</td><td class="num">${fmt(t.spread_cost)}</td>
+    <td class="num ${cls(t.funding)}">${pnl(t.funding)}</td>
+    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>
+    <td class="num ${cls(t.return_pct)}">${fmt(t.return_pct)}%</td></tr>`;
+
+async function loadPnL(){
+  let d={};
+  try{ d=await (await fetch('/api/pnl')).json(); }catch(e){ return; }
+  const T=d.today||{}, O=d.old||{}, A=d.all||{};
+  const cards=[
+    ['Today Net PnL', '$'+pnl(T.net_pnl), fmtInt(T.trades)+' trades · '+((T.win_rate||0)*100).toFixed(1)+'% win', cls(T.net_pnl)],
+    ['Today Gross PnL', '$'+pnl(T.gross_pnl), 'before charges', cls(T.gross_pnl)],
+    ['Today Total Charges', '$'+fmt(T.total_cost), 'fees $'+fmt(T.fees)+' · exec $'+fmt(T.execution_cost)+' · funding $'+fmt(T.funding), 'neg'],
+    ['All-time Net PnL', '$'+pnl(A.net_pnl), fmtInt(A.trades)+' trades · '+((A.win_rate||0)*100).toFixed(1)+'% win', cls(A.net_pnl)],
+    ['All-time Gross PnL', '$'+pnl(A.gross_pnl), 'before charges', cls(A.gross_pnl)],
+    ['All-time Charges', '$'+fmt(A.total_cost), 'fees $'+fmt(A.fees)+' · exec $'+fmt(A.execution_cost)+' · funding $'+fmt(A.funding), 'neg'],
+  ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div>`+
+    `<div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
+  document.getElementById('pnlCards').innerHTML=cards;
+  document.getElementById('pnlDay').textContent='day '+esc(d.day)+' · boundary '+esc((d.boundary||'').slice(11,16))+' UTC';
+
+  const cmp=[
+    ['Gross PnL (pre-cost)', pnl(T.gross_pnl), pnl(A.gross_pnl), cls(T.gross_pnl), cls(A.gross_pnl)],
+    ['Entry fees −', fmt(T.entry_fees), fmt(A.entry_fees), 'neg', 'neg'],
+    ['Exit fees −', fmt(T.exit_fees), fmt(A.exit_fees), 'neg', 'neg'],
+    ['Slippage −', fmt(T.slippage), fmt(A.slippage), 'neg', 'neg'],
+    ['Spread −', fmt(T.spread), fmt(A.spread), 'neg', 'neg'],
+    ['Funding ±', pnl(T.funding), pnl(A.funding), cls(T.funding), cls(A.funding)],
+    ['Total charges −', fmt(T.total_cost), fmt(A.total_cost), 'neg', 'neg'],
+    ['Net PnL (= gross − charges)', pnl(T.net_pnl), pnl(A.net_pnl), cls(T.net_pnl), cls(A.net_pnl)],
+  ].map(([l,t,a,kt,ka])=>`<tr><td class="reason">${l}</td>`+
+    `<td class="num ${kt}">${t}</td><td class="num ${ka}">${a}</td></tr>`).join('');
+  document.getElementById('pnlCompare').innerHTML=cmp;
+
+  const hd=`<tr><th>Closed</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Entry Fee</th><th class="num">Exit Fee</th><th class="num">Slippage</th><th class="num">Spread</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">Return %</th></tr>`;
+  ['pnlTodayWHead','pnlTodayLHead','pnlOldWHead','pnlOldLHead'].forEach(id=>document.getElementById(id).innerHTML=hd);
+  const empty='<tr><td colspan="16" class="empty">No trades</td></tr>';
+  document.getElementById('pnlTodayWBody').innerHTML=(T.winners||[]).map(pnlRow).join('')||empty;
+  document.getElementById('pnlTodayLBody').innerHTML=(T.losers||[]).map(pnlRow).join('')||empty;
+  document.getElementById('pnlOldWBody').innerHTML=(O.winners||[]).map(pnlRow).join('')||empty;
+  document.getElementById('pnlOldLBody').innerHTML=(O.losers||[]).map(pnlRow).join('')||empty;
+  document.getElementById('pnlTodayW').textContent=(T.wins||0)+' winning';
+  document.getElementById('pnlTodayL').textContent=(T.losses||0)+' losing';
+  document.getElementById('pnlOldW').textContent=(O.wins||0)+' winning';
+  document.getElementById('pnlOldL').textContent=(O.losses||0)+' losing';
 }
 
 async function loadLearning(){

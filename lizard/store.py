@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -299,6 +300,66 @@ class Store:
                 "avg_capture": r["avg_capture"] or 0.0,
             }
         return out
+
+    def pnl_breakdown(self, day_offset_hours: float = 0.0) -> dict:
+        """PnL split into 'today' vs 'old' (prior days) with fees separated.
+
+        'Today' is trades closed since the day boundary (UTC midnight plus
+        `day_offset_hours`); 'old' is everything before it. Each bucket carries
+        its aggregate PnL/fees plus the winning and losing trade lists.
+        """
+        now = datetime.now(timezone.utc)
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(hours=day_offset_hours)
+        boundary = start.isoformat()
+
+        def agg(cond: str, params: tuple) -> dict:
+            r = self.conn.execute(
+                f"""
+                SELECT COUNT(*) AS trades,
+                       SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
+                       SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END) AS losses,
+                       COALESCE(SUM(gross_pnl), 0.0) AS gross_pnl,
+                       COALESCE(SUM(entry_fee), 0.0) AS entry_fees,
+                       COALESCE(SUM(exit_fee), 0.0) AS exit_fees,
+                       COALESCE(SUM(entry_fee + exit_fee), 0.0) AS fees,
+                       COALESCE(SUM(slippage_cost), 0.0) AS slippage,
+                       COALESCE(SUM(spread_cost), 0.0) AS spread,
+                       COALESCE(SUM(slippage_cost + spread_cost), 0.0) AS execution_cost,
+                       COALESCE(SUM(funding), 0.0) AS funding,
+                       COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost,
+                       COALESCE(SUM(pnl), 0.0) AS net_pnl
+                FROM trades WHERE {cond}
+                """,
+                params,
+            ).fetchone()
+            return dict(r)
+
+        def lists(cond: str, order: str, params: tuple, limit: int = 200) -> list[dict]:
+            rows = self.conn.execute(
+                f"SELECT * FROM trades WHERE {cond} ORDER BY {order} LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+        def bucket(base: dict, cond: str, params: tuple) -> dict:
+            base["winners"] = lists(f"{cond} AND pnl > 0", "pnl DESC", params)
+            base["losers"] = lists(f"{cond} AND pnl <= 0", "pnl ASC", params)
+            base["win_rate"] = (base["wins"] / base["trades"]) if base["trades"] else 0.0
+            return base
+
+        with self._lock:
+            today_cond = "julianday(closed_at) >= julianday(?)"
+            old_cond = "julianday(closed_at) < julianday(?)"
+            today_b = bucket(agg(today_cond, (boundary,)), today_cond, (boundary,))
+            old_b = bucket(agg(old_cond, (boundary,)), old_cond, (boundary,))
+
+        sums = ("trades", "wins", "losses", "gross_pnl", "entry_fees", "exit_fees", "fees",
+                "slippage", "spread", "execution_cost", "funding", "total_cost", "net_pnl")
+        all_b = {k: today_b[k] + old_b[k] for k in sums}
+        all_b["win_rate"] = (all_b["wins"] / all_b["trades"]) if all_b["trades"] else 0.0
+
+        return {"day": start.strftime("%Y-%m-%d"), "boundary": boundary,
+                "today": today_b, "old": old_b, "all": all_b}
 
     def excursion_summary(self) -> dict:
         """Aggregate MFE/MAE and return-on-invested-capital across closed trades."""

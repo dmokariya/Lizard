@@ -51,6 +51,10 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
   stop distance is smaller than `min_risk_cost_mult` (3) x the round-trip execution cost
   (fees + slippage + spread). RandomScout is exempt from both filters so the control sample stays
   unbiased. The dashboard shows running **Entry Skips** counts.
+- **PnL dashboard tab**: splits every closed trade into **today** vs **all-time** at the day
+  boundary (`pnl_day_offset_hours`, default UTC midnight), and into **winning vs losing** lists
+  (today's winners/losers and prior-day winners/losers separately). Fees are broken out line-by-line
+  (entry fee, exit fee, slippage, spread, funding) so charges never hide inside net PnL.
 - Professional local dashboard with **Start / Stop trading** buttons, live equity/PnL,
   open positions, current regime, per-strategy learning decisions, an **Open Questions** panel
   (cooldown/width skips, low capture, strategies still learning, regime, costs-vs-PnL), and full

@@ -80,6 +80,9 @@ class Settings:
     timeframes: tuple[str, ...] = ("1m", "5m", "15m")
     bar_limit: int = 300
     max_holding_hours: float = 6.0
+    # PnL day boundary: hours to add to UTC midnight to define "today".
+    # 0 = UTC midnight; set 5.5 for IST so the day rolls over at local midnight.
+    pnl_day_offset_hours: float = 0.0
 
     # Learning. A strategy must take at least `min_sample_size` trades spread
     # over `promotion_days` consecutive calendar days before it can be promoted
