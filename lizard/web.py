@@ -383,7 +383,7 @@ td.num{font-variant-numeric:tabular-nums}
       <div class="section-head">Trade Excursions &amp; Return <span class="count" id="excCount"></span></div>
       <div class="cards" id="excCards"></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th class="num">MFE/MAE</th><th class="num">Avg Return %</th><th class="num">Avg Invested</th></tr></thead>
+        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th class="num">MFE/MAE</th><th class="num">Avg Capture</th><th class="num">Avg Return %</th><th class="num">Avg Invested</th></tr></thead>
         <tbody id="excBody"></tbody>
       </table></div>
     </div>
@@ -624,6 +624,7 @@ function renderOverview(d){
     ['Avg MAE', '$'+fmt(x.avg_mae), 'worst $'+fmt(x.worst_mae), 'neg'],
     ['MFE / MAE', (x.mfe_mae_ratio?x.mfe_mae_ratio.toFixed(2):'—'), 'reward vs heat', ''],
     ['Avg Return %', fmt(x.avg_return_pct)+'%', 'per invested capital', cls(x.avg_return_pct)],
+    ['Avg Capture', ((x.avg_capture||0)*100).toFixed(1)+'%', 'net kept of MFE', cls(x.avg_capture)],
     ['Best Return %', fmt(x.best_return_pct)+'%', 'single trade', 'pos'],
     ['Worst Return %', fmt(x.worst_return_pct)+'%', 'single trade', 'neg'],
   ].map(([label,val,sub,k])=>`<div class="card"><div class="label">${esc(label)}</div>`+
@@ -634,10 +635,11 @@ function renderOverview(d){
     return `<tr><td>${esc(s.name)}</td><td class="num">${s.trades}</td>`+
       `<td class="num pos">${fmt(s.avg_mfe)}</td><td class="num neg">${fmt(s.avg_mae)}</td>`+
       `<td class="num">${ratio?ratio.toFixed(2):'—'}</td>`+
+      `<td class="num ${cls(s.avg_capture)}">${((s.avg_capture||0)*100).toFixed(1)}%</td>`+
       `<td class="num ${cls(s.avg_return_pct)}">${fmt(s.avg_return_pct)}%</td>`+
       `<td class="num">${fmt(s.avg_notional)}</td></tr>`;
   }).join('');
-  document.getElementById('excBody').innerHTML=excRows||'<tr><td colspan="7" class="empty">No trades yet</td></tr>';
+  document.getElementById('excBody').innerHTML=excRows||'<tr><td colspan="8" class="empty">No trades yet</td></tr>';
   document.getElementById('excCount').textContent=fmtInt(x.trades||0)+' trades';
 
   const ps=(d.positions||[]).map(p=>`<tr>
@@ -723,6 +725,7 @@ async function loadExits(){
     <div class="label">${esc(s.reason)} exit</div>
     <div class="val ${cls(s.pnl)}">${pnl(s.pnl)}</div>
     <div class="sub">${s.trades} trades · ${(s.win_rate*100).toFixed(0)}% win · avg ${pnl(s.avg_pnl)}</div>
+    <div class="sub">avg MFE $${fmt(s.avg_mfe)} · MAE $${fmt(s.avg_mae)} · capture ${((s.avg_capture||0)*100).toFixed(0)}%</div>
     <div class="sub">avg hold ${dur(s.avg_holding_seconds)}</div></div>`).join('');
   document.getElementById('exSummary').innerHTML=costCards+cards;
   const rows=(d.trades||[]).map(t=>`<tr>

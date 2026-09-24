@@ -164,7 +164,10 @@ class Store:
                        SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
                        SUM(pnl) AS pnl,
                        AVG(pnl) AS avg_pnl,
-                       AVG((julianday(closed_at) - julianday(opened_at)) * 86400.0) AS avg_holding_seconds
+                       AVG((julianday(closed_at) - julianday(opened_at)) * 86400.0) AS avg_holding_seconds,
+                       COALESCE(AVG(mfe), 0.0) AS avg_mfe,
+                       COALESCE(AVG(mae), 0.0) AS avg_mae,
+                       COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
                 FROM trades GROUP BY reason ORDER BY trades DESC
                 """
             ).fetchall()
@@ -180,6 +183,9 @@ class Store:
                 "pnl": r["pnl"] or 0.0,
                 "avg_pnl": r["avg_pnl"] or 0.0,
                 "avg_holding_seconds": r["avg_holding_seconds"] or 0.0,
+                "avg_mfe": r["avg_mfe"] or 0.0,
+                "avg_mae": r["avg_mae"] or 0.0,
+                "avg_capture": r["avg_capture"] or 0.0,
             })
         return out
 
@@ -206,7 +212,8 @@ class Store:
                        COALESCE(AVG(mfe), 0.0) AS avg_mfe,
                        COALESCE(AVG(mae), 0.0) AS avg_mae,
                        COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
-                       COALESCE(AVG(notional), 0.0) AS avg_notional
+                       COALESCE(AVG(notional), 0.0) AS avg_notional,
+                       COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
                 FROM trades GROUP BY strategy
                 """
             ).fetchall()
@@ -238,6 +245,7 @@ class Store:
                 "avg_mae": r["avg_mae"] or 0.0,
                 "avg_return_pct": r["avg_return_pct"] or 0.0,
                 "avg_notional": r["avg_notional"] or 0.0,
+                "avg_capture": r["avg_capture"] or 0.0,
             }
         return out
 
@@ -257,7 +265,9 @@ class Store:
                        COALESCE(MAX(return_pct), 0.0) AS best_return_pct,
                        COALESCE(MIN(return_pct), 0.0) AS worst_return_pct,
                        COALESCE(SUM(mfe), 0.0) AS total_mfe,
-                       COALESCE(SUM(mae), 0.0) AS total_mae
+                       COALESCE(SUM(mae), 0.0) AS total_mae,
+                       COALESCE(SUM(CASE WHEN mfe > 0 THEN pnl ELSE 0 END) / NULLIF(SUM(mfe), 0), 0.0) AS capture_ratio,
+                       COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
                 FROM trades
                 """
             ).fetchone()
@@ -270,6 +280,8 @@ class Store:
             "avg_return_pct": r["avg_return_pct"] or 0.0,
             "best_return_pct": r["best_return_pct"] or 0.0,
             "worst_return_pct": r["worst_return_pct"] or 0.0,
+            "capture_ratio": r["capture_ratio"] or 0.0,
+            "avg_capture": r["avg_capture"] or 0.0,
         }
         out["mfe_mae_ratio"] = (out["avg_mfe"] / out["avg_mae"]) if out["avg_mae"] else 0.0
         return out

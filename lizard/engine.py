@@ -408,6 +408,7 @@ class Engine:
                 "avg_mae": round(st.get("avg_mae", 0.0), 2),
                 "avg_return_pct": round(st.get("avg_return_pct", 0.0), 3),
                 "avg_notional": round(st.get("avg_notional", 0.0), 2),
+                "avg_capture": round(st.get("avg_capture", 0.0), 3),
                 "win_rate": round(st.get("win_rate", 0.0), 3),
                 "expectancy": round(st.get("expectancy", 0.0), 2),
                 "profit_factor": None if pf == float("inf") else round(pf, 2),
