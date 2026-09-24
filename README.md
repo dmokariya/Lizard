@@ -56,6 +56,11 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
   in the wallet. Realized gains flow back into it, and you can deposit/withdraw from the dashboard
   (persisted to the store, so the balance survives restarts). The Wallet panel shows balance,
   deposits, withdrawals, realized PnL, and the transaction history.
+- **Live reconciliation**: with `DELTA_LIVE_TRADING` armed, the broker stops paper trading and
+  **mirrors the provider** — it pulls the real wallet balance and margined positions from Delta on
+  every cycle and adopts them, so the dashboard, wallet, leverage and positions all reflect the
+  true account. The **Live Reconciliation** panel shows the live balance, the paper-vs-live drift,
+  and the real open positions; if the provider data can't be parsed the previous state is kept.
 - **PnL dashboard tab**: splits every closed trade into **today** vs **all-time** at the day
   boundary (`pnl_day_offset_hours`, default UTC midnight), and into **winning vs losing** lists
   (today's winners/losers and prior-day winners/losers separately). Fees are broken out line-by-line

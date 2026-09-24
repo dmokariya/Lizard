@@ -419,6 +419,15 @@ td.num{font-variant-numeric:tabular-nums}
       </table></div>
     </div>
 
+    <div class="section" id="liveSection" style="display:none">
+      <div class="section-head">Live Reconciliation — broker mirrors provider <span class="count" id="liveStatus"></span></div>
+      <div class="cards" id="liveCards"></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Symbol</th><th>Side</th><th class="num">Size</th><th class="num">Entry</th><th class="num">Unrealised PnL</th></tr></thead>
+        <tbody id="liveBody"></tbody>
+      </table></div>
+    </div>
+
     <div class="section">
       <div class="section-head">Open Positions <span class="count" id="posCount"></span></div>
       <div style="overflow-x:auto"><table>
@@ -689,7 +698,7 @@ async function poll(){
 function renderWallet(w){
   if(!document.getElementById('w_balance')) return;
   document.getElementById('w_balance').textContent='$'+fmt(w.balance);
-  document.getElementById('w_balanceSub').textContent='starting $'+fmt(w.starting_equity)+' · net deposits $'+fmt(w.net_deposits);
+  document.getElementById('w_balanceSub').textContent=(w.live?'LIVE · provider ':'starting $'+fmt(w.starting_equity)+' · net deposits $')+fmt(w.net_deposits);
   document.getElementById('w_deposits').textContent='$'+fmt(w.deposits);
   document.getElementById('w_withdrawals').textContent='$'+fmt(w.withdrawals);
   document.getElementById('w_pnl').textContent='$'+pnl(w.realized_pnl);
@@ -701,6 +710,31 @@ function renderWallet(w){
     <td class="reason">${esc(t.note||'')}</td></tr>`).join('');
   document.getElementById('walletBody').innerHTML=rows||'<tr><td colspan="4" class="empty">No transactions</td></tr>';
   document.getElementById('walletCount').textContent=(w.transactions||[]).length+' transactions';
+}
+
+function renderLive(rc, livePositions){
+  const sec=document.getElementById('liveSection');
+  if(!sec) return;
+  if(!rc || !rc.enabled){ sec.style.display='none'; return; }
+  sec.style.display='block';
+  document.getElementById('liveStatus').textContent = rc.ok
+    ? ('OK · $'+fmt(rc.balance)+' · '+rc.positions+' positions')
+    : ('ERROR: '+(rc.error||'unknown'));
+  const drift = rc.drift;
+  const cards=[
+    ['Live Balance', rc.balance!=null?'$'+fmt(rc.balance):'—', 'provider (source of truth)', cls(rc.balance==null?0:(rc.drift||0))],
+    ['Paper Balance', '$'+fmt(rc.paper_balance), 'pre-reconcile', ''],
+    ['Drift', drift!=null?('$'+pnl(drift)):'—', 'paper − live', cls(drift==null?0:-drift)],
+    ['Live Positions', fmtInt(rc.positions), 'on the exchange', ''],
+  ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div>`+
+    `<div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
+  document.getElementById('liveCards').innerHTML=cards;
+  const rows=(livePositions||[]).map(p=>`<tr>
+    <td>${esc(p.symbol)}</td>
+    <td class="${p.side==='long'?'side-l':'side-s'}">${esc(p.side)}</td>
+    <td class="num">${fmt(p.size)}</td><td class="num">${fmt(p.entry_price)}</td>
+    <td class="num ${cls(p.unrealised_pnl)}">${pnl(p.unrealised_pnl)}</td></tr>`).join('');
+  document.getElementById('liveBody').innerHTML=rows||'<tr><td colspan="5" class="empty">No live positions</td></tr>';
 }
 
 async function walletTx(kind){
@@ -717,6 +751,7 @@ function renderOverview(d){
   document.getElementById('c_equity').textContent='$'+fmt(d.total_equity);
   document.getElementById('c_equitySub').textContent='base $'+fmt(d.equity);
   renderWallet(d.wallet||{});
+  renderLive(d.reconcile||{}, d.live_positions||[]);
   const c=d.costs||{};
   document.getElementById('c_realized').textContent='$'+pnl(c.net_pnl);
   document.getElementById('c_realized').className='val '+cls(c.net_pnl);

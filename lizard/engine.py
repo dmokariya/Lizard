@@ -11,7 +11,8 @@ from .delta_desk import DeltaDesk
 from .feed import DeltaFeed
 from .learning import plan, tuned_atr_stop_mult
 from .market import Market
-from .paper import PaperBroker
+from .paper import PaperBroker, Position
+from .reconcile import parse_positions, total_balance
 from .regime import detect as detect_regime
 from .store import Store
 from .strategies import STRATEGIES
@@ -44,6 +45,10 @@ class Engine:
         self._regime_confidence: float = 0.0
         self._regime_stats: dict[tuple[str, str], dict] = {}
         self._tuning: dict[str, dict] = {}
+        self._live_positions: list[dict] = []
+        self._reconcile_status: dict = {"enabled": False, "ok": False, "at": None,
+                                        "balance": None, "positions": 0,
+                                        "paper_balance": None, "drift": None, "error": None}
 
     def close(self) -> None:
         self.feed.stop()
@@ -93,6 +98,7 @@ class Engine:
             "net_deposits": round(summary["net_deposits"], 2),
             "realized_pnl": round(self.broker.realized, 2),
             "transactions": self.store.wallet_transactions(100),
+            "live": bool(self.s.live_trading),
         }
 
     def _unrealized(self) -> float:
@@ -233,6 +239,14 @@ class Engine:
         self._last_tickers = tickers
         self.feed.set_symbols(symbols[:10])
 
+        if self.s.live_trading:
+            # Live mode: the broker mirrors the provider, so paper trading is
+            # paused and the real account state is the source of truth.
+            self.reconcile_live(specs)
+            self.refresh_desk()
+            self.last_pass_at = datetime.now(timezone.utc)
+            return
+
         bars_by_tf: dict[str, dict[str, list[dict]]] = {}
         for tf in s.timeframes:
             bars_by_tf[tf] = self.market.candles(symbols, tf, s.bar_limit)
@@ -312,6 +326,64 @@ class Engine:
             self.desk.refresh()
         except Exception as exc:  # noqa: BLE001
             log.debug("desk refresh failed: %s", exc)
+
+    def _live_positions_to_broker(self, live_positions: list[dict], specs: dict[str, dict]) -> dict[str, Position]:
+        now = datetime.now(timezone.utc).isoformat()
+        out: dict[str, Position] = {}
+        for lp in live_positions:
+            sym = lp["symbol"]
+            cv = (specs.get(sym, {}) or {}).get("contract_value", 1.0) or 1.0
+            entry = lp["entry_price"] or 0.0
+            qty = int(lp["size"])
+            out[sym] = Position(
+                symbol=sym, strategy="live", side=lp["side"], qty=qty,
+                entry_price=entry, stop_price=0.0, target_price=0.0,
+                contract_value=cv, notional=qty * cv * entry, entry_fee=0.0,
+                opened_at=now, reason="live", regime=self._regime,
+            )
+        return out
+
+    def reconcile_live(self, specs: dict[str, dict]) -> None:
+        """Reconcile the broker with the real Delta account when live.
+
+        Pulls the wallet balance and margined positions from the provider and
+        makes the broker mirror them, so the dashboard, wallet and leverage all
+        reflect the true account. If the provider data cannot be parsed the
+        previous state is left untouched (fail-safe).
+        """
+        try:
+            self.desk.refresh()
+        except Exception as exc:  # noqa: BLE001
+            log.debug("reconcile desk refresh failed: %s", exc)
+        state = self.desk.account_state()
+        balances = state["balances"]
+        positions = state["positions"]
+        balance = total_balance(balances["data"]) if balances["ok"] else None
+        live_positions = parse_positions(positions["data"]) if positions["ok"] else []
+
+        status = {
+            "enabled": True,
+            "ok": bool(balances["ok"] and positions["ok"]),
+            "at": datetime.now(timezone.utc).isoformat(),
+            "balance": round(balance, 2) if balance is not None else None,
+            "positions": len(live_positions),
+            "paper_balance": round(self.broker.equity, 2),
+            "drift": None,
+            "error": balances["error"] or positions["error"] or None,
+        }
+
+        if balances["ok"] and balance is not None:
+            status["drift"] = round(self.broker.equity - balance, 2)
+            self.broker.equity = balance
+            self.broker.positions = self._live_positions_to_broker(live_positions, specs)
+            self._live_positions = live_positions
+        else:
+            status["drift"] = None
+            self._live_positions = live_positions
+
+        self._reconcile_status = status
+        if status["ok"] and balance is not None:
+            log.info("live reconcile: balance=%.2f positions=%d", balance, len(live_positions))
 
     def delta_read(self, key: str, path_params: dict | None = None, query: dict | None = None):
         return self.desk.read(key, path_params=path_params, query=query)
@@ -611,6 +683,8 @@ class Engine:
             "total_equity": round(self.broker.equity + unrealized_total, 2),
             "open_positions": len(self.broker.positions),
             "wallet": self.wallet_view(),
+            "reconcile": self._reconcile_status,
+            "live_positions": self._live_positions,
             "skips": dict(self._skips),
             "reentry_cooldown_min": self.s.reentry_cooldown_min,
             "min_risk_cost_mult": self.s.min_risk_cost_mult,

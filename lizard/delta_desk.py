@@ -142,3 +142,13 @@ class DeltaDesk:
             count = len(data) if isinstance(data, list) else (1 if data else 0)
             out[name] = {"ok": sec.get("ok"), "error": sec.get("error"), "count": count}
         return {"live_trading": self.live, "at": cache.get("at"), "sections": out}
+
+    def account_state(self) -> dict:
+        """Raw wallet balances and margined positions from the cache, for live
+        reconciliation."""
+        with self._lock:
+            sections = dict(self._cache.get("sections", {}))
+        def sec(name: str) -> dict:
+            s = sections.get(name) or {}
+            return {"ok": s.get("ok", False), "error": s.get("error"), "data": s.get("data")}
+        return {"balances": sec("wallet_balances"), "positions": sec("positions")}
