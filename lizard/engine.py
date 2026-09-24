@@ -35,6 +35,8 @@ class Engine:
         self.trading_enabled = True
         self._reset_pending = False
         self._last_tickers: dict[str, dict] = {}
+        self._cooldown_until: dict[tuple[str, str], datetime] = {}
+        self._skips: dict[str, int] = {"cooldown": 0, "width": 0}
 
     def close(self) -> None:
         self.feed.stop()
@@ -120,6 +122,18 @@ class Engine:
                 return (ask - bid) / 2.0
         return ref * (self.s.spread_bps / 10_000.0) / 2.0
 
+    def _round_trip_cost_frac(self) -> float:
+        """Round-trip execution cost (fees + slippage + spread) as a price fraction."""
+        s = self.s
+        return 2.0 * s.taker_fee + 2.0 * (s.slippage_bps / 10_000.0) + s.spread_bps / 10_000.0
+
+    def _cooling(self, name: str, sym: str) -> bool:
+        if self.s.reentry_cooldown_min <= 0 or name == "RandomScout":
+            return False
+        return datetime.now(timezone.utc) < self._cooldown_until.get(
+            (name, sym), datetime.min.replace(tzinfo=timezone.utc)
+        )
+
     def run_pass(self) -> None:
         s = self.s
         universe = self.market.refresh_universe()
@@ -178,6 +192,9 @@ class Engine:
                         continue
                     if open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
                         continue
+                    if self._cooling(name, sym):
+                        self._skips["cooldown"] += 1
+                        continue
                     sig = self._best_signal(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding)
                     if sig is not None:
                         candidates.append((name, sig))
@@ -215,6 +232,10 @@ class Engine:
             return False
         dist = abs(sig.entry_price - sig.stop_price)
         if dist <= 0:
+            return False
+        if name != "RandomScout" and self.s.min_risk_cost_mult > 0 and \
+                dist / ref < self.s.min_risk_cost_mult * self._round_trip_cost_frac():
+            self._skips["width"] += 1
             return False
         stop = ref - dist if sig.side == "long" else ref + dist
         target = ref + s.reward_risk * dist if sig.side == "long" else ref - s.reward_risk * dist
@@ -353,6 +374,10 @@ class Engine:
             if fill is not None:
                 fill.mfe, fill.mae = self._excursions(pos, best, worst)
                 self.store.record_trade(fill)
+                if self.s.reentry_cooldown_min > 0 and fill.strategy != "RandomScout":
+                    self._cooldown_until[(fill.strategy, fill.symbol)] = (
+                        now + timedelta(minutes=self.s.reentry_cooldown_min)
+                    )
                 log.info(
                     "CLOSE %s %s %s pnl=%.2f mfe=%.2f mae=%.2f [%s]",
                     fill.strategy, fill.side, fill.symbol, fill.pnl, fill.mfe, fill.mae, reason,
@@ -455,6 +480,9 @@ class Engine:
             "unrealized": round(unrealized_total, 2),
             "total_equity": round(self.broker.equity + unrealized_total, 2),
             "open_positions": len(self.broker.positions),
+            "skips": dict(self._skips),
+            "reentry_cooldown_min": self.s.reentry_cooldown_min,
+            "min_risk_cost_mult": self.s.min_risk_cost_mult,
             "gross_exposure": round(gross_exposure, 2),
             "book_leverage": round(gross_exposure / self.broker.equity, 2) if self.broker.equity else 0.0,
             "max_total_leverage": self.s.max_total_leverage,

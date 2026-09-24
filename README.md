@@ -28,6 +28,11 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
 - RandomScout is a control group: it runs at reduced risk, is capped to `max_random_positions`
   concurrent positions, and `random_reserve` slots are filled with it *before* signal strategies so
   the baseline always samples instead of only seeing leftover capacity.
+- **Cost-aware entry filters**: after a trade closes, that strategy-symbol pair is paused for
+  `reentry_cooldown_min` (15) so chop is not immediately re-entered, and a trade is skipped when its
+  stop distance is smaller than `min_risk_cost_mult` (3) x the round-trip execution cost
+  (fees + slippage + spread). RandomScout is exempt from both filters so the control sample stays
+  unbiased. The dashboard shows running **Entry Skips** counts.
 - Professional local dashboard with **Start / Stop trading** buttons, live equity/PnL,
   open positions, per-strategy learning decisions, and full trade history.
 - **Full Delta API coverage**: every documented v2 REST endpoint is registered and wired in
@@ -129,7 +134,8 @@ Edit `lizard/config.py` for strategy tuning: `risk_pct` (default 2%), `reward_ri
 `universe_size`, `min_sample_size` (10), `promotion_days` (10), `promote_profit_factor` (1.2),
 `max_open_per_strategy` (4), `random_reserve` (4), `notional_frac` (0.25, kept at
 `max_total_leverage / max_open_positions` so the configured book can fill), the exit knobs
-`trail_trigger_r` (1.0) / `trail_distance_r` (0.75) and `max_holding_hours` (6h time-exit), ATR/RSI/BB
+`trail_trigger_r` (1.0) / `trail_distance_r` (0.75) and `max_holding_hours` (6h time-exit), the
+cost-aware entry knobs `reentry_cooldown_min` (15) / `min_risk_cost_mult` (3), ATR/RSI/BB
 periods, the intraday timeframe set (`1m`, `5m`, `15m`), and the funding-extreme knobs
 `funding_zscore_period` (20) / `funding_zscore` (2.0).
 

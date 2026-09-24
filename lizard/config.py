@@ -63,6 +63,14 @@ class Settings:
     trail_trigger_r: float = 1.0
     trail_distance_r: float = 0.75
 
+    # Entry filters (cost-aware). `reentry_cooldown_min` pauses a strategy-symbol
+    # pair after an exit so chop is not re-entered on the way out; RandomScout is
+    # exempt (its job is to sample without assumptions). `min_risk_cost_mult`
+    # requires the stop distance to be at least N x the round-trip cost
+    # (fees + slippage + spread), so trades too small to overcome costs are skipped.
+    reentry_cooldown_min: int = 15
+    min_risk_cost_mult: float = 3.0
+
     # Universe.
     universe_size: int = 50
     min_turnover_usd: float = 1_000_000.0

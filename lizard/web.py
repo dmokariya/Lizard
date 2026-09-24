@@ -353,6 +353,7 @@ td.num{font-variant-numeric:tabular-nums}
       <div class="card"><div class="label">Gross Realized</div><div class="val" id="c_grossrealized">—</div><div class="sub">before fees &amp; costs</div></div>
       <div class="card"><div class="label">Total Costs</div><div class="val neg" id="c_costs">—</div><div class="sub" id="c_costsSub">fees + slippage + funding</div></div>
       <div class="card"><div class="label">Book Leverage</div><div class="val" id="c_lev">—</div><div class="sub" id="c_levSub">gross exposure</div></div>
+      <div class="card"><div class="label">Entry Skips</div><div class="val" id="c_skips">—</div><div class="sub" id="c_skipsSub">cooldown / width gate</div></div>
     </div>
 
     <div class="section">
@@ -601,6 +602,9 @@ function renderOverview(d){
   document.getElementById('c_costsSub').textContent='fees $'+fmt(c.fees)+' · exec $'+fmt(c.execution_cost)+' · funding $'+fmt(c.funding);
   document.getElementById('c_lev').textContent=(d.book_leverage||0).toFixed(2)+'x / '+(d.max_total_leverage||0)+'x';
   document.getElementById('c_levSub').textContent='gross $'+fmt(d.gross_exposure)+' · '+((d.notional_frac||0)*100).toFixed(0)+'%/pos';
+  const sk=d.skips||{};
+  document.getElementById('c_skips').textContent=fmtInt(sk.cooldown||0)+' cd · '+fmtInt(sk.width||0)+' wd';
+  document.getElementById('c_skipsSub').textContent='blocked re-entry '+((d.reentry_cooldown_min||0))+'min · risk ≥ '+((d.min_risk_cost_mult||0)).toFixed(1)+'× round-trip cost';
   const cg=Math.abs(c.gross_pnl)||0;
   const costRows=`<tr><td class="reason">Gross PnL (pre-cost)</td>`+
     `<td class="num ${cls(c.gross_pnl)}">${pnl(c.gross_pnl)}</td><td class="num">—</td><td class="num">—</td></tr>`+
