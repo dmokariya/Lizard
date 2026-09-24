@@ -11,6 +11,7 @@ from .feed import DeltaFeed
 from .learning import plan
 from .market import Market
 from .paper import PaperBroker
+from .regime import detect as detect_regime
 from .store import Store
 from .strategies import STRATEGIES
 
@@ -37,6 +38,9 @@ class Engine:
         self._last_tickers: dict[str, dict] = {}
         self._cooldown_until: dict[tuple[str, str], datetime] = {}
         self._skips: dict[str, int] = {"cooldown": 0, "width": 0}
+        self._regime: str = "neutral"
+        self._regime_confidence: float = 0.0
+        self._regime_stats: dict[tuple[str, str], dict] = {}
 
     def close(self) -> None:
         self.feed.stop()
@@ -134,6 +138,15 @@ class Engine:
             (name, sym), datetime.min.replace(tzinfo=timezone.utc)
         )
 
+    def _detect_regime(self, bars_by_tf: dict[str, dict[str, list[dict]]]) -> tuple[str, float]:
+        symbols = self.market.symbols()
+        sym = symbols[0] if symbols else "BTCUSD"
+        tf = self.s.timeframes[-1]
+        bars = bars_by_tf.get(tf, {}).get(sym)
+        if bars and len(bars) > self.s.trend_ma:
+            return detect_regime(bars, self.s)
+        return "neutral", 0.0
+
     def run_pass(self) -> None:
         s = self.s
         universe = self.market.refresh_universe()
@@ -146,17 +159,17 @@ class Engine:
         self._last_tickers = tickers
         self.feed.set_symbols(symbols[:10])
 
-        stats = self.store.strategy_stats()
-        allocations = plan(list(STRATEGIES.keys()), stats, s)
+        bars_by_tf: dict[str, dict[str, list[dict]]] = {}
+        for tf in s.timeframes:
+            bars_by_tf[tf] = self.market.candles(symbols, tf, s.bar_limit)
+        self._regime, self._regime_confidence = self._detect_regime(bars_by_tf)
+        regime_stats = self.store.regime_stats()
+        self._regime_stats = regime_stats
+        allocations = plan(list(STRATEGIES.keys()), regime_stats, s, self._regime)
 
         open_positions = self.broker.positions
 
         if self.trading_enabled:
-            # Gather bars per timeframe (only needed when placing new trades).
-            bars_by_tf: dict[str, dict[str, list[dict]]] = {}
-            for tf in s.timeframes:
-                bars_by_tf[tf] = self.market.candles(symbols, tf, s.bar_limit)
-
             # Every strategy is allowed to take trades. Learning state only scales
             # risk (`weight`); it never benches a strategy. To stop the most
             # trigger-happy strategy from monopolising the shared book we cap each
@@ -164,8 +177,9 @@ class Engine:
             # symbol, hand it to the least-represented one (fewest opens, then
             # fewest lifetime trades) instead of a random first-wins race.
             strategy_names = [n for n in STRATEGIES if not STRATEGIES[n].baseline]
+            aggregate_stats = self.store.strategy_stats()
             per_strategy: dict[str, int] = {n: 0 for n in strategy_names}
-            lifetime: dict[str, int] = {n: int(stats.get(n, {}).get("trades", 0) or 0) for n in STRATEGIES}
+            lifetime: dict[str, int] = {n: int(aggregate_stats.get(n, {}).get("trades", 0) or 0) for n in STRATEGIES}
             open_by_strategy: dict[str, int] = {n: 0 for n in STRATEGIES}
             for p in open_positions.values():
                 open_by_strategy[p.strategy] = open_by_strategy.get(p.strategy, 0) + 1
@@ -201,7 +215,7 @@ class Engine:
                 if not candidates:
                     continue
                 name, sig = min(candidates, key=lambda c: (open_by_strategy.get(c[0], 0), lifetime.get(c[0], 0)))
-                if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"]):
+                if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"], regime=self._regime):
                     per_strategy[name] += 1
                     open_by_strategy[name] = open_by_strategy.get(name, 0) + 1
                     lifetime[name] = lifetime.get(name, 0) + 1
@@ -225,7 +239,8 @@ class Engine:
     def delta_write(self, key: str, path_params: dict | None = None, query: dict | None = None, body: dict | None = None):
         return self.desk.write(key, path_params=path_params, query=query, body=body)
 
-    def _open(self, sym: str, name: str, sig, ticker: dict | None, cv: float, weight: float) -> bool:
+    def _open(self, sym: str, name: str, sig, ticker: dict | None, cv: float,
+              weight: float, regime: str | None = None) -> bool:
         s = self.s
         ref = self._mid(ticker, sig.entry_price)
         if ref <= 0:
@@ -249,6 +264,7 @@ class Engine:
             sym, name, sig.side, qty, ref, stop, target, cv, sig.reason,
             half_spread=half_spread, funding_rate=funding_rate,
         )
+        pos.regime = regime or "neutral"
         log.info(
             "OPEN %s %s %s qty=%d @ %.4f stop=%.4f tp=%.4f [%s]",
             name, sig.side, sym, qty, pos.entry_price, stop, target, sig.reason,
@@ -282,7 +298,7 @@ class Engine:
             if sig is None:
                 continue
             cv = specs.get(sym, {}).get("contract_value", 1.0)
-            if self._open(sym, "RandomScout", sig, ticker, cv, weight):
+            if self._open(sym, "RandomScout", sig, ticker, cv, weight, regime=self._regime):
                 scout_open += 1
 
     def _scan_bars(self, pos, bars: list[dict], opened_ts: float):
@@ -373,7 +389,7 @@ class Engine:
             fill = self.broker.close(sym, exit_ref, reason)
             if fill is not None:
                 fill.mfe, fill.mae = self._excursions(pos, best, worst)
-                self.store.record_trade(fill)
+                self.store.record_trade(fill, regime=pos.regime)
                 if self.s.reentry_cooldown_min > 0 and fill.strategy != "RandomScout":
                     self._cooldown_until[(fill.strategy, fill.symbol)] = (
                         now + timedelta(minutes=self.s.reentry_cooldown_min)
@@ -402,15 +418,17 @@ class Engine:
         log.error("max drawdown %.0f%% breached — trading halted", self.s.max_drawdown_pct * 100)
 
     def strategy_view(self) -> list[dict]:
-        """Per-strategy metrics plus the learning allocation decision."""
-        stats = self.store.strategy_stats()
-        allocations = plan(list(STRATEGIES.keys()), stats, self.s)
+        """Per-strategy metrics plus the learning allocation decision for the
+        current regime."""
+        aggregate_stats = self.store.strategy_stats()
+        regime_stats = self.store.regime_stats()
+        allocations = plan(list(STRATEGIES.keys()), regime_stats, self.s, self._regime)
         open_by_strategy: dict[str, int] = {}
         for p in self.broker.positions.values():
             open_by_strategy[p.strategy] = open_by_strategy.get(p.strategy, 0) + 1
         strategies = []
         for name in STRATEGIES:
-            st = stats.get(name, {"trades": 0, "wins": 0, "losses": 0, "gross_pnl": 0.0, "gross_win": 0.0, "gross_loss": 0.0, "win_rate": 0.0, "expectancy": 0.0, "profit_factor": 0.0})
+            st = aggregate_stats.get(name, {"trades": 0, "wins": 0, "losses": 0, "gross_pnl": 0.0, "gross_win": 0.0, "gross_loss": 0.0, "win_rate": 0.0, "expectancy": 0.0, "profit_factor": 0.0})
             alloc = allocations[name]
             pf = st.get("profit_factor", 0.0)
             strategies.append({
@@ -444,6 +462,35 @@ class Engine:
                 "required_days": self.s.promotion_days,
             })
         return strategies
+
+    def _questions(self, costs: dict, excursions: dict, strategies: list[dict]) -> list[dict]:
+        """Open questions the user can answer to help the app improve."""
+        q: list[dict] = []
+        sk = self._skips
+        if sk.get("cooldown", 0):
+            q.append({"id": "cooldown", "label": "Re-entry cooldown active",
+                      "detail": f"{sk['cooldown']} candidate trades skipped by the "
+                               f"{self.s.reentry_cooldown_min}min cooldown"})
+        if sk.get("width", 0):
+            q.append({"id": "width", "label": "Width gate filtering trades",
+                      "detail": f"{sk['width']} trades skipped — stop distance below "
+                               f"{self.s.min_risk_cost_mult}x round-trip cost"})
+        if excursions.get("avg_capture", 1.0) < 0.3 and excursions.get("trades", 0) > 0:
+            q.append({"id": "capture", "label": "Low MFE capture",
+                      "detail": f"Avg capture {excursions['avg_capture']:.2f} — the book keeps "
+                               f"little of its favourable moves"})
+        learning = [s for s in strategies if s["state"] == "learning"]
+        if learning:
+            q.append({"id": "learning", "label": f"{len(learning)} strategy(s) still learning",
+                      "detail": "; ".join(f"{s['name']}: {s['reason']}" for s in learning[:4])})
+        if self._regime_confidence > 0.3:
+            q.append({"id": "regime", "label": f"Regime: {self._regime}",
+                      "detail": f"confidence {self._regime_confidence:.2f} — "
+                               "verify strategies are aligned to this regime"})
+        if costs.get("total_cost", 0) > abs(costs.get("net_pnl", 0)) and costs.get("trades", 0) > 0:
+            q.append({"id": "costs", "label": "Costs exceed realized PnL",
+                      "detail": f"total cost ${costs['total_cost']:.0f} vs net ${costs['net_pnl']:.0f}"})
+        return q
 
     def snapshot(self) -> dict:
         strategies = self.strategy_view()
@@ -499,7 +546,10 @@ class Engine:
             "total_cost": round(costs["total_cost"], 2),
             "net_realized": round(costs["net_pnl"], 2),
             "strategies": strategies,
-            "universe": self.market.symbols(),
+            "regime": self._regime,
+            "regime_confidence": round(self._regime_confidence, 3),
+            "regime_stats": {f"{k[0]}||{k[1]}": v for k, v in self._regime_stats.items()},
+            "questions": self._questions(costs, excursions, strategies),
             "last_pass_at": self.last_pass_at.isoformat() if self.last_pass_at else None,
             "delta": self.desk.summary(),
             "feed": self.feed.summary(),

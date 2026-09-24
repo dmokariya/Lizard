@@ -28,6 +28,7 @@ class Position:
     funding_rate: float = 0.0
     entry_ref: float = 0.0
     entry_slippage: float = 0.0
+    regime: str | None = None
 
 
 @dataclass
@@ -44,6 +45,7 @@ class Fill:
     reason: str
     opened_at: str
     closed_at: str
+    regime: str | None = None
     funding: float = 0.0
     entry_fee: float = 0.0
     exit_fee: float = 0.0

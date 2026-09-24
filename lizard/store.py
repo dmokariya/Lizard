@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS trades (
     reason TEXT,
     opened_at TEXT NOT NULL,
     closed_at TEXT NOT NULL,
+    regime TEXT,
     entry_fee REAL NOT NULL DEFAULT 0,
     exit_fee REAL NOT NULL DEFAULT 0,
     slippage_cost REAL NOT NULL DEFAULT 0,
@@ -37,6 +38,7 @@ CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy);
 # Columns added after the initial schema; existing databases are migrated in
 # place so old trades keep working (missing values default to 0).
 _COST_COLUMNS: dict[str, str] = {
+    "regime": "TEXT",
     "entry_fee": "REAL NOT NULL DEFAULT 0",
     "exit_fee": "REAL NOT NULL DEFAULT 0",
     "slippage_cost": "REAL NOT NULL DEFAULT 0",
@@ -65,18 +67,19 @@ class Store:
         for name, ddl in _COST_COLUMNS.items():
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE trades ADD COLUMN {name} {ddl}")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_regime ON trades(regime)")
 
     def close(self) -> None:
         with self._lock:
             self.conn.close()
 
-    def record_trade(self, fill) -> None:
+    def record_trade(self, fill, regime: str | None = None) -> None:
         with self._lock:
             self.conn.execute(
                 "INSERT INTO trades (strategy, symbol, side, qty, entry_price, exit_price, pnl, reason,"
-                " opened_at, closed_at, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl,"
+                " opened_at, closed_at, regime, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl,"
                 " notional, mfe, mae, return_pct)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     fill.strategy,
                     fill.symbol,
@@ -88,6 +91,7 @@ class Store:
                     fill.reason,
                     fill.opened_at,
                     fill.closed_at,
+                    regime,
                     getattr(fill, "entry_fee", 0.0),
                     getattr(fill, "exit_fee", 0.0),
                     getattr(fill, "slippage_cost", 0.0),
@@ -245,6 +249,53 @@ class Store:
                 "avg_mae": r["avg_mae"] or 0.0,
                 "avg_return_pct": r["avg_return_pct"] or 0.0,
                 "avg_notional": r["avg_notional"] or 0.0,
+                "avg_capture": r["avg_capture"] or 0.0,
+            }
+        return out
+
+    def regime_stats(self) -> dict[tuple[str, str], dict]:
+        """Per-(strategy, regime) aggregates for regime-strategy learning."""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT strategy, regime,
+                       COUNT(*) AS trades,
+                       SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
+                       SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END) AS gross_win,
+                       SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END) AS gross_loss,
+                       SUM(pnl) AS gross_pnl,
+                       COUNT(DISTINCT date(closed_at)) AS active_days,
+                       COALESCE((julianday(MAX(closed_at)) - julianday(MIN(closed_at))), 0.0) AS span_days,
+                       COALESCE(AVG(mfe), 0.0) AS avg_mfe,
+                       COALESCE(AVG(mae), 0.0) AS avg_mae,
+                       COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
+                       COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
+                FROM trades WHERE regime IS NOT NULL
+                GROUP BY strategy, regime
+                """
+            ).fetchall()
+        out: dict[tuple[str, str], dict] = {}
+        for r in rows:
+            regime = r["regime"] or "unknown"
+            trades = r["trades"] or 0
+            wins = r["wins"] or 0
+            gross_win = r["gross_win"] or 0.0
+            gross_loss = r["gross_loss"] or 0.0
+            gross_pnl = r["gross_pnl"] or 0.0
+            out[(r["strategy"], regime)] = {
+                "strategy": r["strategy"],
+                "regime": regime,
+                "trades": trades,
+                "wins": wins,
+                "win_rate": (wins / trades) if trades else 0.0,
+                "gross_pnl": gross_pnl,
+                "expectancy": (gross_pnl / trades) if trades else 0.0,
+                "profit_factor": (abs(gross_win) / abs(gross_loss)) if gross_loss < 0 else float("inf"),
+                "active_days": r["active_days"] or 0,
+                "span_days": r["span_days"] or 0.0,
+                "avg_mfe": r["avg_mfe"] or 0.0,
+                "avg_mae": r["avg_mae"] or 0.0,
+                "avg_return_pct": r["avg_return_pct"] or 0.0,
                 "avg_capture": r["avg_capture"] or 0.0,
             }
         return out

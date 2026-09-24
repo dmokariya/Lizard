@@ -43,17 +43,17 @@ class Settings:
     risk_pct: float = 0.02          # max risk per trade.
     risk_cap_pct: float = 0.02
     reward_risk: float = 2.0
-    max_open_positions: int = 20
-    max_per_strategy: int = 5        # new opens per strategy per pass
-    max_open_per_strategy: int = 4   # global cap on a strategy's open positions
-    max_random_positions: int = 10   # cap on baseline (RandomScout) positions
-    random_reserve: int = 4          # slots held back so the baseline can sample
-    # Target notional per position as a fraction of equity. Kept at
-    # max_total_leverage / max_open_positions so the configured book can
-    # actually fill (20 x 0.25 = 5x) instead of the leverage cap binding early.
+    max_open_positions: int = 100        # soft cap; the leverage bound is what actually limits the book
+    max_per_strategy: int = 20         # new opens per strategy per pass
+    max_open_per_strategy: int = 20    # global cap on a strategy's open positions
+    max_random_positions: int = 15     # cap on baseline (RandomScout) positions
+    random_reserve: int = 5            # slots held back so the baseline can sample
+    # Target notional per position as a fraction of equity (0.25).
+    # With max_total_leverage=10 the book can hold up to 40 positions
+    # at this size; the leverage bound, not a position count, limits it.
     notional_frac: float = 0.25
-    max_total_leverage: float = 5.0
-    max_drawdown_pct: float = 0.30  # halt trading if realized equity falls this far
+    max_total_leverage: float = 10.0
+    max_drawdown_pct: float = 0.50  # halt trading if realized equity falls this far
 
     # Exits.
     exit_resolution: str = "1m"

@@ -19,12 +19,21 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
 - Adapts allocation: `learning` (low sample → small risk), `active` (positive edge → full risk),
   `probation` (no edge → reduced risk, but keeps sampling at `explore_weight` so it can recover).
 - **All strategies keep trading** — learning state only scales risk, it never benches a strategy.
-- Promotion/demotion is decided only after a strategy has taken **10 trades across 10 continuous
-  calendar days** (`min_sample_size` / `promotion_days`).
+- **Regime-aware learning**: every pass detects the market regime (`trend` / `mean_reversion` /
+  `neutral`) from price vs the long MA and ATR, and each (strategy, regime) pair is assessed
+  independently — so a strategy can be `active` in trend but still `learning` in mean-reversion.
+  Each trade is tagged with the regime it opened in.
+- **Capture-aware demotion**: a strategy that keeps very little of its favourable moves
+  (`avg_capture` < 0.30) is demoted to probation even if it is nominally profitable, so capital is
+  withheld until it learns to retain profit.
+- Promotion/demotion is decided only after a (strategy, regime) pair has taken **10 trades across
+  10 continuous calendar days** (`min_sample_size` / `promotion_days`).
 - **Fair allocation**: when several strategies signal on the same symbol, it goes to the least
   represented one (fewest open positions, then fewest lifetime trades) rather than a random
-  first-wins race. Each strategy is also capped at `max_open_per_strategy` open positions, so no
-  trigger-happy strategy can monopolise the leverage-capped book.
+  first-wins race.
+- **No position cap**: the book is bounded only by `max_total_leverage` (10x), not a position
+  count — so 20/30/40 concurrent positions are allowed and each (strategy, regime) pair can gather
+  enough samples to graduate from learning.
 - RandomScout is a control group: it runs at reduced risk, is capped to `max_random_positions`
   concurrent positions, and `random_reserve` slots are filled with it *before* signal strategies so
   the baseline always samples instead of only seeing leftover capacity.
@@ -34,7 +43,9 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
   (fees + slippage + spread). RandomScout is exempt from both filters so the control sample stays
   unbiased. The dashboard shows running **Entry Skips** counts.
 - Professional local dashboard with **Start / Stop trading** buttons, live equity/PnL,
-  open positions, per-strategy learning decisions, and full trade history.
+  open positions, current regime, per-strategy learning decisions, an **Open Questions** panel
+  (cooldown/width skips, low capture, strategies still learning, regime, costs-vs-PnL), and full
+  trade history.
 - **Full Delta API coverage**: every documented v2 REST endpoint is registered and wired in
   (assets, indices, products, tickers, option chain, order book, public trades, stats, candles,
   sparklines, settlement prices, orders, order history, fills, positions, wallet, subaccounts,
@@ -130,14 +141,15 @@ falls back to `DELTA_PROXY_URL`.
 ## Configuration
 
 Edit `lizard/config.py` for strategy tuning: `risk_pct` (default 2%), `reward_risk` (2.0),
-`max_open_positions` (20), `max_total_leverage` (5x), `max_drawdown_pct` (30% halt),
+`max_open_positions` (100 soft cap — the leverage bound is what limits the book),
+`max_total_leverage` (10x), `max_drawdown_pct` (50% halt),
 `universe_size`, `min_sample_size` (10), `promotion_days` (10), `promote_profit_factor` (1.2),
-`max_open_per_strategy` (4), `random_reserve` (4), `notional_frac` (0.25, kept at
-`max_total_leverage / max_open_positions` so the configured book can fill), the exit knobs
-`trail_trigger_r` (1.0) / `trail_distance_r` (0.75) and `max_holding_hours` (6h time-exit), the
-cost-aware entry knobs `reentry_cooldown_min` (15) / `min_risk_cost_mult` (3), ATR/RSI/BB
-periods, the intraday timeframe set (`1m`, `5m`, `15m`), and the funding-extreme knobs
-`funding_zscore_period` (20) / `funding_zscore` (2.0).
+`max_open_per_strategy` (20), `random_reserve` (5), `notional_frac` (0.25 — 40 positions at 10x),
+the exit knobs `trail_trigger_r` (1.0) / `trail_distance_r` (0.75) and `max_holding_hours` (6h
+time-exit), the cost-aware entry knobs `reentry_cooldown_min` (15) / `min_risk_cost_mult` (3),
+the regime knobs `trend_ma` (200) / `atr_period` (14), ATR/RSI/BB periods, the intraday timeframe
+set (`1m`, `5m`, `15m`), and the funding-extreme knobs `funding_zscore_period` (20) /
+`funding_zscore` (2.0).
 
 ## Realism model
 
