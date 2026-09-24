@@ -154,6 +154,9 @@ Paper P&L is deliberately pessimistic so the learner is not fed optimistic evide
   favourable excursion (MFE) and maximum adverse excursion (MAE) in dollars, plus the return on
   the invested (notional) capital. Every trade row shows `Invested · MFE · MAE · Return %`, and the
   **Trade Excursions & Return** panel on the Overview aggregates avg/best/worst per strategy.
+- **Capture ratio**: the share of the favourable move actually kept (`net PnL / MFE`) is tracked
+  globally, per strategy and per exit reason, so it is visible whether stops/targets/trailing are
+  leaving profit on the table.
 - **Risk caps**: total notional is capped at `max_total_leverage`, and trading halts and
   flattens the book if realized equity breaches `max_drawdown_pct`.
 - **Candles are sorted oldest-first** before slicing, so signals always use the most recent
