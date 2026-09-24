@@ -161,6 +161,8 @@ class Engine:
     def _recompute_tuning(self, aggregate_stats: dict[str, dict]) -> None:
         self._tuning = {}
         for name in STRATEGIES:
+            if STRATEGIES[name].baseline:
+                continue  # RandomScout is the unmodified control
             st = aggregate_stats.get(name)
             capture = st.get("avg_capture", 0.0) if st else 0.0
             trades = st.get("trades", 0) if st else 0
