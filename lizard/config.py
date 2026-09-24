@@ -89,6 +89,11 @@ class Settings:
     promote_expectancy: float = 0.0
     promote_profit_factor: float = 1.2
     explore_weight: float = 0.05    # benched strategies keep sampling at this weight
+    learning_weight: float = 0.25   # unproven strategies trade at this weight while sampling
+    # Epsilon-greedy exploration: while a (strategy, regime) pair is still
+    # learning, this fraction of its entries are random coin-flip trades so it
+    # samples the market before committing to its own signal.
+    explore_epsilon: float = 0.2
     funding_refresh_seconds: int = 3600  # funding-rate history cache TTL
     funding_zscore_period: int = 20  # lookback for "extreme" funding detection
     funding_zscore: float = 2.0      # fade funding only beyond this many std devs
@@ -105,6 +110,13 @@ class Settings:
     bb_period: int = 20
     bb_std: float = 2.0
     atr_stop_mult: float = 2.0
+    # Self-tuning: a strategy whose realised capture (net PnL / MFE) falls below
+    # `tune_target_capture` widens its ATR stop (giving winners room), and one
+    # above it tightens the stop (locking profit sooner). Bounded by the min/max
+    # so adaptation is gradual and reversible.
+    tune_target_capture: float = 0.5
+    tune_min_mult: float = 1.0
+    tune_max_mult: float = 3.5
 
     loop_seconds: int = 30
     universe_refresh_seconds: int = 1800

@@ -19,6 +19,15 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
 - Adapts allocation: `learning` (low sample → small risk), `active` (positive edge → full risk),
   `probation` (no edge → reduced risk, but keeps sampling at `explore_weight` so it can recover).
 - **All strategies keep trading** — learning state only scales risk, it never benches a strategy.
+  Unproven pairs trade at `learning_weight` (0.25), never the benched weight, so they gather their
+  first 10 samples at meaningful size.
+- **Epsilon-greedy exploration**: while a (strategy, regime) pair is still learning, a fraction
+  (`explore_epsilon`, 0.2) of its entries are random coin-flip trades (reason `epsilon-explore`),
+  so it samples the market before committing to its own signal.
+- **Self-tuning stop**: once a strategy has a full sample, its ATR stop multiplier adapts to its
+  realised capture — low capture widens the stop (giving winners room), high capture tightens it
+  (locking profit sooner), bounded by `tune_min_mult`/`tune_max_mult`. The Strategies table shows
+  the current multiplier (`*` marks a self-tuned value).
 - **Regime-aware learning**: every pass detects the market regime (`trend` / `mean_reversion` /
   `neutral`) from price vs the long MA and ATR, and each (strategy, regime) pair is assessed
   independently — so a strategy can be `active` in trend but still `learning` in mean-reversion.
@@ -147,7 +156,9 @@ Edit `lizard/config.py` for strategy tuning: `risk_pct` (default 2%), `reward_ri
 `max_open_per_strategy` (20), `random_reserve` (5), `notional_frac` (0.25 — 40 positions at 10x),
 the exit knobs `trail_trigger_r` (1.0) / `trail_distance_r` (0.75) and `max_holding_hours` (6h
 time-exit), the cost-aware entry knobs `reentry_cooldown_min` (15) / `min_risk_cost_mult` (3),
-the regime knobs `trend_ma` (200) / `atr_period` (14), ATR/RSI/BB periods, the intraday timeframe
+the learning knobs `learning_weight` (0.25) / `explore_epsilon` (0.2), the self-tuning knobs
+`tune_target_capture` (0.5) / `tune_min_mult` (1.0) / `tune_max_mult` (3.5), the regime knobs
+`trend_ma` (200) / `atr_period` (14), ATR/RSI/BB periods, the intraday timeframe
 set (`1m`, `5m`, `15m`), and the funding-extreme knobs `funding_zscore_period` (20) /
 `funding_zscore` (2.0).
 

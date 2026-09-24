@@ -43,7 +43,7 @@ def assess(stats: dict | None, settings: Settings) -> dict:
             f"learning: {trades}/{settings.min_sample_size} trades, "
             f"{active_days}/{settings.promotion_days} days"
         )
-        return {**base, "state": "learning", "weight": 0.25, "reason": reason}
+        return {**base, "state": "learning", "weight": settings.learning_weight, "reason": reason}
 
     if expectancy > settings.promote_expectancy and profit_factor > settings.promote_profit_factor:
         reason = f"active: expectancy {expectancy:+.2f}, PF {profit_factor:.2f}, capture {avg_capture:.2f}"
@@ -75,7 +75,22 @@ def plan(strategy_names: list[str], regime_stats: dict[tuple[str, str], dict],
             out[name] = {
                 "trades": 0, "required_trades": settings.min_sample_size,
                 "required_days": settings.promotion_days,
-                "state": "learning", "weight": settings.explore_weight,
+                "state": "learning", "weight": settings.learning_weight,
                 "reason": f"learning: no data in {regime} regime",
             }
     return out
+
+
+def tuned_atr_stop_mult(capture: float, trades: int, settings: Settings) -> float:
+    """Self-tune the ATR stop multiplier from realised capture.
+
+    Low capture (net PnL << MFE) means the strategy is giving back favourable
+    moves, so the stop is widened to give winners room; high capture tightens it
+    to lock profit sooner. Only applies once the pair has a full sample, and is
+    clamped to `tune_min_mult`/`tune_max_mult` so it adapts gradually.
+    """
+    if trades < settings.min_sample_size or capture <= 0.0:
+        return settings.atr_stop_mult
+    c = min(max(capture, 0.0), 1.0)
+    new = settings.atr_stop_mult * (1.0 + settings.tune_target_capture - c)
+    return min(max(new, settings.tune_min_mult), settings.tune_max_mult)

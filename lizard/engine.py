@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import logging
 import random
 from datetime import datetime, timedelta, timezone
@@ -8,7 +9,7 @@ from .config import Settings
 from .delta_client import DeltaClient
 from .delta_desk import DeltaDesk
 from .feed import DeltaFeed
-from .learning import plan
+from .learning import plan, tuned_atr_stop_mult
 from .market import Market
 from .paper import PaperBroker
 from .regime import detect as detect_regime
@@ -41,6 +42,7 @@ class Engine:
         self._regime: str = "neutral"
         self._regime_confidence: float = 0.0
         self._regime_stats: dict[tuple[str, str], dict] = {}
+        self._tuning: dict[str, dict] = {}
 
     def close(self) -> None:
         self.feed.stop()
@@ -81,18 +83,30 @@ class Engine:
     def _best_signal(self, cls, name: str, sym: str, bars_by_tf: dict, ticker: dict | None,
                      funding: dict[str, list[float]] | None = None):
         context = self._context(cls, sym, ticker, funding or {})
+        tuned = self._tuned_settings(name)
         for tf in self.s.timeframes:
             bars = bars_by_tf.get(tf, {}).get(sym)
             if not bars:
                 continue
             try:
-                signals = cls().generate(sym, bars, self.s, context=context)
+                signals = cls().generate(sym, bars, tuned, context=context)
             except Exception as exc:  # noqa: BLE001
                 log.debug("%s %s generate failed: %s", name, sym, exc)
                 continue
             if signals:
                 return signals[0]
         return None
+
+    def _explore_signal(self, name: str, sym: str, bars_by_tf: dict, ticker: dict | None,
+                        funding: dict[str, list[float]] | None = None):
+        """A coin-flip trade (from the RandomScout generator) attributed to
+        `name` during its epsilon-greedy learning phase."""
+        sig = self._best_signal(STRATEGIES["RandomScout"], "RandomScout", sym, bars_by_tf, ticker, funding)
+        if sig is None:
+            return None
+        sig.strategy = name
+        sig.reason = "epsilon-explore"
+        return sig
 
     def _funding_data(self, strategy_names: list[str], symbols: list[str]) -> dict[str, list[float]]:
         """Funding history from the funding endpoint, only when a strategy needs it."""
@@ -138,6 +152,22 @@ class Engine:
             (name, sym), datetime.min.replace(tzinfo=timezone.utc)
         )
 
+    def _tuned_settings(self, name: str) -> Settings:
+        overrides = self._tuning.get(name)
+        if not overrides:
+            return self.s
+        return dataclasses.replace(self.s, **overrides)
+
+    def _recompute_tuning(self, aggregate_stats: dict[str, dict]) -> None:
+        self._tuning = {}
+        for name in STRATEGIES:
+            st = aggregate_stats.get(name)
+            capture = st.get("avg_capture", 0.0) if st else 0.0
+            trades = st.get("trades", 0) if st else 0
+            mult = tuned_atr_stop_mult(capture, trades, self.s)
+            if abs(mult - self.s.atr_stop_mult) > 1e-9:
+                self._tuning[name] = {"atr_stop_mult": round(mult, 3)}
+
     def _detect_regime(self, bars_by_tf: dict[str, dict[str, list[dict]]]) -> tuple[str, float]:
         symbols = self.market.symbols()
         sym = symbols[0] if symbols else "BTCUSD"
@@ -178,6 +208,7 @@ class Engine:
             # fewest lifetime trades) instead of a random first-wins race.
             strategy_names = [n for n in STRATEGIES if not STRATEGIES[n].baseline]
             aggregate_stats = self.store.strategy_stats()
+            self._recompute_tuning(aggregate_stats)
             per_strategy: dict[str, int] = {n: 0 for n in strategy_names}
             lifetime: dict[str, int] = {n: int(aggregate_stats.get(n, {}).get("trades", 0) or 0) for n in STRATEGIES}
             open_by_strategy: dict[str, int] = {n: 0 for n in STRATEGIES}
@@ -210,8 +241,13 @@ class Engine:
                         self._skips["cooldown"] += 1
                         continue
                     sig = self._best_signal(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding)
-                    if sig is not None:
-                        candidates.append((name, sig))
+                    if sig is None:
+                        continue
+                    if allocations[name]["state"] == "learning" and random.random() < s.explore_epsilon:
+                        esig = self._explore_signal(name, sym, bars_by_tf, ticker, funding)
+                        if esig is not None:
+                            sig = esig
+                    candidates.append((name, sig))
                 if not candidates:
                     continue
                 name, sig = min(candidates, key=lambda c: (open_by_strategy.get(c[0], 0), lifetime.get(c[0], 0)))
@@ -421,6 +457,7 @@ class Engine:
         """Per-strategy metrics plus the learning allocation decision for the
         current regime."""
         aggregate_stats = self.store.strategy_stats()
+        self._recompute_tuning(aggregate_stats)
         regime_stats = self.store.regime_stats()
         allocations = plan(list(STRATEGIES.keys()), regime_stats, self.s, self._regime)
         open_by_strategy: dict[str, int] = {}
@@ -458,6 +495,8 @@ class Engine:
                 "state": alloc["state"],
                 "weight": alloc["weight"],
                 "reason": alloc["reason"],
+                "atr_stop_mult": round(self._tuning.get(name, {}).get("atr_stop_mult", self.s.atr_stop_mult), 3),
+                "tuned": name in self._tuning,
                 "min_sample_size": self.s.min_sample_size,
                 "required_days": self.s.promotion_days,
             })

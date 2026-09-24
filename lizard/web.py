@@ -368,7 +368,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Strategies &amp; Learning Decisions <span class="count" id="stratCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">ATR Stop</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
         <tbody id="stratBody"></tbody>
       </table></div>
     </div>
@@ -444,7 +444,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Decisions — allocation per strategy <span class="count" id="dcCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">ATR Stop</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
         <tbody id="dcBody"></tbody>
       </table></div>
     </div>
@@ -665,7 +665,7 @@ function renderOverview(d){
     <td>${esc(s.name)}</td>
     <td class="reason">${esc((s.endpoints||[]).join(', '))}</td>
     <td><span class="badge ${s.state}">${s.state}</span></td>
-    <td>${s.weight}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td><td class="num">${s.wins}</td>
+    <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'}">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td><td class="num">${s.wins}</td>
     <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
     <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
@@ -784,13 +784,13 @@ async function loadDecisions(){
     <td>${esc(s.name)}</td>
     <td class="reason">${esc((s.endpoints||[]).join(', '))}</td>
     <td><span class="badge ${s.state}">${s.state}</span></td>
-    <td>${s.weight}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td>
+    <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'}">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td>
     <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
     <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
     <td class="num neg">${fmt(s.total_cost)}</td>
     <td class="reason">${esc(s.reason)}</td></tr>`).join('');
-  document.getElementById('dcBody').innerHTML=rows||'<tr><td colspan="13" class="empty">No strategies</td></tr>';
+  document.getElementById('dcBody').innerHTML=rows||'<tr><td colspan="14" class="empty">No strategies</td></tr>';
   document.getElementById('dcCount').textContent=list.length+' decisions';
 }
 
