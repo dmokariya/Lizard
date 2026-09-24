@@ -44,8 +44,10 @@ class Settings:
     risk_cap_pct: float = 0.02
     reward_risk: float = 2.0
     max_open_positions: int = 20
-    max_per_strategy: int = 5
-    max_random_positions: int = 10
+    max_per_strategy: int = 5        # new opens per strategy per pass
+    max_open_per_strategy: int = 4   # global cap on a strategy's open positions
+    max_random_positions: int = 10   # cap on baseline (RandomScout) positions
+    random_reserve: int = 4          # slots held back so the baseline can sample
     notional_frac: float = 0.5      # target notional per position as fraction of equity
     max_total_leverage: float = 5.0
     max_drawdown_pct: float = 0.30  # halt trading if realized equity falls this far
@@ -72,6 +74,9 @@ class Settings:
     promote_profit_factor: float = 1.2
     explore_weight: float = 0.05    # benched strategies keep sampling at this weight
     funding_refresh_seconds: int = 3600  # funding-rate history cache TTL
+    funding_zscore_period: int = 20  # lookback for "extreme" funding detection
+    funding_zscore: float = 2.0      # fade funding only beyond this many std devs
+    funding_fade_rate: float = 0.02  # absolute fallback when history is unavailable
 
     # Indicators.
     atr_period: int = 14

@@ -21,8 +21,13 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
 - **All strategies keep trading** — learning state only scales risk, it never benches a strategy.
 - Promotion/demotion is decided only after a strategy has taken **10 trades across 10 continuous
   calendar days** (`min_sample_size` / `promotion_days`).
-- RandomScout is a control group: it runs at reduced risk and is capped to
-  `max_random_positions` concurrent positions instead of consuming the whole book.
+- **Fair allocation**: when several strategies signal on the same symbol, it goes to the least
+  represented one (fewest open positions, then fewest lifetime trades) rather than a random
+  first-wins race. Each strategy is also capped at `max_open_per_strategy` open positions, so no
+  trigger-happy strategy can monopolise the leverage-capped book.
+- RandomScout is a control group: it runs at reduced risk, is capped to `max_random_positions`
+  concurrent positions, and `random_reserve` slots are filled with it *before* signal strategies so
+  the baseline always samples instead of only seeing leftover capacity.
 - Professional local dashboard with **Start / Stop trading** buttons, live equity/PnL,
   open positions, per-strategy learning decisions, and full trade history.
 - **Full Delta API coverage**: every documented v2 REST endpoint is registered and wired in
@@ -52,7 +57,7 @@ that data (`BaseStrategy.endpoints`), so the feed matches what the strategy's na
 | SqueezePlay | Bollinger Band squeeze breakout | `candles` |
 | VolumeVortex | Volume spike + directional candle | `candles` (OHLCV volume) |
 | TrendTrail | Supertrend flip | `candles` |
-| FundingFarmer | Fade extreme funding rates | `candles` (`FUNDING:` history) |
+| FundingFarmer | Fade extreme funding rates (z-score) | `candles` (`FUNDING:` history) |
 
 ## Requirements
 
@@ -122,8 +127,9 @@ falls back to `DELTA_PROXY_URL`.
 Edit `lizard/config.py` for strategy tuning: `risk_pct` (default 2%), `reward_risk` (2.0),
 `max_open_positions` (20), `max_total_leverage` (5x), `max_drawdown_pct` (30% halt),
 `universe_size`, `min_sample_size` (10), `promotion_days` (10), `promote_profit_factor` (1.2),
-ATR/RSI/BB periods, the intraday timeframe set (`1m`, `5m`, `15m`), and `max_holding_hours`
-(6h time-exit).
+`max_open_per_strategy` (4), `random_reserve` (4), ATR/RSI/BB periods, the intraday timeframe set
+(`1m`, `5m`, `15m`), `max_holding_hours` (6h time-exit), and the funding-extreme knobs
+`funding_zscore_period` (20) / `funding_zscore` (2.0).
 
 ## Realism model
 

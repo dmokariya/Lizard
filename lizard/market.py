@@ -26,7 +26,7 @@ class Market:
         self.settings = settings
         self._universe: list[dict] = []
         self._universe_at: datetime | None = None
-        self._funding: dict[str, float] = {}
+        self._funding: dict[str, list[float]] = {}
         self._funding_at: float = 0.0
 
     def refresh_universe(self, force: bool = False) -> list[dict]:
@@ -95,8 +95,8 @@ class Market:
             }
         return out
 
-    def funding_rates(self, symbols: list[str], resolution: str = "1h") -> dict[str, float]:
-        """Latest funding rate per symbol from Delta's funding-rate history.
+    def funding_history(self, symbols: list[str], resolution: str = "1h", limit: int = 100) -> dict[str, list[float]]:
+        """Recent funding-rate history per symbol, oldest-first.
 
         Uses the `FUNDING:` candle endpoint (the correct source for carry) and
         falls back to the ticker's snapshotted funding rate when history is
@@ -104,39 +104,46 @@ class Market:
         """
         now = time.monotonic()
         if self._funding and (now - self._funding_at) < self.settings.funding_refresh_seconds:
-            return {s: self._funding.get(s, 0.0) for s in symbols}
+            return {s: self._funding.get(s, []) for s in symbols}
 
-        rates: dict[str, float] = {}
+        series: dict[str, list[float]] = {}
 
-        def fetch(sym: str) -> tuple[str, float]:
+        def fetch(sym: str) -> tuple[str, list[float]]:
             try:
                 bars = self.client.candles(f"FUNDING:{sym}", resolution=resolution) or []
                 bars.sort(key=lambda b: b.get("time", 0))
-                if bars:
-                    return sym, _f(bars[-1].get("close"))
+                rates = [_f(b.get("close")) for b in bars if b.get("close") is not None]
+                if rates:
+                    return sym, rates[-limit:]
             except Exception as exc:  # noqa: BLE001
                 log.debug("funding history %s failed: %s", sym, exc)
-            return sym, 0.0
+            return sym, []
 
         workers = max(1, self.settings.fetch_workers)
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = {ex.submit(fetch, sym): sym for sym in symbols}
             for fut in as_completed(futures):
-                sym, rate = fut.result()
-                rates[sym] = rate
+                sym, rates = fut.result()
+                series[sym] = rates
 
-        missing = [s for s in symbols if not rates.get(s)]
+        missing = [s for s in symbols if not series.get(s)]
         if missing:
             try:
                 fallback = self.tickers_map(missing)
                 for sym in missing:
-                    rates[sym] = fallback.get(sym, {}).get("funding_rate", 0.0)
+                    rate = fallback.get(sym, {}).get("funding_rate", 0.0)
+                    series[sym] = [rate] if rate else []
             except Exception as exc:  # noqa: BLE001
                 log.debug("funding fallback failed: %s", exc)
 
-        self._funding = rates
+        self._funding = series
         self._funding_at = now
-        return rates
+        return series
+
+    def funding_rates(self, symbols: list[str]) -> dict[str, float]:
+        """Latest funding rate per symbol (from the funding-rate history)."""
+        series = self.funding_history(symbols)
+        return {s: (series.get(s) or [0.0])[-1] for s in symbols}
 
     def candles(self, symbols: list[str], resolution: str, limit: int) -> dict[str, list[dict]]:
         """Most-recent `limit` candles per symbol, oldest-first.

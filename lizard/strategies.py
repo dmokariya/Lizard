@@ -270,11 +270,35 @@ class FundingFarmer(BaseStrategy):
         if np.isnan(atr_[-1]) or atr_[-1] <= 0:
             return []
         entry = float(close[-1])
-        funding_rate = float((context or {}).get("funding_rate", 0.0) or 0.0)
-        if funding_rate <= -0.001:
+        ctx = context or {}
+        series = [float(x) for x in (ctx.get("funding_series") or [])]
+        rate = float(ctx.get("funding_rate", series[-1] if series else 0.0) or 0.0)
+
+        # Fade only genuine extremes: compare the latest funding rate with its
+        # own recent history (z-score) so a mildly positive regime does not
+        # trigger a trade on every symbol on every pass.
+        period = settings.funding_zscore_period
+        z: float | None = None
+        if len(series) >= period:
+            window = np.asarray(series[-period:], dtype=float)
+            sd = float(np.std(window))
+            if sd > 0:
+                z = (window[-1] - float(np.mean(window))) / sd
+
+        if z is not None:
+            if z <= -settings.funding_zscore:
+                stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+                return [self._sig(symbol, "long", entry, stop, settings.reward_risk, f"funding extreme low z={z:.2f}")]
+            if z >= settings.funding_zscore:
+                stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+                return [self._sig(symbol, "short", entry, stop, settings.reward_risk, f"funding extreme high z={z:.2f}")]
+            return []
+
+        thr = settings.funding_fade_rate
+        if rate <= -thr:
             stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
             return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "negative funding")]
-        if funding_rate >= 0.001:
+        if rate >= thr:
             stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
             return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "positive funding")]
         return []

@@ -63,15 +63,17 @@ class Engine:
             self.market._universe_at = None
             log.info("reset: learning history and paper account cleared")
 
-    def _context(self, cls, sym: str, ticker: dict | None, funding: dict[str, float]) -> dict:
+    def _context(self, cls, sym: str, ticker: dict | None, funding: dict[str, list[float]]) -> dict:
         """Data payload for one strategy, sourced from the endpoints it declares."""
         context: dict = {}
         if "funding" in cls.endpoints:
-            context["funding_rate"] = funding.get(sym, 0.0)
+            series = funding.get(sym) or []
+            context["funding_series"] = series
+            context["funding_rate"] = series[-1] if series else 0.0
         return context
 
     def _best_signal(self, cls, name: str, sym: str, bars_by_tf: dict, ticker: dict | None,
-                     funding: dict[str, float] | None = None):
+                     funding: dict[str, list[float]] | None = None):
         context = self._context(cls, sym, ticker, funding or {})
         for tf in self.s.timeframes:
             bars = bars_by_tf.get(tf, {}).get(sym)
@@ -86,14 +88,14 @@ class Engine:
                 return signals[0]
         return None
 
-    def _funding_rates(self, strategy_names: list[str], symbols: list[str]) -> dict[str, float]:
-        """Funding rates from the funding endpoint, but only when a strategy needs them."""
+    def _funding_data(self, strategy_names: list[str], symbols: list[str]) -> dict[str, list[float]]:
+        """Funding history from the funding endpoint, only when a strategy needs it."""
         if not any("funding" in STRATEGIES[n].endpoints for n in strategy_names):
             return {}
         try:
-            return self.market.funding_rates(symbols)
+            return self.market.funding_history(symbols)
         except Exception as exc:  # noqa: BLE001
-            log.debug("funding rates fetch failed: %s", exc)
+            log.debug("funding history fetch failed: %s", exc)
             return {}
 
     def _mid(self, ticker: dict | None, fallback: float) -> float:
@@ -141,15 +143,26 @@ class Engine:
             for tf in s.timeframes:
                 bars_by_tf[tf] = self.market.candles(symbols, tf, s.bar_limit)
 
-            # Every strategy is allowed to take trades again. Learning state
-            # only scales risk (`weight`), it never benches a strategy outright.
+            # Every strategy is allowed to take trades. Learning state only scales
+            # risk (`weight`); it never benches a strategy. To stop the most
+            # trigger-happy strategy from monopolising the shared book we cap each
+            # strategy's open positions and, when several signal on the same
+            # symbol, hand it to the least-represented one (fewest opens, then
+            # fewest lifetime trades) instead of a random first-wins race.
             strategy_names = [n for n in STRATEGIES if not STRATEGIES[n].baseline]
             per_strategy: dict[str, int] = {n: 0 for n in strategy_names}
-            funding = self._funding_rates(strategy_names, symbols)
+            lifetime: dict[str, int] = {n: int(stats.get(n, {}).get("trades", 0) or 0) for n in STRATEGIES}
+            open_by_strategy: dict[str, int] = {n: 0 for n in STRATEGIES}
+            for p in open_positions.values():
+                open_by_strategy[p.strategy] = open_by_strategy.get(p.strategy, 0) + 1
+            funding = self._funding_data(strategy_names, symbols)
 
-            # Symbol-major, strategy-shuffled: each symbol is assigned to the first
-            # strategy (in a fresh random order) that has a signal. This spreads
-            # exploration across strategies instead of letting one monopolize.
+            # Give the RandomScout control a guaranteed foothold before the
+            # signal strategies fill the (leverage-capped) book; otherwise it
+            # only ever sees leftover capacity and never samples.
+            self._random_fill(symbols, specs, tickers, bars_by_tf, allocations,
+                              target=min(s.random_reserve, s.max_random_positions))
+
             syms = list(symbols)
             random.shuffle(syms)
             for sym in syms:
@@ -159,18 +172,22 @@ class Engine:
                     continue
                 cv = specs.get(sym, {}).get("contract_value", 1.0)
                 ticker = tickers.get(sym)
-                order = list(strategy_names)
-                random.shuffle(order)
-                for name in order:
+                candidates: list[tuple[str, object]] = []
+                for name in strategy_names:
                     if per_strategy[name] >= s.max_per_strategy:
                         continue
-                    cls = STRATEGIES[name]
-                    sig = self._best_signal(cls, name, sym, bars_by_tf, ticker, funding)
-                    if sig is None:
+                    if open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
                         continue
-                    if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"]):
-                        per_strategy[name] += 1
-                        break
+                    sig = self._best_signal(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding)
+                    if sig is not None:
+                        candidates.append((name, sig))
+                if not candidates:
+                    continue
+                name, sig = min(candidates, key=lambda c: (open_by_strategy.get(c[0], 0), lifetime.get(c[0], 0)))
+                if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"]):
+                    per_strategy[name] += 1
+                    open_by_strategy[name] = open_by_strategy.get(name, 0) + 1
+                    lifetime[name] = lifetime.get(name, 0) + 1
 
             self._random_fill(symbols, specs, tickers, bars_by_tf, allocations)
 
@@ -217,21 +234,27 @@ class Engine:
         )
         return True
 
-    def _random_fill(self, symbols: list[str], specs: dict, tickers: dict, bars_by_tf: dict, allocations: dict) -> None:
-        """Fill remaining capacity with random coin-flip tests (RandomScout)."""
+    def _random_fill(self, symbols: list[str], specs: dict, tickers: dict, bars_by_tf: dict,
+                     allocations: dict, target: int | None = None) -> None:
+        """Fill capacity with random coin-flip tests (RandomScout).
+
+        `target` is how many RandomScout positions to reach (defaults to
+        `max_random_positions`); the pre-signal reserve uses a smaller target.
+        """
         s = self.s
         open_positions = self.broker.positions
         scout = STRATEGIES["RandomScout"]
         weight = 0.25  # baseline always runs at reduced risk regardless of its own stats
+        want = s.max_random_positions if target is None else max(0, target)
         scout_open = sum(1 for p in open_positions.values() if p.strategy == "RandomScout")
-        if scout_open >= s.max_random_positions:
+        if scout_open >= want:
             return
         syms = [x for x in symbols if x not in open_positions]
         random.shuffle(syms)
         for sym in syms:
             if len(open_positions) >= s.max_open_positions:
                 break
-            if scout_open >= s.max_random_positions:
+            if scout_open >= want:
                 break
             ticker = tickers.get(sym)
             sig = self._best_signal(scout, "RandomScout", sym, bars_by_tf, ticker)
@@ -348,6 +371,9 @@ class Engine:
         """Per-strategy metrics plus the learning allocation decision."""
         stats = self.store.strategy_stats()
         allocations = plan(list(STRATEGIES.keys()), stats, self.s)
+        open_by_strategy: dict[str, int] = {}
+        for p in self.broker.positions.values():
+            open_by_strategy[p.strategy] = open_by_strategy.get(p.strategy, 0) + 1
         strategies = []
         for name in STRATEGIES:
             st = stats.get(name, {"trades": 0, "wins": 0, "losses": 0, "gross_pnl": 0.0, "gross_win": 0.0, "gross_loss": 0.0, "win_rate": 0.0, "expectancy": 0.0, "profit_factor": 0.0})
@@ -356,6 +382,8 @@ class Engine:
             strategies.append({
                 "name": name,
                 "endpoints": list(STRATEGIES[name].endpoints),
+                "open_positions": open_by_strategy.get(name, 0),
+                "max_open": self.s.max_open_per_strategy,
                 "trades": st.get("trades", 0),
                 "wins": st.get("wins", 0),
                 "losses": st.get("losses", 0),
