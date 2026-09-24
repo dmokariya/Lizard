@@ -7,3 +7,4 @@ lizard.db
 *.log
 *.pid
 .DS_Store
+*.db.bak-*
