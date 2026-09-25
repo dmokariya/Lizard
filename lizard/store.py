@@ -229,6 +229,13 @@ class Store:
             " CASE WHEN opened_at >= ? THEN 1 ELSE 0 END",
             (self._epoch,),
         )
+        # Only trades opened AND closed at/after the epoch are learning-eligible;
+        # everything older stays audit-only (wallet still counts it).
+        self.conn.execute(
+            "UPDATE trades SET learning_eligible ="
+            " CASE WHEN opened_at >= ? AND closed_at >= ? THEN 1 ELSE 0 END",
+            (self._epoch, self._epoch),
+        )
         self.conn.commit()
 
     def _migrate(self) -> None:
@@ -298,6 +305,7 @@ class Store:
             )
             self.conn.commit()
             self._epoch = at
+        self._backfill_learning_eligibility()
         log.warning("learning epoch reset to %s (%d audit trades kept, %d open positions marked pre-epoch)",
                     at, trades, positions)
         return {"epoch": at, "trades_retained": trades,

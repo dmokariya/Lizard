@@ -55,6 +55,7 @@ class LearningEpochStoreTests(unittest.TestCase):
 
         self.assertEqual(len(self.store.list_trades()), 1)        # audit retained
         self.assertEqual(self.store.count_trades(), 1)
+        self.assertEqual(self.store.list_trades()[0]["learning_eligible"], 0)  # pre-epoch trade flagged
         self.assertEqual(len(self.store.load_positions()), 1)     # position preserved
         self.assertEqual(self.store.load_positions()[0]["learning_eligible"], 0)  # marked pre-epoch
         self.assertEqual(info["positions_marked_pre_epoch"], 1)
