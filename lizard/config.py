@@ -48,7 +48,7 @@ class Settings:
     # Exploration / risk.
     risk_pct: float = 0.02          # max risk per trade.
     risk_cap_pct: float = 0.02
-    reward_risk: float = 2.0
+    reward_risk: float = 1.0        # sweep: 2R targets were unreachable (11% hit rate)
     max_open_positions: int = 100        # soft cap; the leverage bound is what actually limits the book
     max_per_strategy: int = 20         # new opens per strategy per pass
     max_open_per_strategy: int = 20    # global cap on a strategy's open positions
@@ -65,10 +65,10 @@ class Settings:
     exit_resolution: str = "5m"
     # Start trailing the stop once the trade is in profit by `trail_trigger_r`
     # x the initial risk, keeping it `trail_distance_r` x risk behind the best
-    # price. The trigger is deliberately late and the distance a full risk so
-    # winners are not clipped before they can reach the reward:risk target.
-    trail_trigger_r: float = 1.5
-    trail_distance_r: float = 1.0
+    # price. The sweep showed trailing shape moves PnL far more than stop width:
+    # a late trigger gives winners room to reach +1R instead of clipping them.
+    trail_trigger_r: float = 2.5
+    trail_distance_r: float = 1.5
 
     # Entry filters (cost-aware). `reentry_cooldown_min` pauses a strategy-symbol
     # pair after an exit so chop is not re-entered on the way out; RandomScout is
@@ -76,7 +76,7 @@ class Settings:
     # requires the stop distance to be at least N x the round-trip cost
     # (fees + slippage + spread), so trades too small to overcome costs are skipped.
     reentry_cooldown_min: int = 15
-    min_risk_cost_mult: float = 5.0
+    min_risk_cost_mult: float = 8.0
 
     # Universe.
     universe_size: int = 50
@@ -121,7 +121,7 @@ class Settings:
     zscore_period: int = 20
     bb_period: int = 20
     bb_std: float = 2.0
-    atr_stop_mult: float = 2.0
+    atr_stop_mult: float = 3.0
     # Self-tuning: a strategy whose realised capture (net PnL / MFE) falls below
     # `tune_target_capture` widens its ATR stop (giving winners room), and one
     # above it tightens the stop (locking profit sooner). Bounded by the min/max

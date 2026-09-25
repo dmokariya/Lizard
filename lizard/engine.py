@@ -12,7 +12,7 @@ from .delta_client import DeltaClient
 from .delta_desk import DeltaDesk
 from .feed import DeltaFeed
 from .exits import excursions, scan_bars
-from .learning import apply_backtest_prior, plan, tuned_atr_stop_mult
+from .learning import apply_backtest_prior, plan, tuned_atr_stop_mult, tuned_trail
 from .market import Market
 from .paper import PaperBroker, Position
 from .reconcile import parse_positions, total_balance
@@ -83,6 +83,17 @@ class Engine:
             bars = self.market.history_candles(symbols, self.s.backtest_resolution, self.s.backtest_days)
             funding_by_sym = self.market.funding_history_deep(symbols, self.s.backtest_days)
             result = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym)
+            # Maker fills earn the spread with no adverse selection, so always
+            # produce the taker book alongside it — the honest cost picture.
+            taker = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
+                                 fill_mode="taker")
+            result["taker"] = taker["strategies"]
+            result["cost_compare"] = {
+                "maker_net": round(sum(s["net_pnl"] for s in result["strategies"].values()), 2),
+                "taker_net": round(sum(s["net_pnl"] for s in taker["strategies"].values()), 2),
+                "maker_cost": round(sum(s["total_cost"] for s in result["strategies"].values()), 2),
+                "taker_cost": round(sum(s["total_cost"] for s in taker["strategies"].values()), 2),
+            }
             self.store.save_backtest(
                 result, {"days": self.s.backtest_days, "resolution": self.s.backtest_resolution,
                          "symbols": len(symbols), "notional": self.s.backtest_notional}
@@ -278,9 +289,17 @@ class Engine:
             st = aggregate_stats.get(name)
             capture = st.get("avg_capture", 0.0) if st else 0.0
             trades = st.get("trades", 0) if st else 0
+            overrides: dict[str, float] = {}
             mult = tuned_atr_stop_mult(capture, trades, self.s)
             if abs(mult - self.s.atr_stop_mult) > 1e-9:
-                self._tuning[name] = {"atr_stop_mult": round(mult, 3)}
+                overrides["atr_stop_mult"] = round(mult, 3)
+            trigger, distance = tuned_trail(capture, trades, self.s)
+            if abs(trigger - self.s.trail_trigger_r) > 1e-9:
+                overrides["trail_trigger_r"] = round(trigger, 3)
+            if abs(distance - self.s.trail_distance_r) > 1e-9:
+                overrides["trail_distance_r"] = round(distance, 3)
+            if overrides:
+                self._tuning[name] = overrides
 
     def _detect_regime(self, bars_by_tf: dict[str, dict[str, list[dict]]]) -> tuple[str, float]:
         symbols = self.market.symbols()
@@ -562,7 +581,7 @@ class Engine:
         both stop and target we assume the stop (the pessimistic ordering); gaps
         through a level fill at the bar open.
         """
-        return scan_bars(pos, bars, opened_ts, self.s)[:4]
+        return scan_bars(pos, bars, opened_ts, self._tuned_settings(getattr(pos, "strategy", "")))[:4]
 
     def _excursions(self, pos, best: float | None, worst: float | None) -> tuple[float, float]:
         """MFE/MAE in currency terms, measured from the actual entry fill."""
@@ -701,6 +720,15 @@ class Engine:
             q.append({"id": "regime", "label": f"Regime: {self._regime}",
                       "detail": f"confidence {self._regime_confidence:.2f} — "
                                "verify strategies are aligned to this regime"})
+        reasons = self.store.exit_reason_counts()
+        reason_total = sum(reasons.values())
+        if reason_total >= self.s.min_sample_size:
+            stop_share = reasons.get("stop", 0) / reason_total
+            if stop_share > 0.55:
+                q.append({"id": "stops", "label": "Exits are stop-dominated",
+                          "detail": f"{stop_share:.0%} of {reason_total} exits hit the stop "
+                                   f"(targets {reasons.get('target', 0)}, trail {reasons.get('trail', 0)}) "
+                                   "— widen the ATR stop or bring targets closer"})
         if costs.get("total_cost", 0) > abs(costs.get("net_pnl", 0)) and costs.get("trades", 0) > 0:
             q.append({"id": "costs", "label": "Costs exceed realized PnL",
                       "detail": f"total cost ${costs['total_cost']:.0f} vs net ${costs['net_pnl']:.0f}"})

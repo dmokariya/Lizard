@@ -96,6 +96,24 @@ def tuned_atr_stop_mult(capture: float, trades: int, settings: Settings) -> floa
     return min(max(new, settings.tune_min_mult), settings.tune_max_mult)
 
 
+def tuned_trail(capture: float, trades: int, settings: Settings) -> tuple[float, float]:
+    """Self-tune the trailing-stop shape from realised capture.
+
+    Same shape as `tuned_atr_stop_mult`: low capture means the book is giving
+    back favourable moves, so the trigger/distance widen to give winners room;
+    high capture tightens them to lock profit sooner. Clamped (trigger 1.0-4.0,
+    distance 0.5-3.0) so the shape adapts gradually. The sweep showed trail
+    shape moves PnL far more than stop width, hence tuning both.
+    """
+    if trades < settings.min_sample_size or capture <= 0.0:
+        return settings.trail_trigger_r, settings.trail_distance_r
+    c = min(max(capture, 0.0), 1.0)
+    shape = 1.0 + settings.tune_target_capture - c
+    trigger = min(max(settings.trail_trigger_r * shape, 1.0), 4.0)
+    distance = min(max(settings.trail_distance_r * shape, 0.5), 3.0)
+    return trigger, distance
+
+
 def apply_backtest_prior(allocations: dict[str, dict], backtest: dict | None, settings: Settings) -> dict[str, dict]:
     """Bias the learning weight of still-unproven strategies with backtest evidence.
 

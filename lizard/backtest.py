@@ -1,7 +1,7 @@
-from __future__ import annotations
-
 import bisect
+import dataclasses
 import logging
+from collections import Counter
 from datetime import datetime, timezone
 
 import numpy as np
@@ -10,8 +10,11 @@ from . import indicators as ind
 from .config import Settings
 from .exits import excursions, scan_bars
 from .paper import PaperBroker
-from .regime import detect as detect_regime
+from .regime import detect as _detect_regime
 from .strategies import STRATEGIES
+
+# Re-exported so sweep harness can monkeypatch without importing regime directly
+detect_regime = _detect_regime
 
 log = logging.getLogger(__name__)
 
@@ -24,8 +27,14 @@ _BACKTEST_STRATEGIES = (
 )
 
 
-def _round_trip(settings: Settings) -> float:
-    return 2.0 * settings.taker_fee + 2.0 * (settings.slippage_bps / 10_000.0) + settings.spread_bps / 10_000.0
+def _round_trip(settings: Settings, spread_bps: float | None = None) -> float:
+    sb = settings.spread_bps if spread_bps is None else spread_bps
+    return 2.0 * settings.taker_fee + 2.0 * (settings.slippage_bps / 10_000.0) + sb / 10_000.0
+
+
+def _half_spread(entry: float, settings: Settings, spread_bps: float | None = None) -> float:
+    sb = settings.spread_bps if spread_bps is None else spread_bps
+    return entry * sb / 10_000.0 / 2.0
 
 
 def _scan_exit(pos, bars: list[dict], opened_ts: float, settings: Settings, max_hold_hours: float):
@@ -65,13 +74,19 @@ def _stats(rows: list[dict]) -> dict:
     if not trades:
         return {"trades": 0, "wins": 0, "losses": 0, "win_rate": 0.0, "expectancy": 0.0,
                 "profit_factor": 0.0, "avg_capture": 0.0, "gross_pnl": 0.0, "net_pnl": 0.0,
-                "avg_mfe": 0.0, "avg_mae": 0.0, "avg_return_pct": 0.0, "total_cost": 0.0}
+                "avg_mfe": 0.0, "avg_mae": 0.0, "avg_return_pct": 0.0, "total_cost": 0.0,
+                "reasons": {}, "avg_win": 0.0, "avg_loss": 0.0, "win_loss_ratio": None}
     wins = sum(1 for r in rows if r["pnl"] > 0)
     gross_win = sum(r["pnl"] for r in rows if r["pnl"] > 0)
     gross_loss = sum(r["pnl"] for r in rows if r["pnl"] < 0)
     net = sum(r["pnl"] for r in rows)
     gross = sum(r["gross_pnl"] for r in rows)
     captures = [r["pnl"] / r["mfe"] for r in rows if r["mfe"] > 0]
+    win_pnls = [r["pnl"] for r in rows if r["pnl"] > 0]
+    loss_pnls = [r["pnl"] for r in rows if r["pnl"] <= 0]
+    avg_win = (sum(win_pnls) / len(win_pnls)) if win_pnls else 0.0
+    avg_loss = (sum(loss_pnls) / len(loss_pnls)) if loss_pnls else 0.0
+    wl_ratio = (avg_win / abs(avg_loss)) if avg_win and avg_loss else None
     return {
         "trades": trades,
         "wins": wins,
@@ -86,14 +101,20 @@ def _stats(rows: list[dict]) -> dict:
         "avg_mae": sum(r["mae"] for r in rows) / trades,
         "avg_return_pct": sum(r["return_pct"] for r in rows) / trades,
         "total_cost": gross - net,
+        "reasons": dict(Counter(r["reason"] for r in rows)),
+        "avg_win": round(avg_win, 2),
+        "avg_loss": round(avg_loss, 2),
+        "win_loss_ratio": round(wl_ratio, 2) if wl_ratio is not None else None,
     }
 
 
 def _walk_strategy(name: str, cls, sym: str, bars: list[dict], settings: Settings, specs: dict,
-                   regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker) -> None:
+                   regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker,
+                   spread_bps_by_sym: dict[str, float] | None = None) -> None:
     if not bars:
         return
     cv = (specs.get(sym) or {}).get("contract_value", 1.0) or 1.0
+    sym_bps = (spread_bps_by_sym or {}).get(sym)
     bl = settings.bar_limit
     free_after = float("-inf")
     for i in range(len(bars)):
@@ -116,12 +137,12 @@ def _walk_strategy(name: str, cls, sym: str, bars: list[dict], settings: Setting
         if entry <= 0 or stop <= 0 or entry == stop:
             continue
         dist = abs(entry - stop)
-        if settings.min_risk_cost_mult > 0 and dist / entry < settings.min_risk_cost_mult * _round_trip(settings):
+        if settings.min_risk_cost_mult > 0 and dist / entry < settings.min_risk_cost_mult * _round_trip(settings, sym_bps):
             continue
         qty = int(settings.backtest_notional / (cv * entry))
         if qty < 1:
             continue
-        half_spread = entry * settings.spread_bps / 10_000.0 / 2.0
+        half_spread = _half_spread(entry, settings, sym_bps)
         pos = broker.open(sym, name, sig.side, qty, entry, stop, sig.target_price, cv, sig.reason,
                           half_spread=half_spread, funding_rate=0.0)
         exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars, t, settings, settings.max_holding_hours)
@@ -150,7 +171,8 @@ def _atr_series(bars: list[dict], period: int) -> list[float]:
 
 
 def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Settings, specs: dict,
-                        regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker) -> None:
+                        regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker,
+                        spread_bps_by_sym: dict[str, float] | None = None) -> None:
     name = "CrossSection"
     cls = STRATEGIES[name]
     lb = settings.cross_sectional_lookback
@@ -203,7 +225,7 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
                 continue
             dist = abs(entry - stop)
             target = entry + settings.reward_risk * dist if side == "long" else entry - settings.reward_risk * dist
-            half_spread = entry * settings.spread_bps / 10_000.0 / 2.0
+            half_spread = _half_spread(entry, settings, (spread_bps_by_sym or {}).get(sym))
             bars_sym = bars_by_sym.get(sym) or []
             pos = broker.open(sym, name, side, qty, entry, stop, target, cv, "relative momentum",
                               half_spread=half_spread, funding_rate=0.0)
@@ -224,11 +246,13 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
 
 def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: list[float],
                   funding_rates: list[float], settings: Settings, specs: dict, regime_at,
-                  per_strategy: dict, per_regime: dict, broker: PaperBroker) -> None:
+                  per_strategy: dict, per_regime: dict, broker: PaperBroker,
+                  spread_bps_by_sym: dict[str, float] | None = None) -> None:
     """Backtest FundingFarmer against historical funding rates (carry)."""
     if not bars or not funding_rates:
         return
     cv = (specs.get(sym) or {}).get("contract_value", 1.0) or 1.0
+    sym_bps = (spread_bps_by_sym or {}).get(sym)
     bl = settings.bar_limit
     free_after = float("-inf")
     for i in range(len(bars)):
@@ -255,12 +279,12 @@ def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: lis
         if entry <= 0 or stop <= 0 or entry == stop:
             continue
         dist = abs(entry - stop)
-        if settings.min_risk_cost_mult > 0 and dist / entry < settings.min_risk_cost_mult * _round_trip(settings):
+        if settings.min_risk_cost_mult > 0 and dist / entry < settings.min_risk_cost_mult * _round_trip(settings, sym_bps):
             continue
         qty = int(settings.backtest_notional / (cv * entry))
         if qty < 1:
             continue
-        half_spread = entry * settings.spread_bps / 10_000.0 / 2.0
+        half_spread = _half_spread(entry, settings, sym_bps)
         pos = broker.open(sym, name, sig.side, qty, entry, stop, sig.target_price, cv, sig.reason,
                           half_spread=half_spread, funding_rate=funding_rates[j - 1])
         exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars, t, settings, settings.funding_holding_hours)
@@ -279,8 +303,11 @@ def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: lis
 
 
 def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
-                 specs: dict, regime_ref: str | None = None,
-                 funding_by_sym: dict[str, list[tuple[float, float]]] | None = None) -> dict:
+                  specs: dict, regime_ref: str | None = None,
+                  funding_by_sym: dict[str, list[tuple[float, float]]] | None = None,
+                  _regimes: list[str] | None = None,
+                  fill_mode: str | None = None,
+                  spread_bps_by_sym: dict[str, float] | None = None) -> dict:
     """Walk-forward replay of the candle + funding strategies over historical bars.
 
     Reuses the same signal, exit (`scan_bars`) and cost (`PaperBroker`) logic as
@@ -290,10 +317,13 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
     ref = regime_ref or (symbols[0] if symbols else "BTCUSD")
     ref_bars = bars_by_sym.get(ref) or []
     ref_times = [float(b["time"]) for b in ref_bars]
-    regimes: list[str] = []
-    for i in range(len(ref_bars)):
-        r, _ = detect_regime(ref_bars[:i + 1], settings)
-        regimes.append(r)
+    if _regimes is not None:
+        regimes = _regimes
+    else:
+        regimes = []
+        for i in range(len(ref_bars)):
+            r, _ = detect_regime(ref_bars[:i + 1], settings)
+            regimes.append(r)
 
     def regime_at(t: float) -> str:
         j = bisect.bisect_right(ref_times, t) - 1
@@ -301,15 +331,20 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
 
     per_strategy: dict[str, list[dict]] = {}
     per_regime: dict[tuple[str, str], list[dict]] = {}
-    broker = PaperBroker(settings, starting_equity=1_000_000_000.0)
+    # `fill_mode` lets one run produce the optimistic maker and realistic taker
+    # books so the UI can show both; strategies ignore it, only fills/costs differ.
+    broker_settings = dataclasses.replace(settings, fill_mode=fill_mode) if fill_mode else settings
+    broker = PaperBroker(broker_settings, starting_equity=1_000_000_000.0)
+    globals()["_LAST_BROKER"] = broker  # exported for sweep harness
 
     for name in _BACKTEST_STRATEGIES:
         cls = STRATEGIES[name]
         for sym in symbols:
             _walk_strategy(name, cls, sym, bars_by_sym.get(sym) or [], settings, specs,
-                           regime_at, per_strategy, per_regime, broker)
+                           regime_at, per_strategy, per_regime, broker, spread_bps_by_sym)
 
-    _walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at, per_strategy, per_regime, broker)
+    _walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at, per_strategy, per_regime, broker,
+                        spread_bps_by_sym)
 
     if funding_by_sym:
         cls = STRATEGIES["FundingFarmer"]
@@ -317,7 +352,7 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
             series = funding_by_sym.get(sym) or []
             _walk_funding("FundingFarmer", cls, sym, bars_by_sym.get(sym) or [],
                           [x[0] for x in series], [x[1] for x in series],
-                          settings, specs, regime_at, per_strategy, per_regime, broker)
+                          settings, specs, regime_at, per_strategy, per_regime, broker, spread_bps_by_sym)
 
     all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer")
     strategy_out = {n: _stats(per_strategy.get(n, [])) for n in all_names}

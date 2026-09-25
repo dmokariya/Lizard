@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 from .delta_client import ENDPOINTS
@@ -15,6 +17,22 @@ _LEVEL_FILTERS = {
     "warning": {"WARNING", "ERROR", "CRITICAL"},
     "info": {"INFO", "WARNING", "ERROR", "CRITICAL"},
 }
+
+
+def _json_safe(obj):
+    """Replace non-finite floats with null so json.dumps emits valid JSON.
+
+    Python's json module serialises inf/nan as bare `Infinity`/`NaN`, which
+    browsers reject; a single infinity in the snapshot silently killed every
+    poll because fetch().json() threw before renderOverview ran.
+    """
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
 
 
 def _tail_lines(path: str, max_bytes: int = 262144) -> list[str]:
@@ -129,6 +147,14 @@ class Dashboard:
         return {"running": self.engine._backtest_running,
                 "backtest": self.engine.backtest_latest()}
 
+    def _sweep_payload(self) -> dict:
+        path = Path(self.engine.s.db_path).resolve().parent / ".sweep_cache" / "sweep_results.json"
+        try:
+            entries = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {"ok": False, "entries": []}
+        return {"ok": True, "entries": entries}
+
     def _delta_call(self, payload: dict) -> dict:
         key = str(payload.get("key") or "").strip()
         if not key:
@@ -165,9 +191,11 @@ class Dashboard:
 
         class Handler(BaseHTTPRequestHandler):
             def _json(self, obj, status: int = 200) -> None:
-                body = json.dumps(obj).encode()
+                body = json.dumps(_json_safe(obj)).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Pragma", "no-cache")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -195,12 +223,19 @@ class Dashboard:
                     self._json(dashboard._feed_payload())
                 elif parsed.path == "/api/backtest":
                     self._json(dashboard._backtest_payload())
+                elif parsed.path == "/api/sweep":
+                    self._json(dashboard._sweep_payload())
                 elif parsed.path == "/api/logs":
                     self._json(dashboard._logs_payload(qs))
                 else:
-                    body = _PAGE.replace("__FAVICON__", _FAVICON_URI).replace("__LOGOMARK__", _LOGO_SVG).encode()
+                    trading = "true" if dashboard._get().get("trading", True) else "false"
+                    body = (_PAGE.replace("__FAVICON__", _FAVICON_URI)
+                            .replace("__LOGOMARK__", _LOGO_SVG)
+                            .replace("__TRADING__", trading).encode())
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                    self.send_header("Pragma", "no-cache")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -310,6 +345,7 @@ a{color:var(--accent)}
 .pill .led{width:8px;height:8px;border-radius:50%}
 .pill.running{color:var(--green);border-color:#123b2b}.pill.running .led{background:var(--green);box-shadow:0 0 8px var(--green)}
 .pill.stopped{color:var(--red);border-color:#3b1212}.pill.stopped .led{background:var(--red);box-shadow:0 0 8px var(--red)}
+.pill.warn{color:var(--amber);border-color:#3a2f10}.pill.warn .led{background:var(--amber);box-shadow:0 0 8px var(--amber)}
 .btn{padding:8px 16px;border-radius:8px;border:1px solid var(--border2);background:var(--panel);color:var(--text);cursor:pointer;font-family:var(--mono);font-size:13px;font-weight:600}
 .btn:hover{border-color:var(--accent)}
 .btn.start{background:#0f2f22;border-color:#123b2b;color:var(--green)}
@@ -382,10 +418,10 @@ td.num{font-variant-numeric:tabular-nums}
 <body>
 <div class="topbar">
   <div class="logo"><span class="logomark">__LOGOMARK__</span>LIZARD</div>
-  <span class="pill stopped" id="statusPill"><span class="led"></span><span id="statusText">—</span></span>
+  <span class="pill stopped" id="statusPill"><span class="led"></span><span id="statusText">…</span></span>
   <div class="status">
-    <button class="btn start" id="btnStart" onclick="control('start')">&#9654; Start Trading</button>
-    <button class="btn stop" id="btnStop" onclick="control('stop')">&#9632; Stop Trading</button>
+    <button class="btn start" id="btnStart" onclick="control('start')" disabled>&#9654; Start Trading</button>
+    <button class="btn stop" id="btnStop" onclick="control('stop')" disabled>&#9632; Stop Trading</button>
   </div>
 </div>
 
@@ -596,7 +632,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Per-strategy (whole window) <span class="count" id="btCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Avg Capture</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th class="num">Gross</th><th class="num">Net</th></tr></thead>
+        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Avg Capture</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th>Exit mix</th><th class="num">W/L</th><th class="num">Gross</th><th class="num">Net (maker)</th><th class="num">Net (taker)</th></tr></thead>
         <tbody id="btBody"></tbody>
       </table></div>
     </div>
@@ -606,6 +642,16 @@ td.num{font-variant-numeric:tabular-nums}
         <thead><tr><th>Regime</th><th>Strategy</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Profit Factor</th><th class="num">Expectancy</th></tr></thead>
         <tbody id="btRegimeBody"></tbody>
       </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head" style="cursor:pointer" onclick="toggleSweep()">Parameter sweep results <span class="count" id="swCount">click to load</span></div>
+      <div id="sweepWrap" style="display:none">
+        <div class="pager" style="justify-content:flex-start">Offline harness <code>uv run python -m lizard.sweep</code>; maker positives are optimistic — read alongside cost and W/L.</div>
+        <div style="overflow-x:auto"><table>
+          <thead><tr><th>Variant</th><th class="num">Trades</th><th class="num">Net</th><th class="num">Gross</th><th class="num">Cost</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">W/L</th><th>Exit mix</th></tr></thead>
+          <tbody id="swBody"></tbody>
+        </table></div>
+      </div>
     </div>
   </section>
 
@@ -700,6 +746,7 @@ const excursionCells = (t) => `<td class="num pos">${fmt(t.mfe)}</td>`+
   `<td class="num neg">${fmt(t.mae)}</td>`+
   `<td class="num ${cls(t.return_pct)}">${fmt(t.return_pct)}%</td>`;
 
+const INITIAL_TRADING=__TRADING__;
 let currentView='overview';
 let questionsOpen=false;
 let lastSnapshot=null;
@@ -714,6 +761,12 @@ function setRunning(r){
   document.getElementById('statusText').textContent = r?'RUNNING':'STOPPED';
   document.getElementById('btnStart').disabled = r;
   document.getElementById('btnStop').disabled = !r;
+}
+
+function setOffline(){
+  const pill=document.getElementById('statusPill');
+  pill.className='pill warn';
+  document.getElementById('statusText').textContent='NO DATA';
 }
 
 async function control(action){
@@ -742,7 +795,7 @@ function showView(name){
 
 async function poll(){
   let d={};
-  try{ const r=await fetch('/api/snapshot'); d=await r.json(); }catch(e){ return; }
+  try{ const r=await fetch('/api/snapshot'); d=await r.json(); }catch(e){ setOffline(); return; }
   setRunning(!!d.trading);
   if(currentView==='overview') renderOverview(d);
 }
@@ -1090,16 +1143,22 @@ async function loadDecisions(){
 }
 
 let btPoll=null;
-function btRow(s){
+function btRow(s,takerNet){
   const pf=s.profit_factor==null||s.profit_factor===Infinity?'∞':Number(s.profit_factor).toFixed(2);
+  const r=s.reasons||{};
+  const mix=`stop ${r.stop||0} · trail ${r.trail||0} · target ${r.target||0} · time ${r.time||0}`;
+  const wl=s.win_loss_ratio==null?'—':Number(s.win_loss_ratio).toFixed(2);
   return `<tr><td>${esc(s.name)}</td><td class="num">${fmtInt(s.trades)}</td>`+
     `<td class="num">${(s.win_rate*100).toFixed(1)}%</td>`+
     `<td class="num ${cls(s.expectancy)}">${fmt(s.expectancy)}</td>`+
     `<td class="num ${s.profit_factor>1?'pos':(s.profit_factor<1?'neg':'')}">${pf}</td>`+
     `<td class="num ${cls(s.avg_capture)}">${(s.avg_capture*100).toFixed(1)}%</td>`+
     `<td class="num pos">${fmt(s.avg_mfe)}</td><td class="num neg">${fmt(s.avg_mae)}</td>`+
+    `<td class="reason">${mix}</td>`+
+    `<td class="num ${(s.win_loss_ratio||0)>=1?'pos':'neg'}">${wl}</td>`+
     `<td class="num ${cls(s.gross_pnl)}">${fmt(s.gross_pnl)}</td>`+
-    `<td class="num ${cls(s.net_pnl)}">${fmt(s.net_pnl)}</td></tr>`;
+    `<td class="num ${cls(s.net_pnl)}">${fmt(s.net_pnl)}</td>`+
+    `<td class="num ${takerNet==null?'':cls(takerNet)}">${takerNet==null?'—':fmt(takerNet)}</td></tr>`;
 }
 function renderBacktest(d){
   const bt=d.backtest;
@@ -1115,7 +1174,7 @@ function renderBacktest(d){
   if(!bt){
     document.getElementById('btMeta').textContent='No backtest run yet — click "Run Backtest" to replay recent history.';
     document.getElementById('btCards').innerHTML='';
-    document.getElementById('btBody').innerHTML='<tr><td colspan="9" class="empty">No backtest yet</td></tr>';
+    document.getElementById('btBody').innerHTML='<tr><td colspan="13" class="empty">No backtest yet</td></tr>';
     document.getElementById('btCount').textContent='';
     document.getElementById('btRegimeBody').innerHTML='<tr><td colspan="5" class="empty">No backtest yet</td></tr>';
     document.getElementById('btRegimeNote').textContent='';
@@ -1123,6 +1182,8 @@ function renderBacktest(d){
   }
   document.getElementById('btMeta').textContent=fmtInt(bt.symbols)+' symbols · '+bt.days+'d window · '+bt.resolution+' bars · ref '+esc(bt.regime_ref);
   const strats=bt.strategies||{};
+  const taker=bt.taker||{};
+  const cc=bt.cost_compare||{};
   const order=Object.entries(strats).sort((a,b)=>b[1].net_pnl-a[1].net_pnl);
   const total=order.reduce((a,[,s])=>a+s.trades,0);
   const cards=[
@@ -1130,9 +1191,11 @@ function renderBacktest(d){
     ['Window', bt.days+'d', bt.resolution+' bars', ''],
     ['Synthetic trades', fmtInt(total), 'across all strategies', ''],
     ['Best net', order.length?('$'+fmt(order[0][1].net_pnl)):'—', order.length?esc(order[0][0]):'', 'pos'],
+    ['Net (taker)', cc.taker_net==null?'—':('$'+fmt(cc.taker_net)),
+     cc.maker_net==null?'realistic fills':'maker $'+fmt(cc.maker_net)+' is optimistic', cls(cc.taker_net)],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
   document.getElementById('btCards').innerHTML=cards;
-  document.getElementById('btBody').innerHTML=order.map(([name,s])=>btRow({name,...s})).join('')||'<tr><td colspan="9" class="empty">No trades</td></tr>';
+  document.getElementById('btBody').innerHTML=order.map(([name,s])=>btRow({name,...s}, taker[name]?taker[name].net_pnl:null)).join('')||'<tr><td colspan="13" class="empty">No trades</td></tr>';
   document.getElementById('btCount').textContent=Object.keys(strats).length+' strategies';
   const regs=bt.regimes||{};
   const regRows=[];
@@ -1161,6 +1224,31 @@ async function runBacktest(){
   document.getElementById('btStatus').textContent='starting…';
   try{ await fetch('/api/backtest',{method:'POST'}); }catch(e){}
   loadBacktest();
+}
+let sweepLoaded=false;
+function toggleSweep(){
+  const wrap=document.getElementById('sweepWrap');
+  const show=wrap.style.display==='none';
+  wrap.style.display=show?'block':'none';
+  if(show && !sweepLoaded) loadSweep();
+}
+async function loadSweep(){
+  let d={};
+  try{ d=await (await fetch('/api/sweep')).json(); }catch(e){ return; }
+  sweepLoaded=true;
+  const rows=d.entries||[];
+  document.getElementById('swCount').textContent=d.ok?(rows.length+' variants'):'no sweep cache';
+  document.getElementById('swBody').innerHTML=rows.map(x=>{
+    const t=x.total||{}, dg=x.diag||{}, m=dg.reasons||{};
+    return `<tr><td>${esc(x.label||'')}</td><td class="num">${fmtInt(t.trades||0)}</td>`+
+      `<td class="num ${cls(t.net_pnl)}">${fmt(t.net_pnl)}</td>`+
+      `<td class="num ${cls(t.gross_pnl)}">${fmt(t.gross_pnl)}</td>`+
+      `<td class="num">${fmt(t.total_cost)}</td>`+
+      `<td class="num">${((t.win_rate||0)*100).toFixed(1)}%</td>`+
+      `<td class="num ${cls(t.expectancy)}">${fmt(t.expectancy)}</td>`+
+      `<td class="num">${dg.win_loss_ratio==null?'—':Number(dg.win_loss_ratio).toFixed(2)}</td>`+
+      `<td class="reason">stop ${m.stop||0} · trail ${m.trail||0} · target ${m.target||0} · time ${m.time||0}</td></tr>`;
+  }).join('')||'<tr><td colspan="9" class="empty">No sweep results — run uv run python -m lizard.sweep</td></tr>';
 }
 
 async function loadLogs(level){
@@ -1348,6 +1436,7 @@ document.getElementById('otSearch').addEventListener('input',e=>{
 document.getElementById('otPrev').addEventListener('click',()=>{tradeOffset=Math.max(0,tradeOffset-tradeLimit);loadTrades();});
 document.getElementById('otNext').addEventListener('click',()=>{tradeOffset+=tradeLimit;loadTrades();});
 
+setRunning(INITIAL_TRADING);
 poll();
 setInterval(poll,3000);
 setInterval(()=>{

@@ -8,3 +8,5 @@ lizard.db
 *.pid
 .DS_Store
 *.db.bak-*
+.sweep_cache/
+

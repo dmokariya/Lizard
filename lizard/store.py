@@ -449,6 +449,14 @@ class Store:
         out["mfe_mae_ratio"] = (out["avg_mfe"] / out["avg_mae"]) if out["avg_mae"] else 0.0
         return out
 
+    def exit_reason_counts(self) -> dict:
+        """Closed-trade count per exit reason (stop / target / trail / time)."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT reason, COUNT(*) AS n FROM trades GROUP BY reason"
+            ).fetchall()
+        return {r["reason"]: r["n"] for r in rows}
+
     def cost_summary(self) -> dict:
         """Aggregate trading costs across every closed trade."""
         with self._lock:

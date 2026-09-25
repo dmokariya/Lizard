@@ -73,7 +73,13 @@ def main(argv: list[str] | None = None) -> int:
     port = args.port or settings.port
     dashboard = Dashboard(port, engine)
     if not args.no_web:
-        dashboard.start()
+        try:
+            dashboard.start()
+        except OSError as exc:
+            log.error("cannot bind dashboard port %d (%s) — another lizard instance is likely "
+                      "already running on http://127.0.0.1:%d", port, exc, port)
+            engine.close()
+            return 1
         log.info("Dashboard on http://127.0.0.1:%d (localhost only)", port)
 
     engine.start_feed()
