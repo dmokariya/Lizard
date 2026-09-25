@@ -81,37 +81,31 @@ def plan(strategy_names: list[str], regime_stats: dict[tuple[str, str], dict],
     return out
 
 
-def tuned_atr_stop_mult(capture: float, trades: int, settings: Settings) -> float:
-    """Self-tune the ATR stop multiplier from realised capture.
+def tuned_exits(capture: float, trades: int, span_days: float, settings: Settings) -> dict:
+    """One adaptation, one sample gate: derive the exit-shape overrides from
+    realised capture.
 
     Low capture (net PnL << MFE) means the strategy is giving back favourable
-    moves, so the stop is widened to give winners room; high capture tightens it
-    to lock profit sooner. Only applies once the pair has a full sample, and is
-    clamped to `tune_min_mult`/`tune_max_mult` so it adapts gradually.
+    moves, so the ATR stop and trail widen to give winners room; high capture
+    tightens them to lock profit sooner. This replaces the two identical-shape
+    tuners (stop and trail) with a single decision, and only engages on a
+    robust sample (`tune_min_trades` over `tune_min_span_days`) rather than the
+    handful of trades that satisfy the promotion gate. Everything is clamped so
+    adaptation is gradual and reversible; `{}` means "keep the config defaults".
     """
-    if trades < settings.min_sample_size or capture <= 0.0:
-        return settings.atr_stop_mult
-    c = min(max(capture, 0.0), 1.0)
-    new = settings.atr_stop_mult * (1.0 + settings.tune_target_capture - c)
-    return min(max(new, settings.tune_min_mult), settings.tune_max_mult)
-
-
-def tuned_trail(capture: float, trades: int, settings: Settings) -> tuple[float, float]:
-    """Self-tune the trailing-stop shape from realised capture.
-
-    Same shape as `tuned_atr_stop_mult`: low capture means the book is giving
-    back favourable moves, so the trigger/distance widen to give winners room;
-    high capture tightens them to lock profit sooner. Clamped (trigger 1.0-4.0,
-    distance 0.5-3.0) so the shape adapts gradually. The sweep showed trail
-    shape moves PnL far more than stop width, hence tuning both.
-    """
-    if trades < settings.min_sample_size or capture <= 0.0:
-        return settings.trail_trigger_r, settings.trail_distance_r
+    if (trades < settings.tune_min_trades or span_days < settings.tune_min_span_days
+            or capture <= 0.0):
+        return {}
     c = min(max(capture, 0.0), 1.0)
     shape = 1.0 + settings.tune_target_capture - c
+    atr = min(max(settings.atr_stop_mult * shape, settings.tune_min_mult), settings.tune_max_mult)
     trigger = min(max(settings.trail_trigger_r * shape, 1.0), 4.0)
     distance = min(max(settings.trail_distance_r * shape, 0.5), 3.0)
-    return trigger, distance
+    return {
+        "atr_stop_mult": round(atr, 3),
+        "trail_trigger_r": round(trigger, 3),
+        "trail_distance_r": round(distance, 3),
+    }
 
 
 def apply_backtest_prior(allocations: dict[str, dict], backtest: dict | None, settings: Settings) -> dict[str, dict]:

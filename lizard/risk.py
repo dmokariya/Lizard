@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+import logging
+
+from .config import Settings
+from .lifecycle import is_live
+
+log = logging.getLogger(__name__)
+
+
+def size_contracts(equity: float, entry: float, stop: float, contract_value: float,
+                   risk_pct: float, settings: Settings, gross_notional: float = 0.0) -> int:
+    """Shared position sizing for paper and live.
+
+    Targets a predictable notional (equal-dollar comparisons across symbols) but
+    never risks more than `risk_pct` on the stop distance. The catastrophic caps
+    in `Settings` are applied here too, so an adapter cannot size outside them.
+    """
+    if equity <= 0 or entry <= 0 or contract_value <= 0:
+        return 0
+    dist = abs(entry - stop)
+    if dist <= 0:
+        return 0
+    stop_frac = dist / entry
+    if stop_frac <= 0:
+        return 0
+    target = equity * settings.notional_frac
+    risk_cap = equity * risk_pct / stop_frac
+    notional = min(target, risk_cap)
+    notional = min(notional, equity * settings.max_position_notional_frac)
+    remaining = equity * settings.max_total_leverage - gross_notional
+    if notional > remaining:
+        notional = remaining
+    if notional <= 0:
+        return 0
+    qty = int(notional / (contract_value * entry))
+    return qty if qty >= 1 else 0
+
+
+def symbol_exposure(positions: dict, symbol: str) -> float:
+    return sum(p.notional for p in positions.values() if p.symbol == symbol and is_live(p.state))
+
+
+def pretrade_check(symbol: str, side: str, qty: int, price: float, stop: float,
+                   contract_value: float, positions: dict, equity: float,
+                   settings: Settings) -> tuple[bool, str]:
+    """Catastrophic sanity gate before any order. Normal strategy sizing already
+    stays well inside these bounds; they only trip on a bug, a gap or a bad
+    mark, and they are agent-agnostic (paper and live both call this)."""
+    if qty <= 0 or price <= 0 or contract_value <= 0:
+        return False, "invalid size"
+    if equity <= 0:
+        return False, "no equity"
+    new_notional = qty * contract_value * price
+    live = {k: p for k, p in positions.items() if is_live(p.state)}
+    gross = sum(p.notional for p in live.values())
+    if len(live) >= settings.max_open_positions:
+        return False, f"max open positions ({settings.max_open_positions})"
+    if new_notional > equity * settings.max_position_notional_frac:
+        return False, "position notional cap"
+    sym_notional = symbol_exposure(positions, symbol)
+    if sym_notional + new_notional > equity * settings.max_symbol_notional_frac:
+        return False, "symbol exposure cap"
+    if gross + new_notional > equity * settings.max_total_leverage:
+        return False, "gross leverage cap"
+    risk = abs(price - stop) / price * new_notional if price else 0.0
+    if risk > equity * settings.max_risk_per_trade_pct:
+        return False, "per-trade risk cap"
+    return True, ""
+
+
+def drawdown_breach(equity: float, peak_equity: float, starting_equity: float,
+                    settings: Settings) -> tuple[bool, str]:
+    """Catastrophic drawdown from the equity high-water mark, plus an absolute
+    floor. Distinct from the soft `max_drawdown_pct` halt on starting equity."""
+    floor = starting_equity * settings.min_equity_frac
+    if equity <= floor:
+        return True, f"equity ${equity:,.0f} at floor ${floor:,.0f}"
+    if peak_equity > 0 and equity <= peak_equity * (1.0 - settings.max_drawdown_from_peak_pct):
+        drop = (1.0 - equity / peak_equity) * 100.0
+        return True, f"drawdown {drop:.0f}% from peak ${peak_equity:,.0f}"
+    return False, ""

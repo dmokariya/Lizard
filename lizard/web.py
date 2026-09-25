@@ -492,8 +492,16 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Open Positions <span class="count" id="posCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Symbol</th><th>Strategy</th><th>Side</th><th class="num">Qty</th><th class="num">Notional</th><th class="num">Lev</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">Stop</th><th class="num">Target</th><th class="num">UPL</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Symbol</th><th>Strategy</th><th>State</th><th>Side</th><th class="num">Qty</th><th class="num">Notional</th><th class="num">Lev</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">Stop</th><th class="num">Target</th><th class="num">UPL</th><th>Reason</th></tr></thead>
         <tbody id="posBody"></tbody>
+      </table></div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">In-flight Orders &amp; Lifecycle <span class="count" id="pendingCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Symbol</th><th>Strategy</th><th>State</th><th>Client ID</th><th class="num">Qty</th><th>Venue</th><th>Lifecycle</th></tr></thead>
+        <tbody id="pendingBody"></tbody>
       </table></div>
     </div>
 
@@ -724,6 +732,7 @@ const fmt = (n) => (n==null||isNaN(n)) ? '—' : Number(n).toLocaleString('en-US
 const fmtInt = (n) => (n==null||isNaN(n)) ? '—' : Number(n).toLocaleString('en-US');
 const pnl = (n) => n==null?'—':(n>=0?'+':'')+Number(n).toLocaleString('en-US',{maximumFractionDigits:2});
 const cls = (n) => n>0?'pos':(n<0?'neg':'');
+const lcBadge = (s) => ({OPEN:'active',FILLED:'active',CLOSED:'disabled',REJECTED:'disabled',SUBMITTED:'learning',ACKNOWLEDGED:'learning',INTENT:'probation',EXIT_SUBMITTED:'probation',UNKNOWN:'benched'}[s]||'learning');
 const esc = (s) => String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const dt = (s) => s ? String(s).replace('T',' ').slice(0,19) : '—';
 const dur = (sec) => {
@@ -894,7 +903,9 @@ function renderOverview(d){
   document.getElementById('c_regime').className='val '+(rg==='bull'?'pos':rg==='bear'?'neg':'');
   document.getElementById('c_regimeSub').textContent='confidence '+((d.regime_confidence||0)*100).toFixed(0)+'% · drives allocation';
   document.getElementById('c_lev').textContent=(d.book_leverage||0).toFixed(2)+'x / '+(d.max_total_leverage||0)+'x';
-  document.getElementById('c_levSub').textContent='gross $'+fmt(d.gross_exposure)+' · '+((d.notional_frac||0)*100).toFixed(0)+'%/pos';
+  const rl=d.risk_limits||{};
+  document.getElementById('c_levSub').textContent='gross $'+fmt(d.gross_exposure)+' · '+((d.notional_frac||0)*100).toFixed(0)+'%/pos'+
+    ((rl.max_symbol_notional_frac!=null)?(' · caps '+((rl.max_symbol_notional_frac*100).toFixed(0))+'%/sym, '+((rl.max_drawdown_from_peak_pct*100).toFixed(0))+'% DD'):'');
   const sk=d.skips||{};
   document.getElementById('c_skips').textContent=fmtInt(sk.cooldown||0)+' cd · '+fmtInt(sk.width||0)+' wd';
   document.getElementById('c_skipsSub').textContent='blocked re-entry '+((d.reentry_cooldown_min||0))+'min · risk ≥ '+((d.min_risk_cost_mult||0)).toFixed(1)+'× round-trip cost';
@@ -945,14 +956,25 @@ function renderOverview(d){
 
   const ps=(d.positions||[]).map(p=>`<tr>
     <td>${esc(p.symbol)}</td><td>${esc(p.strategy)}</td>
+    <td><span class="badge ${lcBadge(p.state)}">${esc(p.state||'OPEN')}</span></td>
     <td class="${p.side==='long'?'side-l':'side-s'}">${esc(p.side)}</td>
     <td class="num">${fmtInt(p.qty)}</td><td class="num">${fmt(p.notional)}</td>
     <td class="num">${(d.equity?(p.notional/d.equity):0).toFixed(2)}x</td>
     <td class="num">${fmt(p.entry)}</td><td class="num">${fmt(p.mark)}</td>
     <td class="num">${fmt(p.stop)}</td><td class="num">${fmt(p.target)}</td>
     <td class="num ${cls(p.upl)}">${pnl(p.upl)}</td><td class="reason">${esc(p.reason)}</td></tr>`).join('');
-  document.getElementById('posBody').innerHTML=ps||'<tr><td colspan="12" class="empty">No open positions</td></tr>';
+  document.getElementById('posBody').innerHTML=ps||'<tr><td colspan="13" class="empty">No open positions</td></tr>';
   document.getElementById('posCount').textContent=(d.positions||[]).length+' open';
+
+  const pend=(d.pending_orders||[]).map(p=>{
+    const trail=(p.lifecycle||[]).map(e=>esc(e.state)).join(' → ');
+    return `<tr><td>${esc(p.symbol)}</td><td>${esc(p.strategy)}</td>`+
+      `<td><span class="badge ${lcBadge(p.state)}">${esc(p.state)}</span></td>`+
+      `<td class="reason">${esc(p.client_id||'')}</td><td class="num">${fmtInt(p.qty)}</td>`+
+      `<td>${esc(p.venue||'paper')}</td><td class="reason">${trail}</td></tr>`;
+  }).join('');
+  document.getElementById('pendingBody').innerHTML=pend||'<tr><td colspan="7" class="empty">No in-flight orders</td></tr>';
+  document.getElementById('pendingCount').textContent=(d.pending_orders||[]).length+' in flight';
 
   const ss=(d.strategies||[]).map(s=>`<tr>
     <td>${esc(s.name)}</td>

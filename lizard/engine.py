@@ -12,15 +12,36 @@ from .delta_client import DeltaClient
 from .delta_desk import DeltaDesk
 from .feed import DeltaFeed
 from .exits import excursions, scan_bars
-from .learning import apply_backtest_prior, plan, tuned_atr_stop_mult, tuned_trail
+from .learning import apply_backtest_prior, plan, tuned_exits
+from .lifecycle import (
+    ACKNOWLEDGED,
+    CLOSED,
+    EXIT_SUBMITTED,
+    FILLED,
+    INTENT,
+    OPEN,
+    REJECTED,
+    SUBMITTED,
+    UNKNOWN,
+    is_live,
+    is_terminal,
+    new_client_id,
+)
 from .market import Market
 from .paper import PaperBroker, Position
 from .reconcile import parse_positions, total_balance
 from .regime import detect as detect_regime
+from .risk import drawdown_breach, pretrade_check
 from .store import Store
 from .strategies import STRATEGIES
+from .live import LiveBroker
 
 log = logging.getLogger(__name__)
+
+# Non-terminal states loaded from the durable journal on restart. INTENT is
+# always rolled back in paper (the adapter was never called); in live it is
+# kept until the exchange confirms whether the order exists.
+_RECOVERABLE = (INTENT, SUBMITTED, ACKNOWLEDGED, FILLED, OPEN, EXIT_SUBMITTED, UNKNOWN)
 
 
 class Engine:
@@ -36,14 +57,13 @@ class Engine:
         self.desk = DeltaDesk(self.client, settings)
         self.feed = DeltaFeed(self.client, settings)
         self.store = Store(settings.db_path)
-        wallet = self.store.wallet_summary(settings.starting_equity)
-        self.broker = PaperBroker(settings, starting_equity=wallet["balance"], realized=wallet["realized_pnl"])
+        self.broker: PaperBroker | LiveBroker = self._make_broker(settings)
         self.last_pass_at: datetime | None = None
         self.trading_enabled = True
         self._reset_pending = False
         self._last_tickers: dict[str, dict] = {}
         self._cooldown_until: dict[tuple[str, str], datetime] = {}
-        self._skips: dict[str, int] = {"cooldown": 0, "width": 0}
+        self._skips: dict[str, int] = {"cooldown": 0, "width": 0, "risk": 0}
         self._regime: str = "neutral"
         self._regime_confidence: float = 0.0
         self._regime_stats: dict[tuple[str, str], dict] = {}
@@ -55,6 +75,67 @@ class Engine:
         self._backtest_latest: dict | None = self.store.backtest_latest()
         self._backtest_running: bool = False
         self._last_book_archive: float = 0.0
+        self._peak_equity: float = 0.0
+        self.recover_state()
+        self._peak_equity = self._load_peak_equity()
+
+    def _make_broker(self, settings: Settings):
+        if settings.live_trading:
+            return LiveBroker(self.desk, settings)
+        wallet = self.store.wallet_summary(settings.starting_equity)
+        return PaperBroker(settings, starting_equity=wallet["balance"],
+                           realized=wallet["realized_pnl"])
+
+    def _peak_key(self) -> str:
+        return f"peak_equity:{self.broker.venue}"
+
+    def _load_peak_equity(self) -> float:
+        raw = self.store.get_meta(self._peak_key())
+        try:
+            return max(float(raw), self.broker.equity) if raw is not None else self.broker.equity
+        except (TypeError, ValueError):
+            return self.broker.equity
+
+    @staticmethod
+    def _row_to_position(row: dict) -> Position:
+        return Position(
+            symbol=row["symbol"], strategy=row["strategy"], side=row["side"],
+            qty=int(row["qty"]), entry_price=row["entry_price"],
+            stop_price=row["stop_price"], target_price=row["target_price"],
+            contract_value=row["contract_value"], notional=row["notional"],
+            entry_fee=row["entry_fee"], opened_at=row["opened_at"] or "",
+            reason=row["reason"] or "", half_spread=row["half_spread"],
+            funding_rate=row["funding_rate"], entry_ref=row["entry_ref"],
+            entry_slippage=row["entry_slippage"], regime=row["regime"],
+            client_id=row["client_id"], state=row["state"], venue=row["venue"],
+            exchange_order_id=row["exchange_order_id"],
+            exit_order_id=row["exit_order_id"], exit_client_id=row["exit_client_id"],
+            exit_ref=row["exit_ref"],
+            exit_price=row["exit_price"], exit_fee=row["exit_fee"],
+            exit_reason=row["exit_reason"], pnl=row["pnl"], closed_at=row["closed_at"],
+            updated_at=row["updated_at"] or "",
+        )
+
+    def recover_state(self) -> None:
+        """Rebuild in-flight positions from the durable journal so a restart,
+        crash or reconnect neither loses nor recreates a trade. In live mode the
+        next pass reconciles against Delta, which remains the source of truth;
+        in paper mode this persisted state *is* the source of truth."""
+        if not self.s.live_trading:
+            for row in self.store.load_positions((INTENT,)):
+                self.store.log_event(row["client_id"], REJECTED, "rolled back unsubmitted intent")
+                self.store.delete_position(row["client_id"])
+        recovered = self.store.load_positions(_RECOVERABLE)
+        for row in recovered:
+            pos = self._row_to_position(row)
+            self.broker.positions[pos.symbol] = pos
+        if not self.broker.positions:
+            return
+        if not self.s.live_trading:
+            # Entry fees were deducted from equity when the positions opened and
+            # are not in realized PnL, so restore that deduction for parity.
+            self.broker.equity -= self.store.open_entry_fees()
+        log.info("recovered %d in-flight position(s) from journal", len(self.broker.positions))
 
     def close(self) -> None:
         self.feed.stop()
@@ -131,6 +212,8 @@ class Engine:
         self._reset_pending = True
 
     def wallet_deposit(self, amount: float, note: str = "") -> dict:
+        if self.s.live_trading:
+            return {"ok": False, "error": "wallet is on Delta in live mode; deposit there"}
         if amount <= 0:
             return {"ok": False, "error": "amount must be positive"}
         tx = self.store.wallet_deposit(amount, note)
@@ -139,6 +222,8 @@ class Engine:
         return {"ok": True, "transaction": tx, "balance": round(self.broker.equity, 2)}
 
     def wallet_withdraw(self, amount: float, note: str = "") -> dict:
+        if self.s.live_trading:
+            return {"ok": False, "error": "wallet is on Delta in live mode; withdraw there"}
         if amount <= 0:
             return {"ok": False, "error": "amount must be positive"}
         if amount > self.broker.equity:
@@ -176,7 +261,8 @@ class Engine:
         if self._reset_pending:
             self._reset_pending = False
             self.store.reset()
-            self.broker = PaperBroker(self.s)
+            self.broker = self._make_broker(self.s)
+            self._peak_equity = self.broker.equity
             self.market._universe = []
             self.market._universe_at = None
             log.info("reset: learning history and paper account cleared")
@@ -289,17 +375,11 @@ class Engine:
             st = aggregate_stats.get(name)
             capture = st.get("avg_capture", 0.0) if st else 0.0
             trades = st.get("trades", 0) if st else 0
-            overrides: dict[str, float] = {}
-            mult = tuned_atr_stop_mult(capture, trades, self.s)
-            if abs(mult - self.s.atr_stop_mult) > 1e-9:
-                overrides["atr_stop_mult"] = round(mult, 3)
-            trigger, distance = tuned_trail(capture, trades, self.s)
-            if abs(trigger - self.s.trail_trigger_r) > 1e-9:
-                overrides["trail_trigger_r"] = round(trigger, 3)
-            if abs(distance - self.s.trail_distance_r) > 1e-9:
-                overrides["trail_distance_r"] = round(distance, 3)
-            if overrides:
-                self._tuning[name] = overrides
+            span = st.get("span_days", 0.0) if st else 0.0
+            overrides = tuned_exits(capture, trades, span, self.s)
+            keep = {k: v for k, v in overrides.items() if abs(v - getattr(self.s, k)) > 1e-9}
+            if keep:
+                self._tuning[name] = keep
 
     def _detect_regime(self, bars_by_tf: dict[str, dict[str, list[dict]]]) -> tuple[str, float]:
         symbols = self.market.symbols()
@@ -326,12 +406,10 @@ class Engine:
         self._archive_book(tickers)
 
         if self.s.live_trading:
-            # Live mode: the broker mirrors the provider, so paper trading is
-            # paused and the real account state is the source of truth.
+            # Delta is the source of truth: mirror the account, then advance any
+            # in-flight position using exchange records only (never LTP).
             self.reconcile_live(specs)
-            self.refresh_desk()
-            self.last_pass_at = datetime.now(timezone.utc)
-            return
+        self._confirm_fills()
 
         bars_by_tf: dict[str, dict[str, list[dict]]] = {}
         for tf in s.timeframes:
@@ -438,6 +516,7 @@ class Engine:
 
             self._random_fill(symbols, specs, tickers, bars_by_tf, allocations)
 
+        self._reap_rejected()
         self.reconcile()
         self._check_drawdown()
         self.refresh_desk()
@@ -450,34 +529,72 @@ class Engine:
         except Exception as exc:  # noqa: BLE001
             log.debug("desk refresh failed: %s", exc)
 
-    def _live_positions_to_broker(self, live_positions: list[dict], specs: dict[str, dict]) -> dict[str, Position]:
-        now = datetime.now(timezone.utc).isoformat()
-        out: dict[str, Position] = {}
-        for lp in live_positions:
-            sym = lp["symbol"]
-            cv = (specs.get(sym, {}) or {}).get("contract_value", 1.0) or 1.0
-            entry = lp["entry_price"] or 0.0
-            qty = int(lp["size"])
-            out[sym] = Position(
-                symbol=sym, strategy="live", side=lp["side"], qty=qty,
-                entry_price=entry, stop_price=0.0, target_price=0.0,
-                contract_value=cv, notional=qty * cv * entry, entry_fee=0.0,
-                opened_at=now, reason="live", regime=self._regime,
+    def _journal(self, pos, detail: str = "") -> None:
+        pos.updated_at = datetime.now(timezone.utc).isoformat()
+        self.store.save_position(pos)
+        self.store.log_event(pos.client_id, pos.state, detail)
+
+    def _sync_journal(self) -> None:
+        """Persist any lifecycle state the adapter advanced (e.g. SUBMITTED ->
+        OPEN on a confirmed fill) so the journal always matches the book."""
+        stored = self.store.position_states()
+        for pos in list(self.broker.positions.values()):
+            if is_terminal(pos.state):
+                continue
+            if stored.get(pos.client_id) != pos.state:
+                self._journal(pos, "adapter sync")
+
+    def _archive_closed(self, pos, fill) -> None:
+        """Record a verified close exactly once and drop it from the live book."""
+        self.store.record_trade(fill, regime=pos.regime)
+        if pos.venue == "paper":
+            self.store.log_event(pos.client_id, EXIT_SUBMITTED, fill.reason)
+        self.store.log_event(pos.client_id, CLOSED, fill.reason)
+        self.store.delete_position(pos.client_id)
+        self.broker.positions.pop(pos.symbol, None)
+        if self.s.reentry_cooldown_min > 0 and fill.strategy != "RandomScout":
+            self._cooldown_until[(fill.strategy, fill.symbol)] = (
+                datetime.now(timezone.utc) + timedelta(minutes=self.s.reentry_cooldown_min)
             )
-        return out
+        log.info("CLOSE %s %s %s pnl=%.2f mfe=%.2f mae=%.2f [%s]",
+                 fill.strategy, fill.side, fill.symbol, fill.pnl,
+                 getattr(fill, "mfe", 0.0), getattr(fill, "mae", 0.0), fill.reason)
+
+    def _confirm_fills(self) -> None:
+        """Advance in-flight orders with exchange truth and archive confirmed
+        closes exactly once. Paper fills synchronously, so it returns nothing."""
+        for fill in self.broker.poll_fills():
+            pos = self.broker.positions.get(fill.symbol)
+            if pos is not None and pos.state == CLOSED:
+                self._archive_closed(pos, fill)
+        self._sync_journal()
+
+    def _lifecycle_trail(self, client_id: str) -> list[dict]:
+        if not client_id:
+            return []
+        events = self.store.order_events(client_id, limit=12)
+        return [{"state": e["state"], "at": e["at"], "detail": e["detail"]} for e in reversed(events)]
+
+    def _reap_rejected(self) -> None:
+        for sym, pos in list(self.broker.positions.items()):
+            if pos.state == REJECTED:
+                self.store.log_event(pos.client_id, REJECTED, pos.reason)
+                self.store.delete_position(pos.client_id)
+                self.broker.positions.pop(sym, None)
 
     def reconcile_live(self, specs: dict[str, dict]) -> None:
         """Reconcile the broker with the real Delta account when live.
 
-        Pulls the wallet balance and margined positions from the provider and
-        makes the broker mirror them, so the dashboard, wallet and leverage all
-        reflect the true account. If the provider data cannot be parsed the
-        previous state is left untouched (fail-safe).
+        Delta is the source of truth. The balance and margined positions are
+        mirrored; Lizard-originated positions stay in the journal (matched by
+        symbol) and positions we did not open are shown but never managed. A
+        provider read failure leaves state untouched (fail-safe).
         """
         try:
             self.desk.refresh()
         except Exception as exc:  # noqa: BLE001
             log.debug("reconcile desk refresh failed: %s", exc)
+        self.broker.set_specs(specs)
         state = self.desk.account_state()
         balances = state["balances"]
         positions = state["positions"]
@@ -492,21 +609,19 @@ class Engine:
             "positions": len(live_positions),
             "paper_balance": round(self.broker.equity, 2),
             "drift": None,
+            "external": 0,
             "error": balances["error"] or positions["error"] or None,
         }
 
         if balances["ok"] and balance is not None:
             status["drift"] = round(self.broker.equity - balance, 2)
-            self.broker.equity = balance
-            self.broker.positions = self._live_positions_to_broker(live_positions, specs)
-            self._live_positions = live_positions
-        else:
-            status["drift"] = None
-            self._live_positions = live_positions
-
+            self.broker.sync_account(balance, live_positions)
+            status["external"] = len(getattr(self.broker, "external", []))
+        self._live_positions = live_positions
         self._reconcile_status = status
         if status["ok"] and balance is not None:
-            log.info("live reconcile: balance=%.2f positions=%d", balance, len(live_positions))
+            log.info("live reconcile: balance=%.2f positions=%d external=%d",
+                     balance, len(live_positions), status["external"])
 
     def delta_read(self, key: str, path_params: dict | None = None, query: dict | None = None):
         return self.desk.read(key, path_params=path_params, query=query)
@@ -517,6 +632,10 @@ class Engine:
     def _open(self, sym: str, name: str, sig, ticker: dict | None, cv: float,
               weight: float, regime: str | None = None) -> bool:
         s = self.s
+        exposed = getattr(self.broker, "exposed_symbols", None)
+        if exposed is not None and sym in exposed():
+            self._skips["risk"] = self._skips.get("risk", 0) + 1
+            return False
         ref = self._mid(ticker, sig.entry_price)
         if ref <= 0:
             return False
@@ -533,13 +652,50 @@ class Engine:
         qty = self.broker.size_contracts(ref, stop, cv, risk_pct)
         if qty <= 0:
             return False
+        # Catastrophic exposure gate, shared by paper and live, applied against
+        # the current book and mandatory even if strategy sizing was sane.
+        ok, why = pretrade_check(sym, sig.side, qty, ref, stop, cv,
+                                 self.broker.positions, self.broker.equity, s)
+        if not ok:
+            self._skips["risk"] = self._skips.get("risk", 0) + 1
+            log.debug("risk skip %s %s: %s", name, sym, why)
+            return False
         half_spread = self._half_spread(ticker, ref)
         funding_rate = float((ticker or {}).get("funding_rate", 0.0) or 0.0)
+        client_id = new_client_id(s.order_prefix)
+        now = datetime.now(timezone.utc).isoformat()
+        # Journal INTENT before the adapter touches the exchange so a crash
+        # between submit and confirmation can still be reconciled, not guessed.
+        intent = Position(
+            symbol=sym, strategy=name, side=sig.side, qty=qty, entry_price=ref,
+            stop_price=stop, target_price=target, contract_value=cv,
+            notional=qty * cv * ref, entry_fee=0.0, opened_at=now, reason=sig.reason,
+            half_spread=half_spread, funding_rate=funding_rate, entry_ref=ref,
+            regime=regime or "neutral", client_id=client_id, state=INTENT,
+            venue=self.broker.venue, updated_at=now,
+        )
+        self.store.save_position(intent)
+        self.store.log_event(client_id, INTENT, f"{name} {sig.side} {sym} qty={qty}")
         pos = self.broker.open(
             sym, name, sig.side, qty, ref, stop, target, cv, sig.reason,
             half_spread=half_spread, funding_rate=funding_rate,
+            client_id=client_id, regime=regime or "neutral",
         )
-        pos.regime = regime or "neutral"
+        if pos is None:
+            self.store.log_event(client_id, REJECTED, "adapter returned no position")
+            self.store.delete_position(client_id)
+            return False
+        if pos.state == REJECTED:
+            self._journal(pos, "rejected")
+            self.store.delete_position(client_id)
+            self.broker.positions.pop(sym, None)
+            return False
+        if pos.venue == "paper" and pos.state == OPEN:
+            # Paper fills synchronously; record the intermediate lifecycle so the
+            # journal tells the same explicit story for both venues.
+            for st in (SUBMITTED, ACKNOWLEDGED, FILLED):
+                self.store.log_event(client_id, st, "paper fill")
+        self._journal(pos, "submitted")
         log.info(
             "OPEN %s %s %s qty=%d @ %.4f stop=%.4f tp=%.4f [%s]",
             name, sig.side, sym, qty, pos.entry_price, stop, target, sig.reason,
@@ -591,15 +747,18 @@ class Engine:
         return excursions(pos, best, worst)
 
     def reconcile(self) -> None:
+        """Shared exit path: scan bars for stop/target/trail/time on every
+        confirmed position and hand the exit to the adapter. Paper closes
+        synchronously; live submits and confirms later via fill records."""
         now = datetime.now(timezone.utc)
-        positions = self.broker.positions
+        positions = {sym: p for sym, p in self.broker.positions.items() if is_live(p.state)}
         if not positions:
             return
         opened_epochs: dict[str, float] = {}
         for sym, pos in positions.items():
             try:
                 opened_epochs[sym] = datetime.fromisoformat(pos.opened_at).timestamp()
-            except ValueError:
+            except (ValueError, TypeError):
                 opened_epochs[sym] = now.timestamp()
         start = int(min(opened_epochs.values())) - 60
         end = int(now.timestamp()) + 60
@@ -611,7 +770,7 @@ class Engine:
             if exit_ref is None:
                 try:
                     held = now - datetime.fromisoformat(pos.opened_at)
-                except ValueError:
+                except (ValueError, TypeError):
                     held = timedelta(0)
                 max_hold = self.s.funding_holding_hours if pos.strategy == "FundingFarmer" else self.s.max_holding_hours
                 if held > timedelta(hours=max_hold):
@@ -622,33 +781,47 @@ class Engine:
             fill = self.broker.close(sym, exit_ref, reason)
             if fill is not None:
                 fill.mfe, fill.mae = self._excursions(pos, best, worst)
-                self.store.record_trade(fill, regime=pos.regime)
-                if self.s.reentry_cooldown_min > 0 and fill.strategy != "RandomScout":
-                    self._cooldown_until[(fill.strategy, fill.symbol)] = (
-                        now + timedelta(minutes=self.s.reentry_cooldown_min)
-                    )
-                log.info(
-                    "CLOSE %s %s %s pnl=%.2f mfe=%.2f mae=%.2f [%s]",
-                    fill.strategy, fill.side, fill.symbol, fill.pnl, fill.mfe, fill.mae, reason,
-                )
+                self._archive_closed(pos, fill)
+            else:
+                # Live exit is in flight: persist the transition so a restart can
+                # confirm it rather than resubmit or lose it.
+                self._journal(pos, f"exit {reason}")
 
     def _check_drawdown(self) -> None:
-        """Halt and flatten if realized equity breaches the drawdown limit."""
+        """Catastrophic exposure guard: flatten and halt when equity breaches
+        the peak-relative or absolute floor. Runs in paper and live alike."""
         if not self.trading_enabled:
             return
-        floor = self.s.starting_equity * (1.0 - self.s.max_drawdown_pct)
-        if self.broker.equity > floor:
+        # Mark-to-market equity, so an open book that is deeply underwater trips
+        # the guard before the losses are realized one by one.
+        equity = self.broker.equity + self._unrealized()
+        self._peak_equity = max(self._peak_equity, equity)
+        self.store.set_meta(self._peak_key(), str(round(self._peak_equity, 2)))
+        # In live mode the account size is whatever Delta holds, so express the
+        # absolute floor relative to the peak; in paper it is the configured
+        # starting equity.
+        base = self.s.starting_equity if not self.s.live_trading else (
+            self._peak_equity or equity)
+        breached, why = drawdown_breach(equity, self._peak_equity, base, self.s)
+        if not breached:
             return
-        for sym in list(self.broker.positions):
-            pos = self.broker.positions[sym]
+        self._flatten("liquidation")
+        self.set_trading(False)
+        log.error("CATASTROPHIC halt: %s — trading halted", why)
+
+    def _flatten(self, reason: str) -> None:
+        for sym, pos in list(self.broker.positions.items()):
+            if not is_live(pos.state):
+                continue
             ticker = self._last_tickers.get(sym)
             ref = self._mid(ticker, pos.entry_price)
-            fill = self.broker.close(sym, ref, "liquidation")
+            fill = self.broker.close(sym, ref, reason)
             if fill is not None:
-                self.store.record_trade(fill)
+                fill.mfe, fill.mae = self._excursions(pos, None, None)
+                self._archive_closed(pos, fill)
                 log.warning("LIQUIDATE %s %s %s pnl=%.2f", fill.strategy, fill.side, fill.symbol, fill.pnl)
-        self.set_trading(False)
-        log.error("max drawdown %.0f%% breached — trading halted", self.s.max_drawdown_pct * 100)
+            else:
+                self._journal(pos, reason)
 
     def strategy_view(self) -> list[dict]:
         """Per-strategy metrics plus the learning allocation decision for the
@@ -737,6 +910,12 @@ class Engine:
         if costs.get("total_cost", 0) > abs(costs.get("net_pnl", 0)) and costs.get("trades", 0) > 0:
             q.append({"id": "costs", "label": "Costs exceed realized PnL",
                       "detail": f"total cost ${costs['total_cost']:.0f} vs net ${costs['net_pnl']:.0f}"})
+        unsettled = [p for p in self.broker.positions.values() if p.state == UNKNOWN]
+        if unsettled:
+            q.append({"id": "unsettled", "label": f"{len(unsettled)} unsettled order(s)",
+                      "detail": "; ".join(f"{p.symbol} {p.client_id}" for p in unsettled[:4]) +
+                       " — the exchange did not confirm the last transition; reconcile before it is "
+                       "retried or ignored"})
         benched = [s for s in strategies if s.get("benched")]
         if benched:
             q.append({"id": "bench", "label": f"{len(benched)} strategy(s) benched by null prior",
@@ -749,21 +928,27 @@ class Engine:
         strategies = self.strategy_view()
 
         positions = []
+        pending = []
         unrealized_total = 0.0
         for sym, p in self.broker.positions.items():
             ticker = self._last_tickers.get(sym)
             mark = self._mid(ticker, p.entry_price)
             direction = 1.0 if p.side == "long" else -1.0
-            upl = (mark - p.entry_price) * direction * p.qty * p.contract_value
+            upl = (mark - p.entry_price) * direction * p.qty * p.contract_value if is_live(p.state) else 0.0
             unrealized_total += upl
-            positions.append({
+            row = {
                 "symbol": sym, "strategy": p.strategy, "side": p.side, "qty": p.qty,
                 "entry": round(p.entry_price, 4), "mark": round(mark, 4),
                 "stop": round(p.stop_price, 4), "target": round(p.target_price, 4),
                 "notional": round(p.notional, 2), "upl": round(upl, 2),
                 "reason": p.reason, "opened_at": p.opened_at,
-            })
+                "state": p.state, "venue": p.venue, "client_id": p.client_id,
+                "exchange_order_id": p.exchange_order_id,
+                "lifecycle": [] if is_live(p.state) else self._lifecycle_trail(p.client_id),
+            }
+            (positions if is_live(p.state) else pending).append(row)
         positions.sort(key=lambda x: x["upl"])
+        pending.sort(key=lambda x: x["opened_at"])
 
         costs = self.store.cost_summary()
         excursions = self.store.excursion_summary()
@@ -778,7 +963,7 @@ class Engine:
             "realized": round(costs["net_pnl"], 2),
             "unrealized": round(unrealized_total, 2),
             "total_equity": round(self.broker.equity + unrealized_total, 2),
-            "open_positions": len(self.broker.positions),
+            "open_positions": len(positions),
             "universe": self.market.symbols(),
             "wallet": self.wallet_view(),
             "reconcile": self._reconcile_status,
@@ -790,7 +975,18 @@ class Engine:
             "book_leverage": round(gross_exposure / self.broker.equity, 2) if self.broker.equity else 0.0,
             "max_total_leverage": self.s.max_total_leverage,
             "notional_frac": self.s.notional_frac,
+            "peak_equity": round(self._peak_equity, 2),
+            "risk_limits": {
+                "max_position_notional_frac": self.s.max_position_notional_frac,
+                "max_symbol_notional_frac": self.s.max_symbol_notional_frac,
+                "max_risk_per_trade_pct": self.s.max_risk_per_trade_pct,
+                "max_drawdown_from_peak_pct": self.s.max_drawdown_from_peak_pct,
+                "min_equity_frac": self.s.min_equity_frac,
+                "max_open_positions": self.s.max_open_positions,
+                "max_total_leverage": self.s.max_total_leverage,
+            },
             "positions": positions,
+            "pending_orders": pending,
             "trades": trades,
             "total_trades": total_trades,
             "total_wins": total_wins,

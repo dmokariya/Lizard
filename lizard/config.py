@@ -19,6 +19,13 @@ class Settings:
     # Live trading: Delta's mutating endpoints (orders, positions, transfers,
     # margin, MMP) are only callable when this is explicitly enabled.
     live_trading: bool = False
+    # Live execution adapter. Orders carry a unique client_order_id so a restart
+    # can adopt an in-flight order instead of resubmitting it; fills are only
+    # ever taken from the exchange's order/fill records, never inferred from LTP.
+    order_prefix: str = "lz"
+    live_order_type: str = "market_order"
+    live_time_in_force: str = "ioc"
+    order_confirm_timeout_seconds: int = 300  # unresolved order becomes UNKNOWN
 
     # WebSocket market/account feed.
     feed_enabled: bool = True
@@ -60,6 +67,14 @@ class Settings:
     notional_frac: float = 0.25
     max_total_leverage: float = 10.0
     max_drawdown_pct: float = 0.50  # halt trading if realized equity falls this far
+    # Catastrophic limits, enforced before every open against current marks and
+    # peak equity. They are deliberately generous so normal sizing never trips
+    # them, but a bug, a bad fill or a gap cannot take the whole account.
+    max_position_notional_frac: float = 0.35   # hard cap on one position vs equity
+    max_symbol_notional_frac: float = 0.50     # all strategies' exposure to one symbol
+    max_risk_per_trade_pct: float = 0.02       # hard cap on stop-distance loss
+    max_drawdown_from_peak_pct: float = 0.30   # flatten + halt from equity high-water mark
+    min_equity_frac: float = 0.25              # absolute floor as a fraction of starting equity
 
     # Exits.
     exit_resolution: str = "5m"
@@ -131,10 +146,14 @@ class Settings:
     # Self-tuning: a strategy whose realised capture (net PnL / MFE) falls below
     # `tune_target_capture` widens its ATR stop (giving winners room), and one
     # above it tightens the stop (locking profit sooner). Bounded by the min/max
-    # so adaptation is gradual and reversible.
+    # so adaptation is gradual and reversible. Tuning only engages on a robust
+    # sample (`tune_min_trades` spread over `tune_min_span_days`), not on the
+    # handful of trades that satisfy the promotion gate.
     tune_target_capture: float = 0.5
     tune_min_mult: float = 1.0
     tune_max_mult: float = 3.5
+    tune_min_trades: int = 40
+    tune_min_span_days: int = 5
 
     # Cross-sectional relative momentum: long the K strongest and short the K
     # weakest symbols by `cross_sectional_lookback`-bar return, so the book bets

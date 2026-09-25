@@ -34,6 +34,51 @@ CREATE TABLE IF NOT EXISTS trades (
     return_pct REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy);
+CREATE TABLE IF NOT EXISTS positions (
+    client_id TEXT PRIMARY KEY,
+    venue TEXT NOT NULL DEFAULT 'paper',
+    strategy TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    qty INTEGER NOT NULL,
+    entry_price REAL NOT NULL,
+    entry_ref REAL NOT NULL DEFAULT 0,
+    stop_price REAL NOT NULL DEFAULT 0,
+    target_price REAL NOT NULL DEFAULT 0,
+    contract_value REAL NOT NULL DEFAULT 1,
+    notional REAL NOT NULL DEFAULT 0,
+    entry_fee REAL NOT NULL DEFAULT 0,
+    half_spread REAL NOT NULL DEFAULT 0,
+    funding_rate REAL NOT NULL DEFAULT 0,
+    entry_slippage REAL NOT NULL DEFAULT 0,
+    opened_at TEXT,
+    reason TEXT,
+    regime TEXT,
+    state TEXT NOT NULL,
+    exchange_order_id TEXT,
+    exit_order_id TEXT,
+    exit_client_id TEXT,
+    exit_ref REAL NOT NULL DEFAULT 0,
+    exit_price REAL NOT NULL DEFAULT 0,
+    exit_fee REAL NOT NULL DEFAULT 0,
+    exit_reason TEXT,
+    pnl REAL,
+    closed_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_positions_state ON positions(state);
+CREATE TABLE IF NOT EXISTS order_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id TEXT NOT NULL,
+    at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_order_events_client ON order_events(client_id);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
 CREATE TABLE IF NOT EXISTS wallet (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
@@ -73,7 +118,43 @@ _COST_COLUMNS: dict[str, str] = {
     "mfe": "REAL NOT NULL DEFAULT 0",
     "mae": "REAL NOT NULL DEFAULT 0",
     "return_pct": "REAL NOT NULL DEFAULT 0",
+    # A trade is only usable for learning when it carries a complete, verified
+    # entry/exit, costs and strategy provenance. Anything else is written with
+    # verified=0 and excluded from every aggregate.
+    "verified": "INTEGER NOT NULL DEFAULT 1",
+    "client_id": "TEXT",
 }
+
+# Order of the durable positions journal columns. Kept explicit so the journal
+# is readable in SQLite and stable across restarts.
+_POSITION_FIELDS: tuple[str, ...] = (
+    "client_id", "venue", "strategy", "symbol", "side", "qty", "entry_price",
+    "entry_ref", "stop_price", "target_price", "contract_value", "notional",
+    "entry_fee", "half_spread", "funding_rate", "entry_slippage", "opened_at",
+    "reason", "regime", "state", "exchange_order_id", "exit_order_id",
+    "exit_client_id", "exit_ref", "exit_price", "exit_fee", "exit_reason",
+    "pnl", "closed_at", "updated_at",
+)
+
+_UNVERIFIED_STRATEGIES = {"live", "external", "", None}
+
+
+def verify_fill(fill) -> bool:
+    """True only for a complete trade with real provenance: positive qty and
+    entry/exit prices, both timestamps, and a named strategy. Partial or
+    mirrored records must never reach the learner."""
+    try:
+        if float(getattr(fill, "qty", 0) or 0) <= 0:
+            return False
+        if float(getattr(fill, "entry_price", 0) or 0) <= 0:
+            return False
+        if float(getattr(fill, "exit_price", 0) or 0) <= 0:
+            return False
+        if not getattr(fill, "opened_at", None) or not getattr(fill, "closed_at", None):
+            return False
+        return getattr(fill, "strategy", None) not in _UNVERIFIED_STRATEGIES
+    except (TypeError, ValueError):
+        return False
 
 
 class Store:
@@ -82,6 +163,10 @@ class Store:
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
+        # WAL + FULL sync make the lifecycle journal survive a crash mid-write,
+        # which is what lets a restart reconcile rather than guess.
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.executescript(_SCHEMA)
         self._migrate()
         self.conn.commit()
@@ -97,13 +182,17 @@ class Store:
         with self._lock:
             self.conn.close()
 
-    def record_trade(self, fill, regime: str | None = None) -> None:
+    def record_trade(self, fill, regime: str | None = None, verified: bool = True) -> None:
+        """Archive a closed trade. `verified` is forced False unless the fill is
+        complete (positive qty and entry/exit) and carries real strategy
+        provenance, so learning can never be poisoned by a partial record."""
+        verified = bool(verified) and verify_fill(fill)
         with self._lock:
             self.conn.execute(
                 "INSERT INTO trades (strategy, symbol, side, qty, entry_price, exit_price, pnl, reason,"
                 " opened_at, closed_at, regime, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl,"
-                " notional, mfe, mae, return_pct)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " notional, mfe, mae, return_pct, verified, client_id)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     fill.strategy,
                     fill.symbol,
@@ -126,7 +215,91 @@ class Store:
                     getattr(fill, "mfe", 0.0),
                     getattr(fill, "mae", 0.0),
                     getattr(fill, "return_pct", 0.0),
+                    1 if verified else 0,
+                    getattr(fill, "client_id", None),
                 ),
+            )
+            self.conn.commit()
+
+    # ---- durable position / order lifecycle journal ----
+
+    def save_position(self, pos) -> None:
+        cols = _POSITION_FIELDS
+        values = [getattr(pos, f, None) for f in cols]
+        placeholders = ",".join("?" for _ in cols)
+        updates = ",".join(f"{c}=excluded.{c}" for c in cols if c != "client_id")
+        with self._lock:
+            self.conn.execute(
+                f"INSERT INTO positions ({','.join(cols)}) VALUES ({placeholders})"
+                f" ON CONFLICT(client_id) DO UPDATE SET {updates}",
+                values,
+            )
+            self.conn.commit()
+
+    def load_positions(self, states: tuple[str, ...] | None = None) -> list[dict]:
+        with self._lock:
+            if states:
+                marks = ",".join("?" for _ in states)
+                rows = self.conn.execute(
+                    f"SELECT * FROM positions WHERE state IN ({marks}) ORDER BY opened_at",
+                    states,
+                ).fetchall()
+            else:
+                rows = self.conn.execute("SELECT * FROM positions ORDER BY opened_at").fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_position(self, client_id: str) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM positions WHERE client_id = ?", (client_id,))
+            self.conn.commit()
+
+    def position_states(self) -> dict[str, str]:
+        with self._lock:
+            rows = self.conn.execute("SELECT client_id, state FROM positions").fetchall()
+        return {r["client_id"]: r["state"] for r in rows}
+
+    def open_entry_fees(self) -> float:
+        """Entry fees already deducted from equity for positions still open, so a
+        restart can restore the wallet to the same value it had before."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COALESCE(SUM(entry_fee), 0.0) AS v FROM positions"
+                " WHERE state IN ('FILLED','OPEN')"
+            ).fetchone()
+        return float(row["v"] or 0.0)
+
+    def log_event(self, client_id: str, state: str, detail: str = "") -> None:
+        at = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO order_events (client_id, at, state, detail) VALUES (?,?,?,?)",
+                (client_id, at, state, detail),
+            )
+            self.conn.commit()
+
+    def order_events(self, client_id: str | None = None, limit: int = 200) -> list[dict]:
+        with self._lock:
+            if client_id:
+                rows = self.conn.execute(
+                    "SELECT * FROM order_events WHERE client_id = ? ORDER BY id DESC LIMIT ?",
+                    (client_id, limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM order_events ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        with self._lock:
+            row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
             )
             self.conn.commit()
 
@@ -242,7 +415,7 @@ class Store:
                        COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
                        COALESCE(AVG(notional), 0.0) AS avg_notional,
                        COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
-                FROM trades GROUP BY strategy
+                FROM trades WHERE verified = 1 GROUP BY strategy
                 """
             ).fetchall()
         out: dict[str, dict] = {}
@@ -294,7 +467,7 @@ class Store:
                        COALESCE(AVG(mae), 0.0) AS avg_mae,
                        COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
                        COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
-                FROM trades WHERE regime IS NOT NULL
+                FROM trades WHERE verified = 1 AND regime IS NOT NULL
                 GROUP BY strategy, regime
                 """
             ).fetchall()
@@ -371,8 +544,8 @@ class Store:
             return base
 
         with self._lock:
-            today_cond = "julianday(closed_at) >= julianday(?)"
-            old_cond = "julianday(closed_at) < julianday(?)"
+            today_cond = "verified = 1 AND julianday(closed_at) >= julianday(?)"
+            old_cond = "verified = 1 AND julianday(closed_at) < julianday(?)"
             today_b = bucket(agg(today_cond, (boundary,)), today_cond, (boundary,))
             old_b = bucket(agg(old_cond, (boundary,)), old_cond, (boundary,))
 
@@ -396,7 +569,7 @@ class Store:
                        COALESCE(SUM(gross_pnl), 0.0) AS gross_pnl,
                        COALESCE(SUM(pnl), 0.0) AS net_pnl,
                        COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost
-                FROM trades WHERE julianday(closed_at) >= julianday(?)
+                FROM trades WHERE verified = 1 AND julianday(closed_at) >= julianday(?)
                 """,
                 (start.isoformat(),),
             ).fetchone()
@@ -431,7 +604,7 @@ class Store:
                        COALESCE(SUM(mae), 0.0) AS total_mae,
                        COALESCE(SUM(CASE WHEN mfe > 0 THEN pnl ELSE 0 END) / NULLIF(SUM(mfe), 0), 0.0) AS capture_ratio,
                        COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
-                FROM trades
+                FROM trades WHERE verified = 1
                 """
             ).fetchone()
         out = {
@@ -453,7 +626,7 @@ class Store:
         """Closed-trade count per exit reason (stop / target / trail / time)."""
         with self._lock:
             rows = self.conn.execute(
-                "SELECT reason, COUNT(*) AS n FROM trades GROUP BY reason"
+                "SELECT reason, COUNT(*) AS n FROM trades WHERE verified = 1 GROUP BY reason"
             ).fetchall()
         return {r["reason"]: r["n"] for r in rows}
 
@@ -473,7 +646,7 @@ class Store:
                        COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost,
                        COALESCE(SUM(gross_pnl), 0.0) AS gross_pnl,
                        COALESCE(SUM(pnl), 0.0) AS net_pnl
-                FROM trades
+                FROM trades WHERE verified = 1
                 """
             ).fetchone()
         trades = r["trades"] or 0
@@ -497,6 +670,9 @@ class Store:
         with self._lock:
             self.conn.execute("DELETE FROM trades")
             self.conn.execute("DELETE FROM wallet")
+            self.conn.execute("DELETE FROM positions")
+            self.conn.execute("DELETE FROM order_events")
+            self.conn.execute("DELETE FROM meta")
             self.conn.commit()
 
     def wallet_deposit(self, amount: float, note: str = "") -> dict:

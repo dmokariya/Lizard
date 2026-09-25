@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from .config import Settings
+from .lifecycle import CLOSED, OPEN, new_client_id
+from .risk import size_contracts
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +31,20 @@ class Position:
     entry_ref: float = 0.0
     entry_slippage: float = 0.0
     regime: str | None = None
+    # Durable lifecycle identity, shared by the paper and live adapters.
+    client_id: str = ""
+    state: str = "OPEN"
+    venue: str = "paper"
+    exchange_order_id: str | None = None
+    exit_order_id: str | None = None
+    exit_client_id: str | None = None
+    exit_ref: float = 0.0
+    exit_price: float = 0.0
+    exit_fee: float = 0.0
+    exit_reason: str | None = None
+    pnl: float | None = None
+    closed_at: str | None = None
+    updated_at: str = ""
 
 
 @dataclass
@@ -56,6 +72,7 @@ class Fill:
     mfe: float = 0.0
     mae: float = 0.0
     return_pct: float = 0.0
+    client_id: str = ""
 
     @property
     def fees(self) -> float:
@@ -72,7 +89,13 @@ class Fill:
 
 class PaperBroker:
     """Local paper broker. Fills at mid + slippage and charges taker fees, so
-    the evidence the learner consumes reflects realistic costs."""
+    the evidence the learner consumes reflects realistic costs.
+
+    Implements the same adapter surface as `LiveBroker`; only the execution
+    details differ, so the engine runs one core entry/exit path for both.
+    """
+
+    venue = "paper"
 
     def __init__(self, settings: Settings, starting_equity: float | None = None,
                  realized: float = 0.0) -> None:
@@ -80,6 +103,10 @@ class PaperBroker:
         self.equity = settings.starting_equity if starting_equity is None else starting_equity
         self.realized = realized
         self.positions: dict[str, Position] = {}
+
+    def poll_fills(self) -> list:
+        """Paper fills are synchronous, so nothing is ever pending."""
+        return []
 
     def deposit(self, amount: float) -> None:
         self.equity += amount
@@ -103,6 +130,8 @@ class PaperBroker:
         reason: str,
         half_spread: float = 0.0,
         funding_rate: float = 0.0,
+        client_id: str | None = None,
+        regime: str | None = None,
     ) -> Position:
         slip = self.slippage(entry_price)
         adverse = slip + half_spread
@@ -115,6 +144,7 @@ class PaperBroker:
             fill = entry_price + adverse if side == "long" else entry_price - adverse
         notional = qty * contract_value * fill
         fee = notional * fee_rate
+        now = datetime.now(timezone.utc).isoformat()
         pos = Position(
             symbol=symbol,
             strategy=strategy,
@@ -126,12 +156,17 @@ class PaperBroker:
             contract_value=contract_value,
             notional=notional,
             entry_fee=fee,
-            opened_at=datetime.now(timezone.utc).isoformat(),
+            opened_at=now,
             reason=reason,
             half_spread=half_spread,
             funding_rate=funding_rate,
             entry_ref=entry_price,
             entry_slippage=slip,
+            regime=regime,
+            client_id=client_id or new_client_id(self.s.order_prefix),
+            state=OPEN,
+            venue="paper",
+            updated_at=now,
         )
         self.positions[symbol] = pos
         self.equity -= fee
@@ -192,6 +227,14 @@ class PaperBroker:
         self.equity += net + pos.entry_fee
         self.realized += net
         return_pct = (net / pos.notional * 100.0) if pos.notional else 0.0
+        pos.state = CLOSED
+        pos.exit_ref = exit_ref
+        pos.exit_price = exit_price
+        pos.exit_fee = exit_fee
+        pos.exit_reason = reason
+        pos.pnl = net
+        pos.closed_at = closed_at
+        pos.updated_at = closed_at
         return Fill(
             symbol=pos.symbol,
             strategy=pos.strategy,
@@ -213,27 +256,12 @@ class PaperBroker:
             gross_pnl=gross,
             notional=pos.notional,
             return_pct=return_pct,
+            client_id=pos.client_id,
         )
 
     def total_notional(self) -> float:
         return sum(p.notional for p in self.positions.values())
 
     def size_contracts(self, entry: float, stop: float, contract_value: float, risk_pct: float) -> int:
-        dist = abs(entry - stop)
-        if dist <= 0 or contract_value <= 0 or entry <= 0:
-            return 0
-        stop_frac = dist / entry
-        if stop_frac <= 0:
-            return 0
-        # Target a predictable notional (equal-dollar comparisons across symbols),
-        # but never risk more than `risk_pct` on the stop distance.
-        target = self.equity * self.s.notional_frac
-        risk_cap = self.equity * risk_pct / stop_frac
-        notional = min(target, risk_cap)
-        remaining = self.equity * self.s.max_total_leverage - self.total_notional()
-        if notional > remaining:
-            notional = remaining
-        if notional <= 0:
-            return 0
-        qty = int(notional / (contract_value * entry))
-        return qty if qty >= 1 else 0
+        return size_contracts(self.equity, entry, stop, contract_value, risk_pct,
+                              self.s, self.total_notional())

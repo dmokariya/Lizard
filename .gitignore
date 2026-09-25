@@ -4,6 +4,8 @@ __pycache__/
 .env
 lizard.db
 *.db
+*.db-shm
+*.db-wal
 *.log
 *.pid
 .DS_Store
