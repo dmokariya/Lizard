@@ -720,11 +720,12 @@ class Engine:
     def _archive_closed(self, pos, fill) -> None:
         """Record a verified close exactly once and drop it from the live book."""
         self._bump("closed")
-        self.store.record_trade(fill, regime=pos.regime)
+        # Trade insert + position delete are one transaction: a crash cannot
+        # leave the close recorded while the position still looks open.
+        self.store.record_trade(fill, regime=pos.regime, delete_position=pos.client_id)
         if pos.venue == "paper":
             self.store.log_event(pos.client_id, EXIT_SUBMITTED, fill.reason)
         self.store.log_event(pos.client_id, CLOSED, fill.reason)
-        self.store.delete_position(pos.client_id)
         self.broker.positions.pop(pos.symbol, None)
         if self.s.reentry_cooldown_min > 0 and fill.strategy != "RandomScout":
             self._cooldown_until[(fill.strategy, fill.symbol)] = (

@@ -323,10 +323,16 @@ class Store:
         return {"epoch": at, "trades_retained": trades,
                 "positions_preserved": positions, "positions_marked_pre_epoch": positions}
 
-    def record_trade(self, fill, regime: str | None = None, verified: bool = True) -> None:
+    def record_trade(self, fill, regime: str | None = None, verified: bool = True,
+                     delete_position: str | None = None) -> None:
         """Archive a closed trade. `verified` is forced False unless the fill is
         complete (positive qty and entry/exit) and carries real strategy
-        provenance, so learning can never be poisoned by a partial record."""
+        provenance, so learning can never be poisoned by a partial record.
+
+        When `delete_position` (the client id) is given, the position row is
+        deleted in the SAME transaction, so a crash can never leave a recorded
+        close next to a still-open position (which would re-close on restart and
+        double-count the trade)."""
         verified = bool(verified) and verify_fill(fill)
         with self._lock:
             self.conn.execute(
@@ -363,6 +369,8 @@ class Store:
                     1 if getattr(fill, "learning_eligible", True) else 0,
                 ),
             )
+            if delete_position:
+                self.conn.execute("DELETE FROM positions WHERE client_id = ?", (delete_position,))
             self.conn.commit()
 
     # ---- durable position / order lifecycle journal ----

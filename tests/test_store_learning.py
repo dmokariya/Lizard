@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 
-from lizard.paper import Fill
+from lizard.paper import Fill, Position
 from lizard.store import Store
 
 
@@ -48,6 +48,21 @@ class LearningVerificationTests(unittest.TestCase):
         self.assertEqual(stats["MomentumRider"]["trades"], 1)
         self.assertEqual(self.store.excursion_summary()["trades"], 1)
         self.assertEqual(self.store.exit_reason_counts().get("target"), 1)
+
+    def test_record_trade_can_delete_position_atomically(self):
+        pos = Position(symbol="BTCUSD", strategy="MomentumRider", side="long", qty=1,
+                       entry_price=100.0, stop_price=95.0, target_price=110.0,
+                       contract_value=1.0, notional=100.0, entry_fee=0.2,
+                       opened_at="2024-01-01T00:00:00+00:00", reason="r",
+                       client_id="c1")
+        self.store.save_position(pos)
+        self.store.record_trade(fill(client_id="c1"), delete_position="c1")
+        self.assertEqual(self.store.load_positions(), [])       # deleted in same commit
+        self.assertEqual(self.store.count_trades(), 1)
+        # Without the flag the position row is left untouched.
+        self.store.save_position(pos)
+        self.store.record_trade(fill(client_id="c1"))
+        self.assertEqual(len(self.store.load_positions()), 1)
 
     def test_pnl_breakdown_ignores_unverified(self):
         self.store.record_trade(fill(client_id="good"))
