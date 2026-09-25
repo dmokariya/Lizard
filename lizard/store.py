@@ -224,19 +224,20 @@ class Store:
         flag."""
         if not self._epoch:
             return
-        self.conn.execute(
-            "UPDATE positions SET learning_eligible ="
-            " CASE WHEN opened_at >= ? THEN 1 ELSE 0 END",
-            (self._epoch,),
-        )
-        # Only trades opened AND closed at/after the epoch are learning-eligible;
-        # everything older stays audit-only (wallet still counts it).
-        self.conn.execute(
-            "UPDATE trades SET learning_eligible ="
-            " CASE WHEN opened_at >= ? AND closed_at >= ? THEN 1 ELSE 0 END",
-            (self._epoch, self._epoch),
-        )
-        self.conn.commit()
+        with self._lock:
+            # Only trades opened AND closed at/after the epoch are eligible;
+            # everything older stays audit-only (wallet still counts it).
+            self.conn.execute(
+                "UPDATE positions SET learning_eligible ="
+                " CASE WHEN opened_at >= ? THEN 1 ELSE 0 END",
+                (self._epoch,),
+            )
+            self.conn.execute(
+                "UPDATE trades SET learning_eligible ="
+                " CASE WHEN opened_at >= ? AND closed_at >= ? THEN 1 ELSE 0 END",
+                (self._epoch, self._epoch),
+            )
+            self.conn.commit()
 
     def _migrate(self) -> None:
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(trades)").fetchall()}
@@ -297,7 +298,19 @@ class Store:
             self.conn.execute("DELETE FROM funnel")
             self.conn.execute("DELETE FROM rejected_signals")
             self.conn.execute("DELETE FROM meta WHERE key='funnel_lifetime'")
-            self.conn.execute("UPDATE positions SET learning_eligible = 0")
+            # Do the flag updates atomically under the same lock as the epoch:
+            # a position opened at/after the new epoch stays eligible, anything
+            # already open is pre-epoch. Trades older than the epoch stay audit.
+            self.conn.execute(
+                "UPDATE positions SET learning_eligible ="
+                " CASE WHEN opened_at >= ? THEN 1 ELSE 0 END",
+                (at,),
+            )
+            self.conn.execute(
+                "UPDATE trades SET learning_eligible ="
+                " CASE WHEN opened_at >= ? AND closed_at >= ? THEN 1 ELSE 0 END",
+                (at, at),
+            )
             self.conn.execute(
                 "INSERT INTO meta (key, value) VALUES ('learning_epoch', ?)"
                 " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -305,7 +318,6 @@ class Store:
             )
             self.conn.commit()
             self._epoch = at
-        self._backfill_learning_eligibility()
         log.warning("learning epoch reset to %s (%d audit trades kept, %d open positions marked pre-epoch)",
                     at, trades, positions)
         return {"epoch": at, "trades_retained": trades,

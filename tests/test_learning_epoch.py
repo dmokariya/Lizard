@@ -106,6 +106,22 @@ class LearningEpochStoreTests(unittest.TestCase):
         self.assertEqual(self.store.count_trades(), 1)  # still in audit
         self.assertEqual(self.store.realized_pnl(), 42.0)  # wallet truth unchanged
 
+    def test_reset_keeps_position_opened_after_epoch_eligible(self):
+        now = datetime.now(timezone.utc)
+        p = position(client_id="post-1")
+        p.opened_at = now.isoformat()
+        self.store.save_position(p)
+        self.store.reset_learning(epoch=(now - timedelta(hours=1)).isoformat())
+        self.assertEqual(self.store.load_positions()[0]["learning_eligible"], 1)
+
+    def test_reset_marks_position_opened_before_epoch_ineligible(self):
+        now = datetime.now(timezone.utc)
+        self.store.save_position(position(client_id="pre-1"))  # opened 2024
+        self.store.conn.execute("UPDATE positions SET learning_eligible = 1")
+        self.store.conn.commit()
+        self.store.reset_learning(epoch=now.isoformat())
+        self.assertEqual(self.store.load_positions()[0]["learning_eligible"], 0)
+
     def test_backfill_marks_pre_epoch_positions_on_reopen(self):
         self.store.save_position(position(client_id="pre-1"))
         self.store.reset_learning()

@@ -281,8 +281,20 @@ class Engine:
         info = self.store.reset_learning()
         # Mirror the DB mark in memory so the exact set of positions open at the
         # reset is excluded from the new run even before the next journal sync.
-        for pos in self.broker.positions.values():
-            pos.learning_eligible = False
+        # Iterate a snapshot and compare opened_at (not a blanket mark) so a
+        # position opened concurrently just after the reset stays eligible.
+        try:
+            epoch_dt = datetime.fromisoformat(info["epoch"])
+        except (ValueError, TypeError):
+            epoch_dt = None
+        for pos in list(self.broker.positions.values()):
+            try:
+                opened_dt = datetime.fromisoformat(pos.opened_at)
+            except (ValueError, TypeError):
+                pos.learning_eligible = False
+                continue
+            if epoch_dt is None or opened_dt < epoch_dt:
+                pos.learning_eligible = False
         self._backtest_latest = None
         self._tuning = {}
         self._funnel = funnel.empty()
