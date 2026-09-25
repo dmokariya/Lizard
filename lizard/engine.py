@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import logging
 import random
@@ -12,6 +13,7 @@ from .delta_client import DeltaClient
 from .delta_desk import DeltaDesk
 from .feed import DeltaFeed
 from .exits import excursions, scan_bars
+from . import funnel
 from .learning import apply_backtest_prior, plan, tuned_exits
 from .lifecycle import (
     ACKNOWLEDGED,
@@ -76,8 +78,55 @@ class Engine:
         self._backtest_running: bool = False
         self._last_book_archive: float = 0.0
         self._peak_equity: float = 0.0
+        self._funnel: dict[str, int] = funnel.empty()
+        self._funnel_lifetime: dict[str, int] = self._load_funnel_lifetime()
         self.recover_state()
         self._peak_equity = self._load_peak_equity()
+
+    def _load_funnel_lifetime(self) -> dict[str, int]:
+        import json
+        raw = self.store.get_meta("funnel_lifetime")
+        counts = funnel.empty()
+        if raw:
+            try:
+                stored = json.loads(raw)
+                for k in funnel.KEYS:
+                    counts[k] = int(stored.get(k, 0) or 0)
+            except (TypeError, ValueError):
+                pass
+        return counts
+
+    def _bump(self, key: str, n: int = 1) -> None:
+        funnel.bump(self._funnel, key, n)
+
+    def _finish_funnel(self) -> None:
+        import json
+        pending = sum(1 for p in self.broker.positions.values()
+                      if not is_live(p.state) and p.state != REJECTED)
+        self._funnel["unknown_pending"] = pending
+        funnel.merge(self._funnel_lifetime, self._funnel)
+        self.store.set_meta("funnel_lifetime", json.dumps(self._funnel_lifetime))
+        try:
+            self.store.record_funnel(self._funnel, limit=self.s.funnel_history_limit)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("funnel record failed: %s", exc)
+
+    def _record_rejection(self, reason: str, name: str | None, sig, detail: str = "",
+                          qty: int = 0, notional: float = 0.0) -> None:
+        if sig is None:
+            return
+        try:
+            self.store.record_rejection(
+                strategy=name or getattr(sig, "strategy", ""),
+                symbol=getattr(sig, "symbol", ""), side=getattr(sig, "side", ""),
+                entry_ref=float(getattr(sig, "entry_price", 0.0) or 0.0),
+                stop_price=float(getattr(sig, "stop_price", 0.0) or 0.0),
+                target_price=float(getattr(sig, "target_price", 0.0) or 0.0),
+                qty=int(qty), notional=float(notional), reason=reason, detail=detail,
+                regime=self._regime, limit=self.s.rejection_log_limit,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("rejection record failed: %s", exc)
 
     def _make_broker(self, settings: Settings):
         if settings.live_trading:
@@ -114,6 +163,7 @@ class Engine:
             exit_price=row["exit_price"], exit_fee=row["exit_fee"],
             exit_reason=row["exit_reason"], pnl=row["pnl"], closed_at=row["closed_at"],
             updated_at=row["updated_at"] or "",
+            kind=row["kind"] or "EDGE", execution_model=row["execution_model"],
         )
 
     def recover_state(self) -> None:
@@ -163,11 +213,16 @@ class Engine:
             specs = self.market.product_specs()
             bars = self.market.history_candles(symbols, self.s.backtest_resolution, self.s.backtest_days)
             funding_by_sym = self.market.funding_history_deep(symbols, self.s.backtest_days)
-            result = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym)
-            # Maker fills earn the spread with no adverse selection, so always
-            # produce the taker book alongside it — the honest cost picture.
+            # The maker book is theoretical (fill probability is a prior, not a
+            # certainty); always produce the conservative taker book beside it.
+            result = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
+                                  fill_mode="maker")
             taker = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
                                  fill_mode="taker")
+            result["execution_model"] = "maker_sim"
+            result["theoretical"] = True
+            taker["execution_model"] = "taker_sim"
+            taker["theoretical"] = True
             result["taker"] = taker["strategies"]
             result["cost_compare"] = {
                 "maker_net": round(sum(s["net_pnl"] for s in result["strategies"].values()), 2),
@@ -287,12 +342,35 @@ class Engine:
             return True
         return self._regime in cls.regimes
 
-    def _best_signal(self, cls, name: str, sym: str, bars_by_tf: dict, ticker: dict | None,
-                     funding: dict[str, list[float]] | None = None):
+    def _passes_cost(self, sig, ticker: dict | None) -> bool:
+        """The cost/width gate, applied early so a too-tight short-timeframe
+        signal falls through to a longer timeframe instead of blocking the
+        symbol outright."""
+        ref = self._mid(ticker, sig.entry_price)
+        dist = abs(sig.entry_price - sig.stop_price)
+        if ref <= 0 or dist <= 0:
+            return False
+        if self.s.min_risk_cost_mult <= 0:
+            return True
+        return dist / ref >= self.s.min_risk_cost_mult * self._round_trip_cost_frac()
+
+    def _evaluate(self, cls, name: str, sym: str, bars_by_tf: dict, ticker: dict | None,
+                  funding: dict[str, list[float]] | None = None,
+                  count: bool = True, apply_cost: bool = True) -> tuple[object | None, str]:
+        """Generate a signal and say exactly why not, for the funnel. Returns
+        (signal|None, reason) where reason is '' on success or one of the
+        funnel rejection keys.
+
+        With `apply_cost`, a signal whose stop is too tight to clear round-trip
+        cost is skipped and the next timeframe is tried; if every timeframe is
+        too tight the first is returned so `_open` records the cost rejection."""
+        if count:
+            self._bump("strategy_evaluations")
         if not self._regime_allows(cls):
-            return None
+            return None, "regime_rejected"
         context = self._context(cls, sym, ticker, funding or {})
         tuned = self._tuned_settings(name)
+        first = None
         for tf in self.s.timeframes:
             bars = bars_by_tf.get(tf, {}).get(sym)
             if not bars:
@@ -302,9 +380,23 @@ class Engine:
             except Exception as exc:  # noqa: BLE001
                 log.debug("%s %s generate failed: %s", name, sym, exc)
                 continue
-            if signals:
-                return signals[0]
-        return None
+            if not signals:
+                continue
+            if count:
+                self._bump("signals")
+            sig = signals[0]
+            if first is None:
+                first = sig
+            if not apply_cost or self._passes_cost(sig, ticker):
+                return sig, ""
+        if first is not None:
+            return first, ""
+        return None, "no_signal"
+
+    def _best_signal(self, cls, name: str, sym: str, bars_by_tf: dict, ticker: dict | None,
+                     funding: dict[str, list[float]] | None = None):
+        return self._evaluate(cls, name, sym, bars_by_tf, ticker, funding,
+                              count=False, apply_cost=False)[0]
 
     def _explore_signal(self, name: str, sym: str, bars_by_tf: dict, ticker: dict | None,
                         funding: dict[str, list[float]] | None = None):
@@ -394,10 +486,17 @@ class Engine:
 
     def run_pass(self) -> None:
         s = self.s
-        universe = self.market.refresh_universe()
+        self._funnel = funnel.empty()
+        self.market.refresh_universe()
         symbols = self.market.symbols()
+        stats = getattr(self.market, "last_universe_stats", {}) or {}
+        self._funnel["universe_raw"] = int(stats.get("raw", 0) or 0)
+        self._funnel["universe_operational"] = int(stats.get("operational", 0) or 0)
+        self._funnel["universe_above_turnover"] = int(stats.get("above_turnover", 0) or 0)
+        self._funnel["universe"] = len(symbols)
         if not symbols:
             log.warning("empty universe")
+            self._finish_funnel()
             return
         specs = self.market.product_specs()
         tickers = self.market.tickers_map(symbols)
@@ -414,6 +513,8 @@ class Engine:
         bars_by_tf: dict[str, dict[str, list[dict]]] = {}
         for tf in s.timeframes:
             bars_by_tf[tf] = self.market.candles(symbols, tf, s.bar_limit)
+        tf0 = s.timeframes[0]
+        self._funnel["valid_data"] = sum(1 for sym in symbols if bars_by_tf.get(tf0, {}).get(sym))
         self._regime, self._regime_confidence = self._detect_regime(bars_by_tf)
         regime_stats = self.store.regime_stats()
         self._regime_stats = regime_stats
@@ -425,11 +526,12 @@ class Engine:
             # Every strategy is allowed to take trades. Learning state only scales
             # risk (`weight`); the one hard gate is the null-prior bench for
             # strategies whose backtest expectancy is reliably worse than random
-            # entries with the same exits. To stop the most
-            # trigger-happy strategy from monopolising the shared book we cap each
-            # strategy's open positions and, when several signal on the same
-            # symbol, hand it to the least-represented one (fewest opens, then
-            # fewest lifetime trades) instead of a random first-wins race.
+            # entries with the same exits. To stop the most trigger-happy
+            # strategy from monopolising the shared book we cap each strategy's
+            # open positions and, when several signal on the same symbol, hand it
+            # to the least-represented one. One position per symbol is a
+            # deliberate constraint (the broker keys positions by symbol), so
+            # conflicts are counted and recorded as missed opportunities.
             strategy_names = [n for n in STRATEGIES
                               if not STRATEGIES[n].baseline and n not in self.s.bench_strategies]
             aggregate_stats = self.store.strategy_stats()
@@ -451,32 +553,54 @@ class Engine:
             random.shuffle(syms)
             for sym in syms:
                 if len(open_positions) >= s.max_open_positions:
+                    self._bump("capacity_rejected")
                     break
                 if sym in open_positions:
-                    continue
+                    if not is_live(open_positions[sym].state):
+                        self._bump("duplicate_rejected")
+                        continue
+                held = sym in open_positions
                 cv = specs.get(sym, {}).get("contract_value", 1.0)
                 ticker = tickers.get(sym)
-                candidates: list[tuple[str, object]] = []
+                candidates: list[tuple[str, object, str]] = []
                 for name in strategy_names:
                     if per_strategy[name] >= s.max_per_strategy:
+                        self._bump("capacity_rejected")
                         continue
                     if open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
+                        self._bump("capacity_rejected")
                         continue
                     if self._cooling(name, sym):
+                        sig, _ = self._evaluate(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding)
+                        if sig is not None:
+                            self._bump("cooldown_rejected")
+                            self._record_rejection("cooldown_rejected", name, sig)
                         self._skips["cooldown"] += 1
                         continue
-                    sig = self._best_signal(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding)
+                    sig, reason = self._evaluate(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding)
                     if sig is None:
+                        self._bump(reason)
                         continue
+                    kind = "LEARNING" if allocations[name]["state"] == "learning" else "EDGE"
                     if allocations[name]["state"] == "learning" and random.random() < s.explore_epsilon:
                         esig = self._explore_signal(name, sym, bars_by_tf, ticker, funding)
                         if esig is not None:
-                            sig = esig
-                    candidates.append((name, sig))
+                            candidates.append((name, esig, "EXPLORATION"))
+                            continue
+                    candidates.append((name, sig, kind))
                 if not candidates:
                     continue
-                name, sig = min(candidates, key=lambda c: (open_by_strategy.get(c[0], 0), lifetime.get(c[0], 0)))
-                if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"], regime=self._regime):
+                if held:
+                    # Deliberate one-position-per-symbol: record what we missed.
+                    for name, sig, _kind in candidates[:5]:
+                        self._bump("symbol_conflict")
+                        self._record_rejection("symbol_conflict", name, sig,
+                                               detail="symbol already held")
+                    self._bump("symbol_conflict", max(0, len(candidates) - 5))
+                    continue
+                name, sig, kind = min(candidates, key=lambda c: (open_by_strategy.get(c[0], 0), lifetime.get(c[0], 0)))
+                if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"],
+                              regime=self._regime, kind=kind):
                     per_strategy[name] += 1
                     open_by_strategy[name] = open_by_strategy.get(name, 0) + 1
                     lifetime[name] = lifetime.get(name, 0) + 1
@@ -486,30 +610,38 @@ class Engine:
             for name in strategy_names:
                 cls = STRATEGIES[name]
                 gen = getattr(cls, "generate_universe", None)
-                if gen is None or not self._regime_allows(cls):
+                if gen is None:
                     continue
-                if per_strategy.get(name, 0) >= s.max_per_strategy:
+                if not self._regime_allows(cls):
+                    self._bump("regime_rejected")
                     continue
-                if open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
+                if per_strategy.get(name, 0) >= s.max_per_strategy or \
+                        open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
+                    self._bump("capacity_rejected")
                     continue
                 try:
                     universe_sigs = gen(cls(), symbols, bars_by_tf, self._tuned_settings(name), context=None)
                 except Exception as exc:  # noqa: BLE001
                     log.debug("%s universe generate failed: %s", name, exc)
                     continue
+                self._bump("strategy_evaluations")
+                self._bump("signals", len(universe_sigs))
                 for sig in universe_sigs:
-                    if len(open_positions) >= s.max_open_positions:
-                        break
-                    if per_strategy.get(name, 0) >= s.max_per_strategy:
-                        break
-                    if open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
+                    if len(open_positions) >= s.max_open_positions or \
+                            per_strategy.get(name, 0) >= s.max_per_strategy or \
+                            open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
+                        self._bump("capacity_rejected")
                         break
                     sym = sig.symbol
                     if sym in open_positions:
+                        self._bump("symbol_conflict")
+                        self._record_rejection("symbol_conflict", name, sig,
+                                               detail="symbol already held")
                         continue
                     cv = specs.get(sym, {}).get("contract_value", 1.0)
                     ticker = tickers.get(sym)
-                    if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"], regime=self._regime):
+                    if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"],
+                                  regime=self._regime, kind="EDGE"):
                         per_strategy[name] = per_strategy.get(name, 0) + 1
                         open_by_strategy[name] = open_by_strategy.get(name, 0) + 1
                         lifetime[name] = lifetime.get(name, 0) + 1
@@ -520,6 +652,7 @@ class Engine:
         self.reconcile()
         self._check_drawdown()
         self.refresh_desk()
+        self._finish_funnel()
         self.last_pass_at = datetime.now(timezone.utc)
 
     def refresh_desk(self) -> None:
@@ -543,9 +676,14 @@ class Engine:
                 continue
             if stored.get(pos.client_id) != pos.state:
                 self._journal(pos, "adapter sync")
+                if pos.state == OPEN:
+                    self._bump("filled")
+                elif pos.state == REJECTED:
+                    self._bump("rejected")
 
     def _archive_closed(self, pos, fill) -> None:
         """Record a verified close exactly once and drop it from the live book."""
+        self._bump("closed")
         self.store.record_trade(fill, regime=pos.regime)
         if pos.venue == "paper":
             self.store.log_event(pos.client_id, EXIT_SUBMITTED, fill.reason)
@@ -630,27 +768,46 @@ class Engine:
         return self.desk.write(key, path_params=path_params, query=query, body=body)
 
     def _open(self, sym: str, name: str, sig, ticker: dict | None, cv: float,
-              weight: float, regime: str | None = None) -> bool:
+              weight: float, regime: str | None = None, kind: str = "EDGE") -> bool:
         s = self.s
         exposed = getattr(self.broker, "exposed_symbols", None)
         if exposed is not None and sym in exposed():
-            self._skips["risk"] = self._skips.get("risk", 0) + 1
+            self._bump("symbol_conflict")
+            self._record_rejection("symbol_conflict", name, sig, detail="external exchange position")
+            return False
+        if kind == "EXPLORATION" and self.s.live_trading and not self.s.exploration_live_enabled:
+            # Random exploration never receives meaningful live capital by default.
+            self._bump("exploration_rejected")
+            self._record_rejection("exploration_rejected", name, sig)
             return False
         ref = self._mid(ticker, sig.entry_price)
         if ref <= 0:
+            self._bump("cost_rejected")
+            self._record_rejection("cost_rejected", name, sig, detail="no reference price")
             return False
         dist = abs(sig.entry_price - sig.stop_price)
         if dist <= 0:
+            self._bump("cost_rejected")
+            self._record_rejection("cost_rejected", name, sig, detail="zero stop distance")
             return False
         if name != "RandomScout" and self.s.min_risk_cost_mult > 0 and \
                 dist / ref < self.s.min_risk_cost_mult * self._round_trip_cost_frac():
             self._skips["width"] += 1
+            self._bump("cost_rejected")
+            self._record_rejection("cost_rejected", name, sig,
+                                   detail=f"stop {dist / ref * 100:.2f}% below "
+                                          f"{self.s.min_risk_cost_mult}x round-trip cost")
             return False
         stop = ref - dist if sig.side == "long" else ref + dist
         target = ref + s.reward_risk * dist if sig.side == "long" else ref - s.reward_risk * dist
+        # Exploration is always sized at the small exploration weight.
+        if kind == "EXPLORATION":
+            weight = min(weight, s.explore_weight)
         risk_pct = min(max(s.risk_pct * weight, s.risk_pct * 0.05), s.risk_cap_pct)
         qty = self.broker.size_contracts(ref, stop, cv, risk_pct)
         if qty <= 0:
+            self._bump("capacity_rejected")
+            self._record_rejection("capacity_rejected", name, sig, detail="no notional room")
             return False
         # Catastrophic exposure gate, shared by paper and live, applied against
         # the current book and mandatory even if strategy sizing was sane.
@@ -658,8 +815,14 @@ class Engine:
                                  self.broker.positions, self.broker.equity, s)
         if not ok:
             self._skips["risk"] = self._skips.get("risk", 0) + 1
-            log.debug("risk skip %s %s: %s", name, sym, why)
+            capacity = any(t in why for t in ("notional cap", "leverage", "max open", "exposure"))
+            key = "capacity_rejected" if capacity else "risk_rejected"
+            self._bump(key)
+            self._record_rejection(key, name, sig, detail=why,
+                                   qty=qty, notional=qty * cv * ref)
+            log.debug("%s skip %s %s: %s", key, name, sym, why)
             return False
+        self._bump("eligible")
         half_spread = self._half_spread(ticker, ref)
         funding_rate = float((ticker or {}).get("funding_rate", 0.0) or 0.0)
         client_id = new_client_id(s.order_prefix)
@@ -672,20 +835,23 @@ class Engine:
             notional=qty * cv * ref, entry_fee=0.0, opened_at=now, reason=sig.reason,
             half_spread=half_spread, funding_rate=funding_rate, entry_ref=ref,
             regime=regime or "neutral", client_id=client_id, state=INTENT,
-            venue=self.broker.venue, updated_at=now,
+            venue=self.broker.venue, updated_at=now, kind=kind,
         )
         self.store.save_position(intent)
-        self.store.log_event(client_id, INTENT, f"{name} {sig.side} {sym} qty={qty}")
+        self.store.log_event(client_id, INTENT, f"{name} {sig.side} {sym} qty={qty} {kind}")
+        self._bump("intents")
         pos = self.broker.open(
             sym, name, sig.side, qty, ref, stop, target, cv, sig.reason,
             half_spread=half_spread, funding_rate=funding_rate,
-            client_id=client_id, regime=regime or "neutral",
+            client_id=client_id, regime=regime or "neutral", kind=kind,
         )
         if pos is None:
+            self._bump("rejected")
             self.store.log_event(client_id, REJECTED, "adapter returned no position")
             self.store.delete_position(client_id)
             return False
         if pos.state == REJECTED:
+            self._bump("rejected")
             self._journal(pos, "rejected")
             self.store.delete_position(client_id)
             self.broker.positions.pop(sym, None)
@@ -695,10 +861,18 @@ class Engine:
             # journal tells the same explicit story for both venues.
             for st in (SUBMITTED, ACKNOWLEDGED, FILLED):
                 self.store.log_event(client_id, st, "paper fill")
+            self._bump("submitted")
+            self._bump("acknowledged")
+            self._bump("filled")
+        elif pos.state == ACKNOWLEDGED:
+            self._bump("submitted")
+            self._bump("acknowledged")
+        elif pos.state == SUBMITTED:
+            self._bump("submitted")
         self._journal(pos, "submitted")
         log.info(
-            "OPEN %s %s %s qty=%d @ %.4f stop=%.4f tp=%.4f [%s]",
-            name, sig.side, sym, qty, pos.entry_price, stop, target, sig.reason,
+            "OPEN %s %s %s qty=%d @ %.4f stop=%.4f tp=%.4f [%s] kind=%s",
+            name, sig.side, sym, qty, pos.entry_price, stop, target, sig.reason, kind,
         )
         return True
 
@@ -725,11 +899,14 @@ class Engine:
             if scout_open >= want:
                 break
             ticker = tickers.get(sym)
+            self._bump("strategy_evaluations")
             sig = self._best_signal(scout, "RandomScout", sym, bars_by_tf, ticker)
             if sig is None:
                 continue
+            self._bump("signals")
             cv = specs.get(sym, {}).get("contract_value", 1.0)
-            if self._open(sym, "RandomScout", sig, ticker, cv, weight, regime=self._regime):
+            if self._open(sym, "RandomScout", sig, ticker, cv, weight,
+                          regime=self._regime, kind="EXPLORATION"):
                 scout_open += 1
 
     def _scan_bars(self, pos, bars: list[dict], opened_ts: float):
@@ -859,6 +1036,7 @@ class Engine:
                 "avg_mae": round(st.get("avg_mae", 0.0), 2),
                 "avg_return_pct": round(st.get("avg_return_pct", 0.0), 3),
                 "avg_notional": round(st.get("avg_notional", 0.0), 2),
+                "worst_trade": round(st.get("worst_trade", 0.0), 2),
                 "avg_capture": round(st.get("avg_capture", 0.0), 3),
                 "win_rate": round(st.get("win_rate", 0.0), 3),
                 "expectancy": round(st.get("expectancy", 0.0), 2),
@@ -924,6 +1102,121 @@ class Engine:
                        "with the same exits (see Backtest tab → sweep)"})
         return q
 
+    def health(self) -> dict:
+        """Single operational health payload for the dashboard and any external
+        supervisor. Exposes real state (not a synthetic status)."""
+        now = datetime.now(timezone.utc)
+        db = self.store.db_health()
+        equity = self.broker.equity + self._unrealized()
+        base = self.s.starting_equity if not self.s.live_trading else (
+            self._peak_equity or equity)
+        breached, breach_reason = drawdown_breach(equity, self._peak_equity, base, self.s)
+        pending = sum(1 for p in self.broker.positions.values()
+                      if not is_live(p.state) and p.state != REJECTED)
+        unknown = sum(1 for p in self.broker.positions.values() if p.state == UNKNOWN)
+        data_age = (now - self.last_pass_at).total_seconds() if self.last_pass_at else None
+        return {
+            "venue": "LIVE" if self.s.live_trading else "PAPER",
+            "trading": self.trading_enabled,
+            "live_trading": bool(self.s.live_trading),
+            "ok": bool(db["ok"]) and not breached,
+            "db": db,
+            "feed": self.feed.summary(),
+            "delta": self.desk.summary(),
+            "universe": len(self.market.symbols()),
+            "last_pass_at": self.last_pass_at.isoformat() if self.last_pass_at else None,
+            "data_age_seconds": data_age,
+            "last_reconcile_at": self._reconcile_status.get("at"),
+            "reconcile_ok": self._reconcile_status.get("ok"),
+            "broker_last_error": getattr(self.broker, "last_error", None),
+            "open_positions": sum(1 for p in self.broker.positions.values() if is_live(p.state)),
+            "pending_orders": pending,
+            "unknown_orders": unknown,
+            "equity": round(self.broker.equity, 2),
+            "total_equity": round(equity, 2),
+            "peak_equity": round(self._peak_equity, 2),
+            "drawdown_headroom": round(equity - self._peak_equity *
+                                       (1.0 - self.s.max_drawdown_from_peak_pct), 2),
+            "catastrophic_breach": breached,
+            "catastrophic_reason": breach_reason,
+        }
+
+    def maker_evidence(self, max_snapshots: int = 2000) -> dict:
+        """Measured maker-fill / adverse-selection evidence from the top-of-book
+        archive plus candles. Descriptive, bounded, no fabricated precision."""
+        snaps = self.store.book_snapshots(limit=max_snapshots)
+        if not snaps:
+            return {"ok": False, "error": "no book archive yet", "symbols": {}}
+        by_sym: dict[str, list[dict]] = {}
+        for s in snaps:
+            if (s.get("best_bid") or 0) > 0 and (s.get("best_ask") or 0) > 0:
+                by_sym.setdefault(s["symbol"], []).append(s)
+        if not by_sym:
+            return {"ok": False, "error": "no valid quotes archived", "symbols": {}}
+        def _epoch(iso: str) -> float:
+            try:
+                return datetime.fromisoformat(iso).timestamp()
+            except (TypeError, ValueError):
+                return 0.0
+        times = [_epoch(s["at"]) for group in by_sym.values() for s in group]
+        start = int(min(times)) - 60
+        end = int(datetime.now(timezone.utc).timestamp()) + 60
+        try:
+            bars_by_sym = self.market.candles_since(list(by_sym), self.s.exit_resolution, start, end)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"candles unavailable: {exc}", "symbols": {}}
+
+        out: dict[str, dict] = {}
+        agg_buy = agg_sell = 0
+        agg_n = 0
+        adverse_vals: list[float] = []
+        for sym, group in by_sym.items():
+            bars = bars_by_sym.get(sym) or []
+            if not bars:
+                continue
+            times_b = [float(b.get("time", 0)) for b in bars]
+            buy_fill = sell_fill = n = 0
+            for s in group[:400]:
+                t = _epoch(s["at"])
+                if t <= 0:
+                    continue
+                j = bisect.bisect_right(times_b, t)
+                if j >= len(bars):
+                    continue
+                # look ahead up to 3 bars (exit resolution)
+                window = bars[j:j + 3]
+                bid, ask = s["best_bid"], s["best_ask"]
+                n += 1
+                lows = [float(b["low"]) for b in window]
+                highs = [float(b["high"]) for b in window]
+                if lows and min(lows) <= bid:
+                    buy_fill += 1
+                    adverse_vals.append((bid - min(lows)) / bid * 10_000.0)
+                if highs and max(highs) >= ask:
+                    sell_fill += 1
+                    adverse_vals.append((max(highs) - ask) / ask * 10_000.0)
+            if n:
+                out[sym] = {
+                    "snapshots": n,
+                    "buy_fill_prob": round(buy_fill / n, 3),
+                    "sell_fill_prob": round(sell_fill / n, 3),
+                }
+                agg_buy += buy_fill
+                agg_sell += sell_fill
+                agg_n += n
+        adverse_bps = round(sum(adverse_vals) / len(adverse_vals), 2) if adverse_vals else 0.0
+        return {
+            "ok": True,
+            "resolution": self.s.exit_resolution,
+            "snapshots": agg_n,
+            "buy_fill_prob": round(agg_buy / agg_n, 3) if agg_n else 0.0,
+            "sell_fill_prob": round(agg_sell / agg_n, 3) if agg_n else 0.0,
+            "adverse_selection_bps": adverse_bps,
+            "symbols": out,
+            "note": "Measured from archived quotes + candles; descriptive only. "
+                    "Paper maker fills use the configured conservative prior.",
+        }
+
     def snapshot(self) -> dict:
         strategies = self.strategy_view()
 
@@ -943,6 +1236,7 @@ class Engine:
                 "notional": round(p.notional, 2), "upl": round(upl, 2),
                 "reason": p.reason, "opened_at": p.opened_at,
                 "state": p.state, "venue": p.venue, "client_id": p.client_id,
+                "kind": p.kind, "execution_model": p.execution_model,
                 "exchange_order_id": p.exchange_order_id,
                 "lifecycle": [] if is_live(p.state) else self._lifecycle_trail(p.client_id),
             }
@@ -959,6 +1253,16 @@ class Engine:
 
         return {
             "trading": self.trading_enabled,
+            "venue": "LIVE" if self.s.live_trading else "PAPER",
+            "execution_model": self.s.fill_mode,
+            "maker_fill_prob": self.s.maker_fill_prob,
+            "maker_adverse_selection_bps": self.s.maker_adverse_selection_bps,
+            "exploration_live_enabled": self.s.exploration_live_enabled,
+            "one_position_per_symbol": True,
+            "funnel": dict(self._funnel),
+            "funnel_lifetime": dict(self._funnel_lifetime),
+            "rejection_counts": self.store.rejection_counts(),
+            "health": self.health(),
             "equity": round(self.broker.equity, 2),
             "realized": round(costs["net_pnl"], 2),
             "unrealized": round(unrealized_total, 2),

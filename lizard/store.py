@@ -31,7 +31,9 @@ CREATE TABLE IF NOT EXISTS trades (
     notional REAL NOT NULL DEFAULT 0,
     mfe REAL NOT NULL DEFAULT 0,
     mae REAL NOT NULL DEFAULT 0,
-    return_pct REAL NOT NULL DEFAULT 0
+    return_pct REAL NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'EDGE',
+    execution_model TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy);
 CREATE TABLE IF NOT EXISTS positions (
@@ -64,7 +66,9 @@ CREATE TABLE IF NOT EXISTS positions (
     exit_reason TEXT,
     pnl REAL,
     closed_at TEXT,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'EDGE',
+    execution_model TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_positions_state ON positions(state);
 CREATE TABLE IF NOT EXISTS order_events (
@@ -102,6 +106,28 @@ CREATE TABLE IF NOT EXISTS book_snapshots (
     ask_size REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_book_symbol_at ON book_snapshots(symbol, at);
+CREATE TABLE IF NOT EXISTS funnel (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    counts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rejected_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    strategy TEXT,
+    symbol TEXT,
+    side TEXT,
+    entry_ref REAL NOT NULL DEFAULT 0,
+    stop_price REAL NOT NULL DEFAULT 0,
+    target_price REAL NOT NULL DEFAULT 0,
+    qty INTEGER NOT NULL DEFAULT 0,
+    notional REAL NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL,
+    detail TEXT,
+    regime TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_rejected_reason ON rejected_signals(reason);
+CREATE INDEX IF NOT EXISTS idx_rejected_at ON rejected_signals(at);
 """
 
 # Columns added after the initial schema; existing databases are migrated in
@@ -123,6 +149,19 @@ _COST_COLUMNS: dict[str, str] = {
     # verified=0 and excluded from every aggregate.
     "verified": "INTEGER NOT NULL DEFAULT 1",
     "client_id": "TEXT",
+    # EDGE = strategy signal, LEARNING = unproven strategy, EXPLORATION =
+    # RandomScout / epsilon coin-flip. `execution_model` records whether the
+    # fill was exchange-verified or a labeled paper simulation.
+    "kind": "TEXT NOT NULL DEFAULT 'EDGE'",
+    "execution_model": "TEXT",
+}
+
+# positions columns added after the journal shipped. Keep every column that has
+# ever been added here so older databases migrate in place.
+_POSITION_MIGRATIONS: dict[str, str] = {
+    "exit_client_id": "TEXT",
+    "kind": "TEXT NOT NULL DEFAULT 'EDGE'",
+    "execution_model": "TEXT",
 }
 
 # Order of the durable positions journal columns. Kept explicit so the journal
@@ -133,7 +172,7 @@ _POSITION_FIELDS: tuple[str, ...] = (
     "entry_fee", "half_spread", "funding_rate", "entry_slippage", "opened_at",
     "reason", "regime", "state", "exchange_order_id", "exit_order_id",
     "exit_client_id", "exit_ref", "exit_price", "exit_fee", "exit_reason",
-    "pnl", "closed_at", "updated_at",
+    "pnl", "closed_at", "updated_at", "kind", "execution_model",
 )
 
 _UNVERIFIED_STRATEGIES = {"live", "external", "", None}
@@ -177,6 +216,10 @@ class Store:
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE trades ADD COLUMN {name} {ddl}")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_regime ON trades(regime)")
+        pcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(positions)").fetchall()}
+        for name, ddl in _POSITION_MIGRATIONS.items():
+            if name not in pcols:
+                self.conn.execute(f"ALTER TABLE positions ADD COLUMN {name} {ddl}")
 
     def close(self) -> None:
         with self._lock:
@@ -191,8 +234,8 @@ class Store:
             self.conn.execute(
                 "INSERT INTO trades (strategy, symbol, side, qty, entry_price, exit_price, pnl, reason,"
                 " opened_at, closed_at, regime, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl,"
-                " notional, mfe, mae, return_pct, verified, client_id)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " notional, mfe, mae, return_pct, verified, client_id, kind, execution_model)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     fill.strategy,
                     fill.symbol,
@@ -217,6 +260,8 @@ class Store:
                     getattr(fill, "return_pct", 0.0),
                     1 if verified else 0,
                     getattr(fill, "client_id", None),
+                    getattr(fill, "kind", "EDGE") or "EDGE",
+                    getattr(fill, "execution_model", None),
                 ),
             )
             self.conn.commit()
@@ -414,8 +459,11 @@ class Store:
                        COALESCE(AVG(mae), 0.0) AS avg_mae,
                        COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
                        COALESCE(AVG(notional), 0.0) AS avg_notional,
+                       COALESCE(MIN(pnl), 0.0) AS worst_trade,
                        COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
-                FROM trades WHERE verified = 1 GROUP BY strategy
+                FROM trades WHERE verified = 1
+                  AND (kind != 'EXPLORATION' OR strategy = 'RandomScout')
+                GROUP BY strategy
                 """
             ).fetchall()
         out: dict[str, dict] = {}
@@ -446,6 +494,7 @@ class Store:
                 "avg_mae": r["avg_mae"] or 0.0,
                 "avg_return_pct": r["avg_return_pct"] or 0.0,
                 "avg_notional": r["avg_notional"] or 0.0,
+                "worst_trade": r["worst_trade"] or 0.0,
                 "avg_capture": r["avg_capture"] or 0.0,
             }
         return out
@@ -468,6 +517,7 @@ class Store:
                        COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
                        COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
                 FROM trades WHERE verified = 1 AND regime IS NOT NULL
+                  AND (kind != 'EXPLORATION' OR strategy = 'RandomScout')
                 GROUP BY strategy, regime
                 """
             ).fetchall()
@@ -673,6 +723,8 @@ class Store:
             self.conn.execute("DELETE FROM positions")
             self.conn.execute("DELETE FROM order_events")
             self.conn.execute("DELETE FROM meta")
+            self.conn.execute("DELETE FROM funnel")
+            self.conn.execute("DELETE FROM rejected_signals")
             self.conn.commit()
 
     def wallet_deposit(self, amount: float, note: str = "") -> dict:
@@ -763,3 +815,99 @@ class Store:
                   r.get("bid_size", 0.0), r.get("ask_size", 0.0)) for r in rows],
             )
             self.conn.commit()
+
+    def book_snapshots(self, symbol: str | None = None, limit: int = 1000) -> list[dict]:
+        with self._lock:
+            if symbol:
+                rows = self.conn.execute(
+                    "SELECT * FROM book_snapshots WHERE symbol = ? ORDER BY id DESC LIMIT ?",
+                    (symbol, limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM book_snapshots ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- opportunity funnel + rejected-signal evidence ----
+
+    def record_funnel(self, counts: dict, limit: int = 500) -> None:
+        import json
+
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO funnel (at, counts) VALUES (?,?)",
+                (datetime.now(timezone.utc).isoformat(), json.dumps(counts)),
+            )
+            self.conn.execute(
+                "DELETE FROM funnel WHERE id NOT IN (SELECT id FROM funnel ORDER BY id DESC LIMIT ?)",
+                (limit,),
+            )
+            self.conn.commit()
+
+    def funnel_history(self, limit: int = 50) -> list[dict]:
+        import json
+
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM funnel ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            try:
+                counts = json.loads(r["counts"])
+            except (TypeError, ValueError):
+                counts = {}
+            out.append({"at": r["at"], "counts": counts})
+        return out
+
+    def record_rejection(self, *, strategy: str, symbol: str, side: str, entry_ref: float,
+                         stop_price: float, target_price: float, qty: int = 0,
+                         notional: float = 0.0, reason: str, detail: str = "",
+                         regime: str | None = None, limit: int = 5000) -> None:
+        if reason == "no_signal":
+            return  # too numerous to be useful; counted in the funnel only
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO rejected_signals (at, strategy, symbol, side, entry_ref, stop_price,"
+                " target_price, qty, notional, reason, detail, regime) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (datetime.now(timezone.utc).isoformat(), strategy, symbol, side, entry_ref,
+                 stop_price, target_price, qty, notional, reason, detail, regime),
+            )
+            self.conn.execute(
+                "DELETE FROM rejected_signals WHERE id NOT IN"
+                " (SELECT id FROM rejected_signals ORDER BY id DESC LIMIT ?)",
+                (limit,),
+            )
+            self.conn.commit()
+
+    def rejections(self, limit: int = 200, reason: str | None = None) -> list[dict]:
+        with self._lock:
+            if reason:
+                rows = self.conn.execute(
+                    "SELECT * FROM rejected_signals WHERE reason = ? ORDER BY id DESC LIMIT ?",
+                    (reason, limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM rejected_signals ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def rejection_counts(self) -> dict[str, int]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT reason, COUNT(*) AS n FROM rejected_signals GROUP BY reason ORDER BY n DESC"
+            ).fetchall()
+        return {r["reason"]: r["n"] for r in rows}
+
+    def db_health(self) -> dict:
+        """Cheap SQLite health probe for the dashboard/health endpoint."""
+        try:
+            with self._lock:
+                self.conn.execute("SELECT 1").fetchone()
+                trades = self.conn.execute("SELECT COUNT(*) AS n FROM trades").fetchone()["n"]
+                positions = self.conn.execute("SELECT COUNT(*) AS n FROM positions").fetchone()["n"]
+            return {"ok": True, "trades": trades, "open_positions": positions, "error": None}
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "trades": 0, "open_positions": 0, "error": str(exc)}

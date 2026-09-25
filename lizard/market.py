@@ -26,6 +26,7 @@ class Market:
         self.settings = settings
         self._universe: list[dict] = []
         self._universe_at: datetime | None = None
+        self.last_universe_stats: dict = {}
         self._funding: dict[str, list[float]] = {}
         self._funding_at: float = 0.0
 
@@ -40,12 +41,10 @@ class Market:
             return self._universe
 
         tickers = self.client.tickers()
+        perps = [t for t in tickers if t.get("contract_type") in self.settings.contract_types]
+        operational = [t for t in perps if t.get("product_trading_status") == "operational"]
         rows: list[dict] = []
-        for t in tickers:
-            if t.get("contract_type") not in self.settings.contract_types:
-                continue
-            if t.get("product_trading_status") != "operational":
-                continue
+        for t in operational:
             symbol = t.get("symbol") or ""
             turnover = _f(t.get("turnover_usd"))
             if turnover < self.settings.min_turnover_usd:
@@ -63,7 +62,15 @@ class Market:
         rows.sort(key=lambda r: r["turnover_usd"], reverse=True)
         self._universe = rows[: self.settings.universe_size]
         self._universe_at = now
-        log.info("universe refreshed: %d symbols", len(self._universe))
+        self.last_universe_stats = {
+            "raw": len(tickers), "perpetual": len(perps), "operational": len(operational),
+            "above_turnover": len(rows), "selected": len(self._universe),
+            "min_turnover_usd": self.settings.min_turnover_usd,
+            "cap": self.settings.universe_size,
+        }
+        log.info("universe refreshed: %d symbols (%d/%d operational above $%.0fk)",
+                 len(self._universe), len(rows), len(operational),
+                 self.settings.min_turnover_usd / 1000.0)
         return self._universe
 
     def symbols(self) -> list[str]:

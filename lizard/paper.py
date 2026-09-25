@@ -45,6 +45,9 @@ class Position:
     pnl: float | None = None
     closed_at: str | None = None
     updated_at: str = ""
+    # EDGE / LEARNING / EXPLORATION and whether the fill is simulated or real.
+    kind: str = "EDGE"
+    execution_model: str | None = None
 
 
 @dataclass
@@ -73,6 +76,8 @@ class Fill:
     mae: float = 0.0
     return_pct: float = 0.0
     client_id: str = ""
+    kind: str = "EDGE"
+    execution_model: str = "paper_sim"
 
     @property
     def fees(self) -> float:
@@ -132,6 +137,7 @@ class PaperBroker:
         funding_rate: float = 0.0,
         client_id: str | None = None,
         regime: str | None = None,
+        kind: str = "EDGE",
     ) -> Position:
         slip = self.slippage(entry_price)
         adverse = slip + half_spread
@@ -167,6 +173,8 @@ class PaperBroker:
             state=OPEN,
             venue="paper",
             updated_at=now,
+            kind=kind,
+            execution_model="maker_sim" if maker else "taker_sim",
         )
         self.positions[symbol] = pos
         self.equity -= fee
@@ -209,8 +217,13 @@ class PaperBroker:
         # (a credit) rather than paid.
         gross = (exit_ref - pos.entry_ref) * direction * contracts
         if maker:
-            slippage_cost = 0.0
-            spread_cost = -(pos.half_spread + pos.half_spread) * contracts
+            # Theoretical maker model: a posted quote is NOT assumed to fill.
+            # The spread credit is scaled by `maker_fill_prob` (an explicit
+            # prior, replaceable with measured crossing evidence) and an
+            # adverse-selection cost is charged per side.
+            prob = min(max(self.s.maker_fill_prob, 0.0), 1.0)
+            spread_cost = -prob * (pos.half_spread + pos.half_spread) * contracts
+            slippage_cost = 2.0 * (self.s.maker_adverse_selection_bps / 10_000.0) * exit_ref * contracts
         else:
             slippage_cost = (pos.entry_slippage + exit_slip) * contracts
             spread_cost = (pos.half_spread + pos.half_spread) * contracts
@@ -257,6 +270,8 @@ class PaperBroker:
             notional=pos.notional,
             return_pct=return_pct,
             client_id=pos.client_id,
+            kind=pos.kind,
+            execution_model="maker_sim" if maker else "taker_sim",
         )
 
     def total_notional(self) -> float:

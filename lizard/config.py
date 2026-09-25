@@ -46,8 +46,15 @@ class Settings:
     maker_fee: float = 0.0002
     # "maker" posts passive orders at the near quote (earns the spread, lower
     # fee, no market-impact slippage); "taker" crosses the spread. The maker
-    # model does not yet simulate fill-risk / adverse selection.
+    # model is THEORETICAL: it does not assume every posted quote fills. The
+    # expected spread credit is scaled by `maker_fill_prob` and reduced by
+    # `maker_adverse_selection_bps` per side. Those are conservative PRIORS, not
+    # measurements — measured crossing/adverse-selection evidence from the book
+    # archive is exposed separately (see Engine.maker_evidence) so they can be
+    # replaced with data later. Taker remains the conservative comparison.
     fill_mode: str = "maker"
+    maker_fill_prob: float = 0.5      # fraction of posted quotes assumed to fill
+    maker_adverse_selection_bps: float = 1.0  # modeled adverse selection per side
     slippage_bps: float = 3.0       # market-impact slippage per side (taker only)
     spread_bps: float = 5.0         # fallback half-spread per side when no book quote
     funding_interval_hours: float = 8.0
@@ -117,8 +124,12 @@ class Settings:
     learning_weight: float = 0.25   # unproven strategies trade at this weight while sampling
     # Epsilon-greedy exploration: while a (strategy, regime) pair is still
     # learning, this fraction of its entries are random coin-flip trades so it
-    # samples the market before committing to its own signal.
+    # samples the market before committing to its own signal. Exploration is
+    # tagged EXPLORATION, sized at `explore_weight`, isolated from the owning
+    # strategy's performance, and disabled on live capital unless explicitly
+    # enabled.
     explore_epsilon: float = 0.2
+    exploration_live_enabled: bool = False
     # Null-prior bench: strategies whose backtest expectancy is reliably worse
     # than random coin-flip entries with the same exits/sizing/regime gates
     # (5-seed random-entry null, see .sweep_cache/sweep_results.json). They take
@@ -170,6 +181,10 @@ class Settings:
     backtest_resolution: str = "15m"  # override to "4h"/"1d" for longer-horizon replays
     # Archive top-of-book snapshots for future microstructure backtests.
     book_archive_seconds: int = 300
+    # Opportunity funnel / rejected-signal evidence: bounded history so the
+    # database stays lightweight while still answering "why no trade?".
+    funnel_history_limit: int = 500
+    rejection_log_limit: int = 5000
 
     loop_seconds: int = 30
     universe_refresh_seconds: int = 1800
@@ -197,4 +212,10 @@ def load_settings() -> Settings:
         ws_private_url=os.getenv("DELTA_WS_PRIVATE_URL", "wss://socket.india.delta.exchange"),
         ws_proxy_url=os.getenv("DELTA_WS_PROXY_URL", ""),
         port=int(os.getenv("LIZARD_PORT", "4002")),
+        # Execution model and universe are tunable without a code change so the
+        # operator can gather evidence before widening them.
+        fill_mode=os.getenv("LIZARD_FILL_MODE", "maker").strip().lower() or "maker",
+        universe_size=int(os.getenv("LIZARD_UNIVERSE_SIZE", "50")),
+        min_turnover_usd=float(os.getenv("LIZARD_MIN_TURNOVER_USD", "1000000")),
+        exploration_live_enabled=_env_bool("LIZARD_EXPLORATION_LIVE", False),
     )

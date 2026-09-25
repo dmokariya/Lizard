@@ -111,7 +111,8 @@ class LiveBroker:
     def open(self, symbol: str, strategy: str, side: str, qty: int, entry_price: float,
              stop_price: float, target_price: float, contract_value: float, reason: str,
              half_spread: float = 0.0, funding_rate: float = 0.0,
-             client_id: str | None = None, regime: str | None = None) -> Position:
+             client_id: str | None = None, regime: str | None = None,
+             kind: str = "EDGE") -> Position:
         now = _iso()
         pos = Position(
             symbol=symbol, strategy=strategy, side=side, qty=qty, entry_price=entry_price,
@@ -121,6 +122,7 @@ class LiveBroker:
             entry_ref=entry_price, entry_slippage=0.0, regime=regime,
             client_id=client_id or new_client_id(self.s.order_prefix),
             state=SUBMITTED, venue="live", updated_at=now,
+            kind=kind, execution_model="exchange",
         )
         body = {
             "product_symbol": symbol,
@@ -351,6 +353,8 @@ class LiveBroker:
             notional=pos.notional,
             return_pct=(net / pos.notional * 100.0) if pos.notional else 0.0,
             client_id=pos.client_id,
+            kind=pos.kind,
+            execution_model="exchange",
         )
 
     # ---- account reconciliation (Delta is the source of truth) ----

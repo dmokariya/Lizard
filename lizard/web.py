@@ -155,6 +155,31 @@ class Dashboard:
             return {"ok": False, "entries": []}
         return {"ok": True, "entries": entries}
 
+    def _health_payload(self) -> dict:
+        return self.engine.health()
+
+    def _funnel_payload(self) -> dict:
+        return {
+            "current": dict(self.engine._funnel),
+            "lifetime": dict(self.engine._funnel_lifetime),
+            "recent": self.engine.store.funnel_history(50),
+            "rejections": self.engine.store.rejection_counts(),
+        }
+
+    def _rejections_payload(self, qs: dict) -> dict:
+        try:
+            limit = max(1, min(int(qs.get("limit", [200])[0]), 1000))
+        except (TypeError, ValueError):
+            limit = 200
+        reason = (qs.get("reason", [""])[0] or "").strip() or None
+        return {
+            "reasons": self.engine.store.rejection_counts(),
+            "rows": self.engine.store.rejections(limit=limit, reason=reason),
+        }
+
+    def _maker_payload(self) -> dict:
+        return self.engine.maker_evidence()
+
     def _delta_call(self, payload: dict) -> dict:
         key = str(payload.get("key") or "").strip()
         if not key:
@@ -225,6 +250,14 @@ class Dashboard:
                     self._json(dashboard._backtest_payload())
                 elif parsed.path == "/api/sweep":
                     self._json(dashboard._sweep_payload())
+                elif parsed.path == "/api/health":
+                    self._json(dashboard._health_payload())
+                elif parsed.path == "/api/funnel":
+                    self._json(dashboard._funnel_payload())
+                elif parsed.path == "/api/rejections":
+                    self._json(dashboard._rejections_payload(qs))
+                elif parsed.path == "/api/maker":
+                    self._json(dashboard._maker_payload())
                 elif parsed.path == "/api/logs":
                     self._json(dashboard._logs_payload(qs))
                 else:
@@ -433,6 +466,7 @@ td.num{font-variant-numeric:tabular-nums}
   <button class="tab" data-view="exits">Exits</button>
   <button class="tab" data-view="learning">Learning</button>
   <button class="tab" data-view="decisions">Decisions</button>
+  <button class="tab" data-view="notrade">Why No Trade?</button>
   <button class="tab" data-view="backtest">Backtest</button>
   <button class="tab" data-view="delta">Delta API</button>
   <button class="tab" data-view="feed">Live Feed</button>
@@ -458,6 +492,15 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section qpanel" id="questionsPanel" style="display:none">
       <div class="section-head">Open Questions <span class="count">what the engine wants a human to look at</span></div>
       <div id="questionsBody"></div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">Trading Health <span class="count" id="healthWhen"></span></div>
+      <div class="cards" id="healthCards"></div>
+      <div class="controls" style="border-top:1px solid var(--border)">
+        <span class="logpath">Decision funnel (this scan):</span>
+        <span id="funnelInline" class="reason"></span>
+      </div>
     </div>
 
     <div class="section">
@@ -492,7 +535,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Open Positions <span class="count" id="posCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Symbol</th><th>Strategy</th><th>State</th><th>Side</th><th class="num">Qty</th><th class="num">Notional</th><th class="num">Lev</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">Stop</th><th class="num">Target</th><th class="num">UPL</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Symbol</th><th>Strategy</th><th>State</th><th>Kind</th><th>Side</th><th class="num">Qty</th><th class="num">Notional</th><th class="num">Lev</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">Stop</th><th class="num">Target</th><th class="num">UPL</th><th>Reason</th></tr></thead>
         <tbody id="posBody"></tbody>
       </table></div>
     </div>
@@ -533,7 +576,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Recent Trade History <span class="count" id="tradeCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Closed</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Closed</th><th>Strategy</th><th>Kind</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th>Reason</th></tr></thead>
         <tbody id="tradeBody"></tbody>
       </table></div>
     </div>
@@ -626,6 +669,39 @@ td.num{font-variant-numeric:tabular-nums}
         <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">ATR Stop</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
         <tbody id="dcBody"></tbody>
       </table></div>
+    </div>
+  </section>
+
+  <section id="view-notrade" class="view">
+    <div class="section">
+      <div class="section-head">Why No Trade? — opportunity funnel <span class="count" id="fnCount"></span></div>
+      <div class="cards" id="fnCards"></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Stage</th><th class="num">This scan</th><th class="num">Lifetime</th><th>Meaning</th></tr></thead>
+        <tbody id="fnBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Rejected signals by reason <span class="count" id="rjReasons"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Reason</th><th class="num">Count</th></tr></thead>
+        <tbody id="rjReasonBody"></tbody>
+      </table></div>
+      <div class="controls">
+        <span class="logpath">Recent rejected signals (recorded, never traded):</span>
+      </div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>At</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Target</th><th>Regime</th><th>Reason</th><th>Detail</th></tr></thead>
+        <tbody id="rjBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Maker execution evidence <span class="count" id="mkCount"></span></div>
+      <div class="controls">
+        <button class="btn" onclick="loadMaker()">Measure from book archive</button>
+        <span class="logpath">Descriptive only — paper maker fills use the configured conservative prior.</span>
+      </div>
+      <div class="cards" id="mkCards"></div>
     </div>
   </section>
 
@@ -733,6 +809,7 @@ const fmtInt = (n) => (n==null||isNaN(n)) ? '—' : Number(n).toLocaleString('en
 const pnl = (n) => n==null?'—':(n>=0?'+':'')+Number(n).toLocaleString('en-US',{maximumFractionDigits:2});
 const cls = (n) => n>0?'pos':(n<0?'neg':'');
 const lcBadge = (s) => ({OPEN:'active',FILLED:'active',CLOSED:'disabled',REJECTED:'disabled',SUBMITTED:'learning',ACKNOWLEDGED:'learning',INTENT:'probation',EXIT_SUBMITTED:'probation',UNKNOWN:'benched'}[s]||'learning');
+const kindBadge = (k) => ({EDGE:'active',LEARNING:'learning',EXPLORATION:'probation'}[k]||'learning');
 const esc = (s) => String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const dt = (s) => s ? String(s).replace('T',' ').slice(0,19) : '—';
 const dur = (sec) => {
@@ -765,10 +842,10 @@ const tradeLimit=100;
 const tradeFilters={strategy:'',reason:'',q:''};
 let tradeTotal=0;
 
-function setRunning(r){
+function setRunning(r, venue){
   const pill=document.getElementById('statusPill');
   pill.className='pill '+(r?'running':'stopped');
-  document.getElementById('statusText').textContent = r?'RUNNING':'STOPPED';
+  document.getElementById('statusText').textContent = (venue?venue+' · ':'')+(r?'TRADING ON':'TRADING OFF');
   document.getElementById('btnStart').disabled = r;
   document.getElementById('btnStop').disabled = !r;
 }
@@ -796,6 +873,7 @@ function showView(name){
   else if(name==='exits') loadExits();
   else if(name==='learning') loadLearning();
   else if(name==='decisions') loadDecisions();
+  else if(name==='notrade'){ loadFunnel(); loadRejections(); }
   else if(name==='backtest') loadBacktest();
   else if(name==='delta') loadDelta();
   else if(name==='feed') loadFeed();
@@ -806,8 +884,9 @@ function showView(name){
 async function poll(){
   let d={};
   try{ const r=await fetch('/api/snapshot'); d=await r.json(); }catch(e){ setOffline(); return; }
-  setRunning(!!d.trading);
+  setRunning(!!d.trading, d.venue);
   if(currentView==='overview') renderOverview(d);
+  else if(currentView==='notrade') loadFunnel();
 }
 
 function renderWallet(w){
@@ -876,8 +955,47 @@ function toggleQuestions(){
   if(panel) panel.style.display=questionsOpen?'block':'none';
 }
 
+function renderHealth(h, fn, d){
+  const box=document.getElementById('healthCards');
+  if(!box) return;
+  const feed=((h.feed||{}).status||{});
+  const pub=(feed.public||{}), priv=(feed.private||{});
+  const dk=(h.delta||{});
+  const db=(h.db||{});
+  const age=h.data_age_seconds;
+  const ageTxt = age==null?'never':(age<60?Math.round(age)+'s':(age/60).toFixed(1)+'m');
+  const dataState = (h.trading && age!=null && age<180)?'pos':'neg';
+  const venue = h.venue||'PAPER';
+  const cards=[
+    ['Mode', venue, h.live_trading?'LIVE capital at risk':'paper simulated', h.live_trading?'neg':''],
+    ['Trading', h.trading?'ON':'OFF', h.trading?'scanning for opportunities':'entries halted', h.trading?'pos':'neg'],
+    ['Market data', age!=null?(ageTxt+' ago'):'never', dataState==='pos'?'last scan is fresh':'stale or no scan yet', dataState],
+    ['WebSocket feed', pub.connected?'connected':(h.feed&&h.feed.enabled?'down':'disabled'), pub.error||(priv.authenticated?'private authed':'public only'), pub.connected?'pos':'neg'],
+    ['Delta auth', dk.live_trading?((priv.authenticated?'signed OK':'unauthenticated')):(dk.at?'read-only':'not connected'), dk.at?('last '+dt(dk.at)):'no API reads yet', (priv.authenticated||!h.live_trading)?'':'neg'],
+    ['Database', db.ok?'OK':'ERROR', (db.trades||0)+' trades · '+(db.open_positions||0)+' open rows', db.ok?'pos':'neg'],
+    ['Last scan', h.last_pass_at?dt(h.last_pass_at):'never', 'universe '+(h.universe||0)+' symbols', ''],
+    ['Reconcile', h.live_trading?(h.reconcile_ok?'OK':'PENDING'):'n/a (paper)', h.last_reconcile_at?dt(h.last_reconcile_at):'local state is authoritative', ''],
+    ['Open / pending', (h.open_positions||0)+' / '+(h.pending_orders||0), (h.unknown_orders||0)+' unknown · venue '+venue, (h.unknown_orders?'neg':'')],
+    ['Equity', '$'+fmt(h.total_equity), 'cash $'+fmt(h.equity)+' · peak $'+fmt(h.peak_equity), ''],
+    ['Risk headroom', '$'+fmt(h.drawdown_headroom), h.catastrophic_breach?('BREACH: '+esc(h.catastrophic_reason||'')):'before catastrophic halt', h.catastrophic_breach?'neg':'pos'],
+    ['Execution model', esc((d.execution_model||'')+' (sim)'), 'maker fills are theoretical; taker is the conservative book', ''],
+  ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div>`+
+    `<div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
+  box.innerHTML=cards;
+  const w=document.getElementById('healthWhen');
+  if(w) w.textContent = h.last_pass_at?('last scan '+dt(h.last_pass_at)):'no successful scan yet';
+  const inline=document.getElementById('funnelInline');
+  if(inline&&fn){
+    inline.textContent=['universe','valid_data','signals','eligible','intents','filled','closed']
+      .map(k=>k.replace('_',' ')+' '+(fn[k]||0)).join('  ·  ')+
+      '  ·  rejected: '+['regime_rejected','cooldown_rejected','cost_rejected','risk_rejected','symbol_conflict','capacity_rejected']
+      .map(k=>(fn[k]||0)).reduce((a,b)=>a+b,0);
+  }
+}
+
 function renderOverview(d){
   lastSnapshot=d;
+  renderHealth(d.health||{}, d.funnel||{}, d);
   document.getElementById('c_equity').textContent='$'+fmt(d.total_equity);
   document.getElementById('c_equitySub').textContent='base $'+fmt(d.equity);
   renderWallet(d.wallet||{});
@@ -957,14 +1075,15 @@ function renderOverview(d){
   const ps=(d.positions||[]).map(p=>`<tr>
     <td>${esc(p.symbol)}</td><td>${esc(p.strategy)}</td>
     <td><span class="badge ${lcBadge(p.state)}">${esc(p.state||'OPEN')}</span></td>
+    <td><span class="badge ${kindBadge(p.kind)}">${esc(p.kind||'EDGE')}</span></td>
     <td class="${p.side==='long'?'side-l':'side-s'}">${esc(p.side)}</td>
     <td class="num">${fmtInt(p.qty)}</td><td class="num">${fmt(p.notional)}</td>
     <td class="num">${(d.equity?(p.notional/d.equity):0).toFixed(2)}x</td>
     <td class="num">${fmt(p.entry)}</td><td class="num">${fmt(p.mark)}</td>
     <td class="num">${fmt(p.stop)}</td><td class="num">${fmt(p.target)}</td>
     <td class="num ${cls(p.upl)}">${pnl(p.upl)}</td><td class="reason">${esc(p.reason)}</td></tr>`).join('');
-  document.getElementById('posBody').innerHTML=ps||'<tr><td colspan="13" class="empty">No open positions</td></tr>';
-  document.getElementById('posCount').textContent=(d.positions||[]).length+' open';
+  document.getElementById('posBody').innerHTML=ps||'<tr><td colspan="14" class="empty">No open positions</td></tr>';
+  document.getElementById('posCount').textContent=(d.positions||[]).length+' open · one position per symbol';
 
   const pend=(d.pending_orders||[]).map(p=>{
     const trail=(p.lifecycle||[]).map(e=>esc(e.state)).join(' → ');
@@ -991,12 +1110,14 @@ function renderOverview(d){
 
   const ts=(d.trades||[]).map(t=>`<tr>
     <td class="reason">${dt(t.closed_at)}</td>
-    <td>${esc(t.strategy)}</td><td>${esc(t.symbol)}</td>
+    <td>${esc(t.strategy)}</td>
+    <td><span class="badge ${kindBadge(t.kind)}">${esc(t.kind||'EDGE')}</span></td>
+    <td>${esc(t.symbol)}</td>
     <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
     <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td><td class="num">${fmt(t.notional)}</td>
     ${costCells(t)}
     <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>${excursionCells(t)}<td>${reasonBadge(t.reason)}</td></tr>`).join('');
-  document.getElementById('tradeBody').innerHTML=ts||'<tr><td colspan="17" class="empty">No closed trades yet</td></tr>';
+  document.getElementById('tradeBody').innerHTML=ts||'<tr><td colspan="18" class="empty">No closed trades yet</td></tr>';
   document.getElementById('tradeCount').textContent=(d.trades||[]).length+' recent';
 }
 
@@ -1163,6 +1284,74 @@ async function loadDecisions(){
     <td class="reason">${esc(s.reason)}</td></tr>`).join('');
   document.getElementById('dcBody').innerHTML=rows||'<tr><td colspan="14" class="empty">No strategies</td></tr>';
   document.getElementById('dcCount').textContent=list.length+' decisions';
+}
+
+const FUNNEL_MEANING={
+  universe:'Liquid perpetuals discovered', valid_data:'Symbols with usable candles',
+  strategy_evaluations:'Strategy x symbol x timeframe generate() calls',
+  signals:'Real strategy signals produced', no_signal:'Evaluated, no signal',
+  regime_rejected:'Suppressed outside its regime', cooldown_rejected:'Signal blocked by re-entry cooldown',
+  cost_rejected:'Stop too tight vs round-trip cost', risk_rejected:'Per-trade risk/position cap',
+  symbol_conflict:'Signal on a symbol already held', capacity_rejected:'Book capacity / leverage full',
+  duplicate_rejected:'Pending order already on the symbol', exploration_rejected:'Exploration disabled on live',
+  eligible:'Cleared every filter, ready to trade', intents:'Durable INTENT rows written',
+  submitted:'Sent to broker', acknowledged:'Broker accepted the order',
+  filled:'Confirmed fill', rejected:'Broker rejected', unknown_pending:'Awaiting reconciliation',
+  closed:'Position exited and archived'};
+async function loadFunnel(){
+  let d={};
+  try{ d=await (await fetch('/api/funnel')).json(); }catch(e){ return; }
+  const cur=d.current||{}, life=d.lifetime||{};
+  const order=['universe_raw','universe_operational','universe_above_turnover','universe','valid_data','strategy_evaluations','signals','eligible','intents','submitted','acknowledged','filled','closed',
+    'no_signal','regime_rejected','cooldown_rejected','cost_rejected','risk_rejected','symbol_conflict','capacity_rejected','duplicate_rejected','exploration_rejected','rejected','unknown_pending'];
+  const rows=order.map(k=>`<tr><td>${esc(k.replace(/_/g,' '))}</td>`+
+    `<td class="num">${fmtInt(cur[k]||0)}</td><td class="num">${fmtInt(life[k]||0)}</td>`+
+    `<td class="reason">${esc(FUNNEL_MEANING[k]||'')}</td></tr>`).join('');
+  document.getElementById('fnBody').innerHTML=rows||'<tr><td colspan="4" class="empty">No scans yet</td></tr>';
+  document.getElementById('fnCount').textContent='latest '+(d.recent||[]).length+' scans stored';
+  const cards=[
+    ['Universe',fmtInt(cur.universe||0),'liquid symbols',''],
+    ['Signals',fmtInt(cur.signals||0),'strategy signals this scan',''],
+    ['Eligible',fmtInt(cur.eligible||0),'cleared all filters','pos'],
+    ['Intents',fmtInt(cur.intents||0),'orders attempted',''],
+    ['Filled',fmtInt(cur.filled||0),'confirmed fills','pos'],
+    ['Closed',fmtInt(cur.closed||0),'exits archived',''],
+  ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
+  document.getElementById('fnCards').innerHTML=cards;
+}
+async function loadRejections(){
+  let d={};
+  try{ d=await (await fetch('/api/rejections')).json(); }catch(e){ return; }
+  const reasons=d.reasons||{};
+  document.getElementById('rjReasonBody').innerHTML=Object.keys(reasons).map(k=>
+    `<tr><td>${esc(k.replace(/_/g,' '))}</td><td class="num">${fmtInt(reasons[k])}</td></tr>`).join('')
+    ||'<tr><td colspan="2" class="empty">No rejections recorded</td></tr>';
+  document.getElementById('rjReasons').textContent=Object.values(reasons).reduce((a,b)=>a+b,0)+' recorded';
+  const rows=(d.rows||[]).map(r=>`<tr>
+    <td class="reason">${dt(r.at)}</td><td>${esc(r.strategy||'')}</td><td>${esc(r.symbol||'')}</td>
+    <td class="${r.side==='long'?'side-l':'side-s'}">${esc(r.side||'')}</td>
+    <td class="num">${fmt(r.entry_ref)}</td><td class="num">${fmt(r.stop_price)}</td><td class="num">${fmt(r.target_price)}</td>
+    <td class="reason">${esc(r.regime||'')}</td><td>${esc((r.reason||'').replace(/_/g,' '))}</td>
+    <td class="reason">${esc(r.detail||'')}</td></tr>`).join('');
+  document.getElementById('rjBody').innerHTML=rows||'<tr><td colspan="10" class="empty">No rejected signals recorded</td></tr>';
+}
+let mkLoaded=false;
+async function loadMaker(){
+  const cards=document.getElementById('mkCards');
+  cards.innerHTML='<div class="card"><div class="label">Measuring…</div><div class="val">…</div></div>';
+  let d={};
+  try{ d=await (await fetch('/api/maker')).json(); }catch(e){ cards.innerHTML=''; return; }
+  if(!d.ok){ cards.innerHTML=`<div class="card"><div class="label">Maker evidence</div><div class="val neg">unavailable</div><div class="sub">${esc(d.error||'')}</div></div>`; return; }
+  cards.innerHTML=[
+    ['Passive buy fill %',((d.buy_fill_prob||0)*100).toFixed(1)+'%','quotes traded through within 3 bars',''],
+    ['Passive sell fill %',((d.sell_fill_prob||0)*100).toFixed(1)+'%','quotes traded through within 3 bars',''],
+    ['Adverse selection',fmt(d.adverse_selection_bps)+' bps','avg move against a filled quote',(d.adverse_selection_bps?'neg':'')],
+    ['Snapshots',fmtInt(d.snapshots||0),(d.resolution||'')+' archive window',''],
+  ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('')
+   +`<div class="card" style="grid-column:1/-1"><div class="label">Note</div><div class="sub">${esc(d.note||'')}</div></div>`;
+  mkLoaded=true;
+  document.getElementById('mkCount').textContent=(d.snapshot||0)+'';
+  document.getElementById('mkCount').textContent=fmtInt(d.snapshots||0)+' snapshots · '+(Object.keys(d.symbols||{}).length)+' symbols';
 }
 
 let btPoll=null;
