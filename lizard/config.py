@@ -104,6 +104,12 @@ class Settings:
     # learning, this fraction of its entries are random coin-flip trades so it
     # samples the market before committing to its own signal.
     explore_epsilon: float = 0.2
+    # Null-prior bench: strategies whose backtest expectancy is reliably worse
+    # than random coin-flip entries with the same exits/sizing/regime gates
+    # (5-seed random-entry null, see .sweep_cache/sweep_results.json). They take
+    # no new positions but still manage and exit whatever they hold. Reversible
+    # by editing this tuple.
+    bench_strategies: tuple[str, ...] = ("TrendTrail", "GoldenCross", "ReversionReaper")
     funding_refresh_seconds: int = 3600  # funding-rate history cache TTL
     funding_zscore_period: int = 20  # lookback for "extreme" funding detection
     funding_zscore: float = 1.5      # fade funding only beyond this many std devs

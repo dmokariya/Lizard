@@ -345,12 +345,15 @@ class Engine:
 
         if self.trading_enabled:
             # Every strategy is allowed to take trades. Learning state only scales
-            # risk (`weight`); it never benches a strategy. To stop the most
+            # risk (`weight`); the one hard gate is the null-prior bench for
+            # strategies whose backtest expectancy is reliably worse than random
+            # entries with the same exits. To stop the most
             # trigger-happy strategy from monopolising the shared book we cap each
             # strategy's open positions and, when several signal on the same
             # symbol, hand it to the least-represented one (fewest opens, then
             # fewest lifetime trades) instead of a random first-wins race.
-            strategy_names = [n for n in STRATEGIES if not STRATEGIES[n].baseline]
+            strategy_names = [n for n in STRATEGIES
+                              if not STRATEGIES[n].baseline and n not in self.s.bench_strategies]
             aggregate_stats = self.store.strategy_stats()
             self._recompute_tuning(aggregate_stats)
             per_strategy: dict[str, int] = {n: 0 for n in strategy_names}
@@ -662,6 +665,7 @@ class Engine:
             st = aggregate_stats.get(name, {"trades": 0, "wins": 0, "losses": 0, "gross_pnl": 0.0, "gross_win": 0.0, "gross_loss": 0.0, "win_rate": 0.0, "expectancy": 0.0, "profit_factor": 0.0})
             alloc = allocations[name]
             pf = st.get("profit_factor", 0.0)
+            benched = name in self.s.bench_strategies
             strategies.append({
                 "name": name,
                 "endpoints": list(STRATEGIES[name].endpoints),
@@ -688,7 +692,8 @@ class Engine:
                 "profit_factor": None if pf == float("inf") else round(pf, 2),
                 "state": alloc["state"],
                 "weight": alloc["weight"],
-                "reason": alloc["reason"],
+                "benched": benched,
+                "reason": alloc["reason"] + (" · benched: worse than random-entry null" if benched else ""),
                 "atr_stop_mult": round(self._tuning.get(name, {}).get("atr_stop_mult", self.s.atr_stop_mult), 3),
                 "tuned": name in self._tuning,
                 "min_sample_size": self.s.min_sample_size,
@@ -732,6 +737,12 @@ class Engine:
         if costs.get("total_cost", 0) > abs(costs.get("net_pnl", 0)) and costs.get("trades", 0) > 0:
             q.append({"id": "costs", "label": "Costs exceed realized PnL",
                       "detail": f"total cost ${costs['total_cost']:.0f} vs net ${costs['net_pnl']:.0f}"})
+        benched = [s for s in strategies if s.get("benched")]
+        if benched:
+            q.append({"id": "bench", "label": f"{len(benched)} strategy(s) benched by null prior",
+                      "detail": "; ".join(s["name"] for s in benched) +
+                       " — backtest expectancy reliably worse than random coin-flip entries "
+                       "with the same exits (see Backtest tab → sweep)"})
         return q
 
     def snapshot(self) -> dict:

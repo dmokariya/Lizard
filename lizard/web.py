@@ -388,6 +388,7 @@ td.num{font-variant-numeric:tabular-nums}
 .badge.active{background:#0f3a24;color:#4ade80}
 .badge.disabled{background:#3a1518;color:#f87171}
 .badge.probation{background:#3a2f10;color:#fbbf24}
+.badge.benched{background:#3a1518;color:#f87171}
 .rb{display:inline-block;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:700}
 .rb.stop{background:#3a1518;color:#f87171}
 .rb.target{background:#0f3a24;color:#4ade80}
@@ -956,7 +957,7 @@ function renderOverview(d){
   const ss=(d.strategies||[]).map(s=>`<tr>
     <td>${esc(s.name)}</td>
     <td class="reason">${esc((s.endpoints||[]).join(', '))}</td>
-    <td><span class="badge ${s.state}">${s.state}</span></td>
+    <td><span class="badge ${s.benched?'benched':s.state}">${s.benched?'benched':s.state}</span></td>
     <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'}">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td><td class="num">${s.wins}</td>
     <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
@@ -1110,7 +1111,7 @@ async function loadLearning(){
     return `<tr>
       <td>${esc(s.name)}</td>
       <td class="reason">${esc(ep)}</td>
-      <td><span class="badge ${s.state}">${s.state}</span></td>
+      <td><span class="badge ${s.benched?'benched':s.state}">${s.benched?'benched':s.state}</span></td>
       <td style="min-width:170px"><div class="bar"><div style="width:${pct}%;background:var(--amber)"></div></div>
         <div class="bar" style="margin-top:4px"><div style="width:${pctDays}%;background:var(--accent)"></div></div></td>
       <td class="num">${s.trades}/${need}</td>
@@ -1131,7 +1132,7 @@ async function loadDecisions(){
   const rows=list.map(s=>`<tr>
     <td>${esc(s.name)}</td>
     <td class="reason">${esc((s.endpoints||[]).join(', '))}</td>
-    <td><span class="badge ${s.state}">${s.state}</span></td>
+    <td><span class="badge ${s.benched?'benched':s.state}">${s.benched?'benched':s.state}</span></td>
     <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'}">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td>
     <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>

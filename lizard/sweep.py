@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import random
+import re
 import statistics
 import time
 from collections import Counter
@@ -184,13 +185,16 @@ def run_variant(label: str, settings, symbols, bars, specs, funding, regimes_arr
                 spread_bps_by_sym: dict[str, float] | None = None) -> dict:
     """Run one variant. Labels starting with "null " replace every strategy's
     signal with a coin-flip direction (same stops/targets/regime gates), so the
-    result is the random-entry baseline the real strategies must beat."""
+    result is the random-entry baseline the real strategies must beat. A label
+    ending in " s<N>" sets the RNG seed — run several seeds per config, single
+    null draws are noisy."""
     null = label.startswith("null ")
     saved_gen: dict = {}
     saved_xs = None
     t0 = time.time()
     if null:
-        random.seed(12345)
+        m = re.search(r" s(\d+)$", label)
+        random.seed(int(m.group(1)) if m else 12345)
         for name in (*bt._BACKTEST_STRATEGIES, "FundingFarmer"):
             cls = STRATEGIES[name]
             saved_gen[name] = cls.generate
@@ -365,6 +369,12 @@ EXTRA += [
     ("null combo 1h/90d", "1h", 90, dict(COMBO)),
     ("realcost combo maker", "15m", 14, dict(COMBO)),
     ("realcost combo taker", "15m", 14, {**COMBO, "fill_mode": "taker"}),
+    # FundingFarmer null-robustness: extra seeds per window so the +2.9sigma gap
+    # (14d/15m) can be judged against a null distribution, not one draw.
+    ("null combo 15m/30d s1", "15m", 30, dict(COMBO)),
+    ("null combo 15m/30d s42", "15m", 30, dict(COMBO)),
+    ("null combo 1h/90d s1", "1h", 90, dict(COMBO)),
+    ("null combo 1h/90d s42", "1h", 90, dict(COMBO)),
 ]
 
 
