@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS trades (
     mae REAL NOT NULL DEFAULT 0,
     return_pct REAL NOT NULL DEFAULT 0,
     kind TEXT NOT NULL DEFAULT 'EDGE',
-    execution_model TEXT
+    execution_model TEXT,
+    learning_eligible INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy);
 CREATE TABLE IF NOT EXISTS positions (
@@ -68,7 +69,8 @@ CREATE TABLE IF NOT EXISTS positions (
     closed_at TEXT,
     updated_at TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'EDGE',
-    execution_model TEXT
+    execution_model TEXT,
+    learning_eligible INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_positions_state ON positions(state);
 CREATE TABLE IF NOT EXISTS order_events (
@@ -154,6 +156,7 @@ _COST_COLUMNS: dict[str, str] = {
     # fill was exchange-verified or a labeled paper simulation.
     "kind": "TEXT NOT NULL DEFAULT 'EDGE'",
     "execution_model": "TEXT",
+    "learning_eligible": "INTEGER NOT NULL DEFAULT 1",
 }
 
 # positions columns added after the journal shipped. Keep every column that has
@@ -162,6 +165,7 @@ _POSITION_MIGRATIONS: dict[str, str] = {
     "exit_client_id": "TEXT",
     "kind": "TEXT NOT NULL DEFAULT 'EDGE'",
     "execution_model": "TEXT",
+    "learning_eligible": "INTEGER NOT NULL DEFAULT 1",
 }
 
 # Order of the durable positions journal columns. Kept explicit so the journal
@@ -172,7 +176,7 @@ _POSITION_FIELDS: tuple[str, ...] = (
     "entry_fee", "half_spread", "funding_rate", "entry_slippage", "opened_at",
     "reason", "regime", "state", "exchange_order_id", "exit_order_id",
     "exit_client_id", "exit_ref", "exit_price", "exit_fee", "exit_reason",
-    "pnl", "closed_at", "updated_at", "kind", "execution_model",
+    "pnl", "closed_at", "updated_at", "kind", "execution_model", "learning_eligible",
 )
 
 _UNVERIFIED_STRATEGIES = {"live", "external", "", None}
@@ -209,6 +213,23 @@ class Store:
         self.conn.executescript(_SCHEMA)
         self._migrate()
         self.conn.commit()
+        row = self.conn.execute("SELECT value FROM meta WHERE key='learning_epoch'").fetchone()
+        self._epoch: str | None = (row["value"] if row else None)
+        self._backfill_learning_eligibility()
+
+    def _backfill_learning_eligibility(self) -> None:
+        """Keep the explicit flag consistent with the epoch: a position opened
+        before the epoch is pre-epoch (audit only), one opened at/after it is
+        eligible. Idempotent, so it also upgrades databases that predate the
+        flag."""
+        if not self._epoch:
+            return
+        self.conn.execute(
+            "UPDATE positions SET learning_eligible ="
+            " CASE WHEN opened_at >= ? THEN 1 ELSE 0 END",
+            (self._epoch,),
+        )
+        self.conn.commit()
 
     def _migrate(self) -> None:
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(trades)").fetchall()}
@@ -225,6 +246,63 @@ class Store:
         with self._lock:
             self.conn.close()
 
+    # ---- learning epoch ----
+    #
+    # Historical trades are kept as an audit record, but a learning epoch lets a
+    # fresh forward-learning run ignore everything closed before it. Only
+    # trade-derived learning/performance aggregates respect the epoch; wallet
+    # balance, open positions, orders, lifecycle journal and safety state never
+    # do, so operational accounting is unaffected.
+
+    def learning_epoch(self) -> str | None:
+        return self._epoch
+
+    def _learning_clause(self, extra: str | None = None) -> tuple[str, list]:
+        """WHERE fragment for learning/performance aggregates.
+
+        A trade counts towards the current learning run only when it is verified,
+        marked learning-eligible, and both opened *and* closed at or after the
+        epoch. Pre-epoch positions are marked ineligible at reset, but the
+        opened_at guard also covers anything opened before the epoch.
+        """
+        clauses = ["verified = 1", "learning_eligible = 1"]
+        params: list = []
+        if extra:
+            clauses.append(extra)
+        if self._epoch:
+            clauses.append("opened_at >= ?")
+            params.append(self._epoch)
+            clauses.append("closed_at >= ?")
+            params.append(self._epoch)
+        return " AND ".join(clauses), params
+
+    def reset_learning(self, epoch: str | None = None) -> dict:
+        """Start a new learning epoch: drop every trade-derived learning input and
+        cached learning aggregate, and mark every position already open as
+        learning-ineligible (managed normally, full P&L kept, but excluded from
+        the new run). Preserves trades (audit), open positions, the
+        order/lifecycle journal, wallet/account state and safety state."""
+        at = epoch or datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            trades = self.conn.execute("SELECT COUNT(*) AS n FROM trades").fetchone()["n"]
+            positions = self.conn.execute("SELECT COUNT(*) AS n FROM positions").fetchone()["n"]
+            self.conn.execute("DELETE FROM backtest")
+            self.conn.execute("DELETE FROM funnel")
+            self.conn.execute("DELETE FROM rejected_signals")
+            self.conn.execute("DELETE FROM meta WHERE key='funnel_lifetime'")
+            self.conn.execute("UPDATE positions SET learning_eligible = 0")
+            self.conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('learning_epoch', ?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (at,),
+            )
+            self.conn.commit()
+            self._epoch = at
+        log.warning("learning epoch reset to %s (%d audit trades kept, %d open positions marked pre-epoch)",
+                    at, trades, positions)
+        return {"epoch": at, "trades_retained": trades,
+                "positions_preserved": positions, "positions_marked_pre_epoch": positions}
+
     def record_trade(self, fill, regime: str | None = None, verified: bool = True) -> None:
         """Archive a closed trade. `verified` is forced False unless the fill is
         complete (positive qty and entry/exit) and carries real strategy
@@ -234,8 +312,8 @@ class Store:
             self.conn.execute(
                 "INSERT INTO trades (strategy, symbol, side, qty, entry_price, exit_price, pnl, reason,"
                 " opened_at, closed_at, regime, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl,"
-                " notional, mfe, mae, return_pct, verified, client_id, kind, execution_model)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " notional, mfe, mae, return_pct, verified, client_id, kind, execution_model, learning_eligible)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     fill.strategy,
                     fill.symbol,
@@ -262,6 +340,7 @@ class Store:
                     getattr(fill, "client_id", None),
                     getattr(fill, "kind", "EDGE") or "EDGE",
                     getattr(fill, "execution_model", None),
+                    1 if getattr(fill, "learning_eligible", True) else 0,
                 ),
             )
             self.conn.commit()
@@ -436,9 +515,11 @@ class Store:
         return out
 
     def strategy_stats(self) -> dict[str, dict]:
+        where, params = self._learning_clause(
+            "(kind != 'EXPLORATION' OR strategy = 'RandomScout')")
         with self._lock:
             rows = self.conn.execute(
-                """
+                f"""
                 SELECT strategy,
                        COUNT(*) AS trades,
                        SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
@@ -461,10 +542,9 @@ class Store:
                        COALESCE(AVG(notional), 0.0) AS avg_notional,
                        COALESCE(MIN(pnl), 0.0) AS worst_trade,
                        COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
-                FROM trades WHERE verified = 1
-                  AND (kind != 'EXPLORATION' OR strategy = 'RandomScout')
+                FROM trades WHERE {where}
                 GROUP BY strategy
-                """
+                """, params
             ).fetchall()
         out: dict[str, dict] = {}
         for r in rows:
@@ -501,9 +581,11 @@ class Store:
 
     def regime_stats(self) -> dict[tuple[str, str], dict]:
         """Per-(strategy, regime) aggregates for regime-strategy learning."""
+        where, params = self._learning_clause(
+            "regime IS NOT NULL AND (kind != 'EXPLORATION' OR strategy = 'RandomScout')")
         with self._lock:
             rows = self.conn.execute(
-                """
+                f"""
                 SELECT strategy, regime,
                        COUNT(*) AS trades,
                        SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
@@ -516,10 +598,9 @@ class Store:
                        COALESCE(AVG(mae), 0.0) AS avg_mae,
                        COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
                        COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
-                FROM trades WHERE verified = 1 AND regime IS NOT NULL
-                  AND (kind != 'EXPLORATION' OR strategy = 'RandomScout')
+                FROM trades WHERE {where}
                 GROUP BY strategy, regime
-                """
+                """, params
             ).fetchall()
         out: dict[tuple[str, str], dict] = {}
         for r in rows:
@@ -593,11 +674,14 @@ class Store:
             base["win_rate"] = (base["wins"] / base["trades"]) if base["trades"] else 0.0
             return base
 
+        base_where, base_params = self._learning_clause()
         with self._lock:
-            today_cond = "verified = 1 AND julianday(closed_at) >= julianday(?)"
-            old_cond = "verified = 1 AND julianday(closed_at) < julianday(?)"
-            today_b = bucket(agg(today_cond, (boundary,)), today_cond, (boundary,))
-            old_b = bucket(agg(old_cond, (boundary,)), old_cond, (boundary,))
+            today_cond = f"{base_where} AND julianday(closed_at) >= julianday(?)"
+            old_cond = f"{base_where} AND julianday(closed_at) < julianday(?)"
+            today_params = tuple(base_params) + (boundary,)
+            old_params = tuple(base_params) + (boundary,)
+            today_b = bucket(agg(today_cond, today_params), today_cond, today_params)
+            old_b = bucket(agg(old_cond, old_params), old_cond, old_params)
 
         sums = ("trades", "wins", "losses", "gross_pnl", "entry_fees", "exit_fees", "fees",
                 "slippage", "spread", "execution_cost", "funding", "total_cost", "net_pnl")
@@ -611,17 +695,19 @@ class Store:
         """Cheap aggregate for the Overview 'today' card (no trade lists)."""
         now = datetime.now(timezone.utc)
         start = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(hours=day_offset_hours)
+        where, base_params = self._learning_clause()
+        params = tuple(base_params) + (start.isoformat(),)
         with self._lock:
             r = self.conn.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS trades,
                        COALESCE(SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), 0) AS wins,
                        COALESCE(SUM(gross_pnl), 0.0) AS gross_pnl,
                        COALESCE(SUM(pnl), 0.0) AS net_pnl,
                        COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost
-                FROM trades WHERE verified = 1 AND julianday(closed_at) >= julianday(?)
+                FROM trades WHERE {where} AND julianday(closed_at) >= julianday(?)
                 """,
-                (start.isoformat(),),
+                params,
             ).fetchone()
         trades = r["trades"] or 0
         wins = r["wins"] or 0
@@ -637,9 +723,10 @@ class Store:
 
     def excursion_summary(self) -> dict:
         """Aggregate MFE/MAE and return-on-invested-capital across closed trades."""
+        where, params = self._learning_clause()
         with self._lock:
             r = self.conn.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS trades,
                        COALESCE(AVG(mfe), 0.0) AS avg_mfe,
                        COALESCE(MAX(mfe), 0.0) AS best_mfe,
@@ -654,8 +741,8 @@ class Store:
                        COALESCE(SUM(mae), 0.0) AS total_mae,
                        COALESCE(SUM(CASE WHEN mfe > 0 THEN pnl ELSE 0 END) / NULLIF(SUM(mfe), 0), 0.0) AS capture_ratio,
                        COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
-                FROM trades WHERE verified = 1
-                """
+                FROM trades WHERE {where}
+                """, params
             ).fetchone()
         out = {
             "trades": r["trades"] or 0,
@@ -674,17 +761,20 @@ class Store:
 
     def exit_reason_counts(self) -> dict:
         """Closed-trade count per exit reason (stop / target / trail / time)."""
+        where, params = self._learning_clause()
         with self._lock:
             rows = self.conn.execute(
-                "SELECT reason, COUNT(*) AS n FROM trades WHERE verified = 1 GROUP BY reason"
+                f"SELECT reason, COUNT(*) AS n FROM trades WHERE {where} GROUP BY reason",
+                params,
             ).fetchall()
         return {r["reason"]: r["n"] for r in rows}
 
     def cost_summary(self) -> dict:
-        """Aggregate trading costs across every closed trade."""
+        """Aggregate trading costs across closed trades in the current epoch."""
+        where, params = self._learning_clause()
         with self._lock:
             r = self.conn.execute(
-                """
+                f"""
                 SELECT COUNT(*) AS trades,
                        COALESCE(SUM(entry_fee), 0.0) AS entry_fees,
                        COALESCE(SUM(exit_fee), 0.0) AS exit_fees,
@@ -696,8 +786,8 @@ class Store:
                        COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost,
                        COALESCE(SUM(gross_pnl), 0.0) AS gross_pnl,
                        COALESCE(SUM(pnl), 0.0) AS net_pnl
-                FROM trades WHERE verified = 1
-                """
+                FROM trades WHERE {where}
+                """, params
             ).fetchone()
         trades = r["trades"] or 0
         out = {
@@ -726,6 +816,7 @@ class Store:
             self.conn.execute("DELETE FROM funnel")
             self.conn.execute("DELETE FROM rejected_signals")
             self.conn.commit()
+            self._epoch = None
 
     def wallet_deposit(self, amount: float, note: str = "") -> dict:
         at = datetime.now(timezone.utc).isoformat()

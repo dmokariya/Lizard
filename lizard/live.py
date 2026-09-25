@@ -355,6 +355,7 @@ class LiveBroker:
             client_id=pos.client_id,
             kind=pos.kind,
             execution_model="exchange",
+            learning_eligible=pos.learning_eligible,
         )
 
     # ---- account reconciliation (Delta is the source of truth) ----

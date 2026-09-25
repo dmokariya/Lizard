@@ -48,6 +48,9 @@ class Position:
     # EDGE / LEARNING / EXPLORATION and whether the fill is simulated or real.
     kind: str = "EDGE"
     execution_model: str | None = None
+    # False for positions that were already open at the learning-epoch reset:
+    # they are managed and settled normally but never enter the new learning run.
+    learning_eligible: bool = True
 
 
 @dataclass
@@ -78,6 +81,7 @@ class Fill:
     client_id: str = ""
     kind: str = "EDGE"
     execution_model: str = "paper_sim"
+    learning_eligible: bool = True
 
     @property
     def fees(self) -> float:
@@ -272,6 +276,7 @@ class PaperBroker:
             client_id=pos.client_id,
             kind=pos.kind,
             execution_model="maker_sim" if maker else "taker_sim",
+            learning_eligible=pos.learning_eligible,
         )
 
     def total_notional(self) -> float:

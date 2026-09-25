@@ -33,7 +33,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Lizard — Delta crypto paper-trading platform")
     parser.add_argument("--once", action="store_true", help="run a single pass and exit")
     parser.add_argument("--check", action="store_true", help="test Delta connectivity and exit")
-    parser.add_argument("--reset", action="store_true", help="wipe learning history and exit")
+    parser.add_argument("--reset", action="store_true",
+                        help="FULL WIPE: delete trades, wallet, positions, orders and learning, then exit")
+    parser.add_argument("--reset-learning", action="store_true",
+                        help="start a fresh learning epoch (keep positions/orders/wallet/audit trades) and exit")
     parser.add_argument("--interval", type=int, default=None, help="loop interval in seconds")
     parser.add_argument("--port", type=int, default=None, help="dashboard port (default 4002)")
     parser.add_argument("--no-web", action="store_true", help="disable the local dashboard")
@@ -51,7 +54,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.reset:
         engine.store.reset()
-        log.info("learning history reset")
+        log.info("FULL WIPE: trades, wallet, positions and orders deleted")
+        engine.close()
+        return 0
+
+    if args.reset_learning:
+        info = engine.reset_learning()
+        print(info)
         engine.close()
         return 0
 

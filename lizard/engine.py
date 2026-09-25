@@ -164,6 +164,7 @@ class Engine:
             exit_reason=row["exit_reason"], pnl=row["pnl"], closed_at=row["closed_at"],
             updated_at=row["updated_at"] or "",
             kind=row["kind"] or "EDGE", execution_model=row["execution_model"],
+            learning_eligible=bool(row["learning_eligible"]),
         )
 
     def recover_state(self) -> None:
@@ -265,6 +266,29 @@ class Engine:
 
     def request_reset(self) -> None:
         self._reset_pending = True
+
+    def reset_learning(self) -> dict:
+        """Start a fresh forward-learning epoch without touching operational
+        state: open positions, the order/lifecycle journal, wallet/account and
+        safety state (peak equity, broker IDs) are all preserved. Historical
+        trades remain as audit but no longer feed allocation, strategy/regime
+        evidence, tuning, promotion or performance aggregates."""
+        before = {
+            "open_positions": len(self.broker.positions),
+            "wallet_balance": round(self.broker.equity, 2),
+            "reconciled_positions": len(self._live_positions),
+        }
+        info = self.store.reset_learning()
+        # Mirror the DB mark in memory so the exact set of positions open at the
+        # reset is excluded from the new run even before the next journal sync.
+        for pos in self.broker.positions.values():
+            pos.learning_eligible = False
+        self._backtest_latest = None
+        self._tuning = {}
+        self._funnel = funnel.empty()
+        self._funnel_lifetime = funnel.empty()
+        log.warning("LEARNING RESET -> epoch %s (preserved: %s)", info["epoch"], before)
+        return {"ok": True, **info, "preserved": before}
 
     def wallet_deposit(self, amount: float, note: str = "") -> dict:
         if self.s.live_trading:
@@ -1124,6 +1148,7 @@ class Engine:
             "feed": self.feed.summary(),
             "delta": self.desk.summary(),
             "universe": len(self.market.symbols()),
+            "learning_epoch": self.store.learning_epoch(),
             "last_pass_at": self.last_pass_at.isoformat() if self.last_pass_at else None,
             "data_age_seconds": data_age,
             "last_reconcile_at": self._reconcile_status.get("at"),
@@ -1237,6 +1262,7 @@ class Engine:
                 "reason": p.reason, "opened_at": p.opened_at,
                 "state": p.state, "venue": p.venue, "client_id": p.client_id,
                 "kind": p.kind, "execution_model": p.execution_model,
+                "learning_eligible": p.learning_eligible,
                 "exchange_order_id": p.exchange_order_id,
                 "lifecycle": [] if is_live(p.state) else self._lifecycle_trail(p.client_id),
             }
@@ -1254,6 +1280,7 @@ class Engine:
         return {
             "trading": self.trading_enabled,
             "venue": "LIVE" if self.s.live_trading else "PAPER",
+            "learning_epoch": self.store.learning_epoch(),
             "execution_model": self.s.fill_mode,
             "maker_fill_prob": self.s.maker_fill_prob,
             "maker_adverse_selection_bps": self.s.maker_adverse_selection_bps,

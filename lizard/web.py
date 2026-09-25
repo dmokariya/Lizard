@@ -300,6 +300,8 @@ class Dashboard:
                 elif self.path == "/api/reset":
                     dashboard.engine.request_reset()
                     self._json({"ok": True, "reset": True})
+                elif self.path == "/api/reset_learning":
+                    self._json(dashboard.engine.reset_learning())
                 elif self.path == "/api/backtest":
                     if dashboard.engine._backtest_running:
                         self._json({"ok": False, "error": "backtest already running"})
@@ -500,6 +502,8 @@ td.num{font-variant-numeric:tabular-nums}
       <div class="controls" style="border-top:1px solid var(--border)">
         <span class="logpath">Decision funnel (this scan):</span>
         <span id="funnelInline" class="reason"></span>
+        <button class="btn" style="margin-left:auto" onclick="resetLearning()">Reset Learning (keep positions)</button>
+        <span class="logpath" id="lrMsg"></span>
       </div>
     </div>
 
@@ -857,11 +861,20 @@ function setOffline(){
 }
 
 async function control(action){
-  if(action==='reset' && !confirm('Reset learning history and paper account?')) return;
+  if(action==='reset' && !confirm('FULL WIPE: delete trades, wallet, positions and orders? This is not the learning reset.')) return;
   await fetch('/api/'+action,{method:'POST'});
   if(action==='start') setRunning(true);
   else if(action==='stop') setRunning(false);
   else poll();
+}
+
+async function resetLearning(){
+  if(!confirm('Start a fresh learning epoch? Open positions, orders, wallet and safety state are kept; historical trades remain as audit but stop feeding learning.')) return;
+  const msg=document.getElementById('lrMsg');
+  let d={};
+  try{ d=await (await fetch('/api/reset_learning',{method:'POST'})).json(); }catch(e){ if(msg) msg.textContent='failed'; return; }
+  if(msg) msg.textContent = d.ok ? ('epoch '+d.epoch.slice(0,19)+' · kept '+d.trades_retained+' audit trades, '+d.positions_preserved+' positions') : ('error: '+(d.error||''));
+  poll();
 }
 
 function showView(name){
@@ -976,6 +989,7 @@ function renderHealth(h, fn, d){
     ['Last scan', h.last_pass_at?dt(h.last_pass_at):'never', 'universe '+(h.universe||0)+' symbols', ''],
     ['Reconcile', h.live_trading?(h.reconcile_ok?'OK':'PENDING'):'n/a (paper)', h.last_reconcile_at?dt(h.last_reconcile_at):'local state is authoritative', ''],
     ['Open / pending', (h.open_positions||0)+' / '+(h.pending_orders||0), (h.unknown_orders||0)+' unknown · venue '+venue, (h.unknown_orders?'neg':'')],
+    ['Learning epoch', h.learning_epoch?dt(h.learning_epoch):'none', h.learning_epoch?'trades before this are audit only':'all history feeds learning', ''],
     ['Equity', '$'+fmt(h.total_equity), 'cash $'+fmt(h.equity)+' · peak $'+fmt(h.peak_equity), ''],
     ['Risk headroom', '$'+fmt(h.drawdown_headroom), h.catastrophic_breach?('BREACH: '+esc(h.catastrophic_reason||'')):'before catastrophic halt', h.catastrophic_breach?'neg':'pos'],
     ['Execution model', esc((d.execution_model||'')+' (sim)'), 'maker fills are theoretical; taker is the conservative book', ''],
@@ -1075,7 +1089,7 @@ function renderOverview(d){
   const ps=(d.positions||[]).map(p=>`<tr>
     <td>${esc(p.symbol)}</td><td>${esc(p.strategy)}</td>
     <td><span class="badge ${lcBadge(p.state)}">${esc(p.state||'OPEN')}</span></td>
-    <td><span class="badge ${kindBadge(p.kind)}">${esc(p.kind||'EDGE')}</span></td>
+    <td><span class="badge ${kindBadge(p.kind)}">${esc(p.kind||'EDGE')}</span>${p.learning_eligible===false?' <span class="badge benched" title="already open at the learning reset; excluded from learning">pre-epoch</span>':''}</td>
     <td class="${p.side==='long'?'side-l':'side-s'}">${esc(p.side)}</td>
     <td class="num">${fmtInt(p.qty)}</td><td class="num">${fmt(p.notional)}</td>
     <td class="num">${(d.equity?(p.notional/d.equity):0).toFixed(2)}x</td>
@@ -1111,7 +1125,7 @@ function renderOverview(d){
   const ts=(d.trades||[]).map(t=>`<tr>
     <td class="reason">${dt(t.closed_at)}</td>
     <td>${esc(t.strategy)}</td>
-    <td><span class="badge ${kindBadge(t.kind)}">${esc(t.kind||'EDGE')}</span></td>
+    <td><span class="badge ${kindBadge(t.kind)}">${esc(t.kind||'EDGE')}</span>${t.learning_eligible===0||t.learning_eligible===false?' <span class="badge benched">pre-epoch</span>':''}</td>
     <td>${esc(t.symbol)}</td>
     <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
     <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td><td class="num">${fmt(t.notional)}</td>
