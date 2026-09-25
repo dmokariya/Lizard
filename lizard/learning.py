@@ -29,15 +29,9 @@ def assess(stats: dict | None, settings: Settings) -> dict:
         "required_days": settings.promotion_days,
     }
 
-    # A strategy that keeps very little of its favourable moves
-    # (capture < 0.30) is bleeding edge into costs: demote it so
-    # capital is withheld until it learns to retain profit.
-    if avg_capture < 0.30 and trades > 0:
-        return {**base, "state": "probation", "weight": settings.explore_weight,
-                "reason": f"probation: capture {avg_capture:.2f} < 0.30, sampling @ {settings.explore_weight}"}
-
-    # Need 10 trades AND activity on 10 distinct days spanning a continuous
-    # 10-day window before the strategy earns a promotion/demotion decision.
+    # Until a strategy has a full sample it keeps trading at the learning
+    # weight; capture and expectancy are only judged once there is real
+    # evidence (min_sample_size trades across promotion_days days).
     if trades < settings.min_sample_size or active_days < settings.promotion_days or span_days < settings.promotion_days - 1:
         reason = (
             f"learning: {trades}/{settings.min_sample_size} trades, "
@@ -45,12 +39,18 @@ def assess(stats: dict | None, settings: Settings) -> dict:
         )
         return {**base, "state": "learning", "weight": settings.learning_weight, "reason": reason}
 
+    # Full sample gathered: a strategy that keeps little of its favourable
+    # moves (capture < 0.30) is bleeding edge into costs, so withhold capital.
+    if avg_capture < 0.30:
+        return {**base, "state": "probation", "weight": settings.explore_weight,
+                "reason": f"probation: capture {avg_capture:.2f} < 0.30, sampling @ {settings.explore_weight}"}
+
     if expectancy > settings.promote_expectancy and profit_factor > settings.promote_profit_factor:
         reason = f"active: expectancy {expectancy:+.2f}, PF {profit_factor:.2f}, capture {avg_capture:.2f}"
         return {**base, "state": "active", "weight": 1.0, "reason": reason}
 
-    # No edge after the full 10-trade / 10-day sample: demote to probation, but
-    # keep sampling at a small exploration weight so it can recover.
+    # No edge after the full sample: demote to probation, but keep sampling at
+    # a small exploration weight so it can recover.
     if profit_factor > settings.promote_profit_factor and expectancy <= settings.promote_expectancy:
         reason = f"probation: expectancy {expectancy:+.2f} not > 0, capture {avg_capture:.2f}, sampling @ {settings.explore_weight}"
     else:
@@ -94,3 +94,29 @@ def tuned_atr_stop_mult(capture: float, trades: int, settings: Settings) -> floa
     c = min(max(capture, 0.0), 1.0)
     new = settings.atr_stop_mult * (1.0 + settings.tune_target_capture - c)
     return min(max(new, settings.tune_min_mult), settings.tune_max_mult)
+
+
+def apply_backtest_prior(allocations: dict[str, dict], backtest: dict | None, settings: Settings) -> dict[str, dict]:
+    """Bias the learning weight of still-unproven strategies with backtest evidence.
+
+    Only scales risk while a strategy is still `learning`; it never promotes or
+    benches on its own — the live sample gate still makes that decision.
+    """
+    if not backtest:
+        return allocations
+    bt_strategies = backtest.get("strategies") or {}
+    for name, alloc in allocations.items():
+        if alloc["state"] != "learning":
+            continue
+        bt = bt_strategies.get(name) or {}
+        if bt.get("trades", 0) < settings.min_sample_size:
+            continue
+        pf = bt.get("profit_factor", 0.0)
+        cap = bt.get("avg_capture", 0.0)
+        if pf >= settings.promote_profit_factor and cap > 0.0:
+            alloc["weight"] = min(1.0, round(settings.learning_weight * 2.0, 2))
+            alloc["reason"] += f" · bt prior PF {pf:.2f}"
+        elif pf < 1.0:
+            alloc["weight"] = settings.explore_weight
+            alloc["reason"] += f" · bt prior PF {pf:.2f}"
+    return allocations

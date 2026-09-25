@@ -41,6 +41,12 @@ CREATE TABLE IF NOT EXISTS wallet (
     note TEXT,
     at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS backtest (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    params TEXT NOT NULL,
+    result TEXT NOT NULL
+);
 """
 
 # Columns added after the initial schema; existing databases are migrated in
@@ -323,8 +329,8 @@ class Store:
             r = self.conn.execute(
                 f"""
                 SELECT COUNT(*) AS trades,
-                       SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
-                       SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END) AS losses,
+                       COALESCE(SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                       COALESCE(SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END), 0) AS losses,
                        COALESCE(SUM(gross_pnl), 0.0) AS gross_pnl,
                        COALESCE(SUM(entry_fee), 0.0) AS entry_fees,
                        COALESCE(SUM(exit_fee), 0.0) AS exit_fees,
@@ -497,3 +503,28 @@ class Store:
             "realized_pnl": realized,
             "balance": starting_equity + net + realized,
         }
+
+    def save_backtest(self, result: dict, params: dict) -> None:
+        import json
+
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO backtest (at, params, result) VALUES (?,?,?)",
+                (result.get("at") or datetime.now(timezone.utc).isoformat(),
+                 json.dumps(params), json.dumps(result)),
+            )
+            self.conn.commit()
+
+    def backtest_latest(self) -> dict | None:
+        import json
+
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM backtest ORDER BY id DESC LIMIT 1").fetchone()
+        if row is None:
+            return None
+        try:
+            result = json.loads(row["result"])
+        except (TypeError, ValueError):
+            return None
+        result["params"] = json.loads(row["params"])
+        return result

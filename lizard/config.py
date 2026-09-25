@@ -37,7 +37,11 @@ class Settings:
     starting_equity: float = 10_000.0
     taker_fee: float = 0.0005
     maker_fee: float = 0.0002
-    slippage_bps: float = 3.0       # market-impact slippage per side
+    # "maker" posts passive orders at the near quote (earns the spread, lower
+    # fee, no market-impact slippage); "taker" crosses the spread. The maker
+    # model does not yet simulate fill-risk / adverse selection.
+    fill_mode: str = "maker"
+    slippage_bps: float = 3.0       # market-impact slippage per side (taker only)
     spread_bps: float = 5.0         # fallback half-spread per side when no book quote
     funding_interval_hours: float = 8.0
 
@@ -48,8 +52,8 @@ class Settings:
     max_open_positions: int = 100        # soft cap; the leverage bound is what actually limits the book
     max_per_strategy: int = 20         # new opens per strategy per pass
     max_open_per_strategy: int = 20    # global cap on a strategy's open positions
-    max_random_positions: int = 15     # cap on baseline (RandomScout) positions
-    random_reserve: int = 5            # slots held back so the baseline can sample
+    max_random_positions: int = 3      # cap on baseline (RandomScout) positions
+    random_reserve: int = 1            # slots held back so the baseline can sample
     # Target notional per position as a fraction of equity (0.25).
     # With max_total_leverage=10 the book can hold up to 40 positions
     # at this size; the leverage bound, not a position count, limits it.
@@ -58,12 +62,13 @@ class Settings:
     max_drawdown_pct: float = 0.50  # halt trading if realized equity falls this far
 
     # Exits.
-    exit_resolution: str = "1m"
-    # Move the stop to trail the peak once the trade is in profit by
-    # `trail_trigger_r` x the initial risk, keeping it `trail_distance_r` x risk
-    # behind the best price (breakeven at trigger when trigger == distance).
-    trail_trigger_r: float = 1.0
-    trail_distance_r: float = 0.75
+    exit_resolution: str = "5m"
+    # Start trailing the stop once the trade is in profit by `trail_trigger_r`
+    # x the initial risk, keeping it `trail_distance_r` x risk behind the best
+    # price. The trigger is deliberately late and the distance a full risk so
+    # winners are not clipped before they can reach the reward:risk target.
+    trail_trigger_r: float = 1.5
+    trail_distance_r: float = 1.0
 
     # Entry filters (cost-aware). `reentry_cooldown_min` pauses a strategy-symbol
     # pair after an exit so chop is not re-entered on the way out; RandomScout is
@@ -71,7 +76,7 @@ class Settings:
     # requires the stop distance to be at least N x the round-trip cost
     # (fees + slippage + spread), so trades too small to overcome costs are skipped.
     reentry_cooldown_min: int = 15
-    min_risk_cost_mult: float = 3.0
+    min_risk_cost_mult: float = 5.0
 
     # Universe.
     universe_size: int = 50
@@ -79,9 +84,9 @@ class Settings:
     contract_types: tuple[str, ...] = ("perpetual_futures",)
 
     # Timeframes / bars.
-    timeframes: tuple[str, ...] = ("1m", "5m", "15m")
+    timeframes: tuple[str, ...] = ("15m", "1h")
     bar_limit: int = 300
-    max_holding_hours: float = 6.0
+    max_holding_hours: float = 24.0
     # PnL day boundary: hours to add to UTC midnight to define "today".
     # 0 = UTC midnight; set 5.5 for IST so the day rolls over at local midnight.
     pnl_day_offset_hours: float = 0.0
@@ -101,7 +106,7 @@ class Settings:
     explore_epsilon: float = 0.2
     funding_refresh_seconds: int = 3600  # funding-rate history cache TTL
     funding_zscore_period: int = 20  # lookback for "extreme" funding detection
-    funding_zscore: float = 2.0      # fade funding only beyond this many std devs
+    funding_zscore: float = 1.5      # fade funding only beyond this many std devs
     funding_fade_rate: float = 0.02  # absolute fallback when history is unavailable
 
     # Indicators.
@@ -122,6 +127,19 @@ class Settings:
     tune_target_capture: float = 0.5
     tune_min_mult: float = 1.0
     tune_max_mult: float = 3.5
+
+    # Cross-sectional relative momentum: long the K strongest and short the K
+    # weakest symbols by `cross_sectional_lookback`-bar return, so the book bets
+    # on relative strength rather than absolute direction.
+    cross_sectional_k: int = 3
+    cross_sectional_lookback: int = 20
+    # Order-book L1 imbalance threshold: |bid_size - ask_size| / (bid+ask) above
+    # this is read as short-term directional pressure.
+    orderflow_imbalance: float = 0.6
+    # Backtest: walk-forward replay over `backtest_days` of history at the
+    # primary timeframe, sizing each synthetic trade at `backtest_notional`.
+    backtest_days: int = 30
+    backtest_notional: float = 1000.0
 
     loop_seconds: int = 30
     universe_refresh_seconds: int = 1800

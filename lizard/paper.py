@@ -106,9 +106,15 @@ class PaperBroker:
     ) -> Position:
         slip = self.slippage(entry_price)
         adverse = slip + half_spread
-        fill = entry_price + adverse if side == "long" else entry_price - adverse
+        maker = self.s.fill_mode == "maker"
+        fee_rate = self.s.maker_fee if maker else self.s.taker_fee
+        if maker:
+            slip = 0.0
+            fill = entry_price - half_spread if side == "long" else entry_price + half_spread
+        else:
+            fill = entry_price + adverse if side == "long" else entry_price - adverse
         notional = qty * contract_value * fill
-        fee = notional * self.s.taker_fee
+        fee = notional * fee_rate
         pos = Position(
             symbol=symbol,
             strategy=strategy,
@@ -151,17 +157,29 @@ class PaperBroker:
         if pos is None:
             return None
         closed_at = datetime.now(timezone.utc).isoformat()
-        exit_slip = self.slippage(exit_ref)
-        adverse = exit_slip + pos.half_spread
-        exit_price = exit_ref - adverse if pos.side == "long" else exit_ref + adverse
+        maker = self.s.fill_mode == "maker"
+        fee_rate = self.s.maker_fee if maker else self.s.taker_fee
+        if maker:
+            exit_slip = 0.0
+            exit_price = exit_ref + pos.half_spread if pos.side == "long" else exit_ref - pos.half_spread
+        else:
+            exit_slip = self.slippage(exit_ref)
+            adverse = exit_slip + pos.half_spread
+            exit_price = exit_ref - adverse if pos.side == "long" else exit_ref + adverse
         direction = 1.0 if pos.side == "long" else -1.0
         contracts = pos.qty * pos.contract_value
         # Gross is measured at the reference/mid prices; every execution cost is
-        # tracked explicitly below so the UI can show where PnL went.
+        # tracked explicitly below so the UI can show where PnL went. In maker
+        # mode there is no market-impact slippage and the spread is earned
+        # (a credit) rather than paid.
         gross = (exit_ref - pos.entry_ref) * direction * contracts
-        slippage_cost = (pos.entry_slippage + exit_slip) * contracts
-        spread_cost = (pos.half_spread + pos.half_spread) * contracts
-        exit_fee = pos.notional * self.s.taker_fee
+        if maker:
+            slippage_cost = 0.0
+            spread_cost = -(pos.half_spread + pos.half_spread) * contracts
+        else:
+            slippage_cost = (pos.entry_slippage + exit_slip) * contracts
+            spread_cost = (pos.half_spread + pos.half_spread) * contracts
+        exit_fee = pos.notional * fee_rate
         # Positive funding: longs pay shorts. Applied per settlement crossed.
         periods = self._funding_periods(pos.opened_at, closed_at)
         funding_cost = pos.funding_rate * pos.notional * periods

@@ -5,11 +5,13 @@ import logging
 import random
 from datetime import datetime, timedelta, timezone
 
+from .backtest import run_backtest
 from .config import Settings
 from .delta_client import DeltaClient
 from .delta_desk import DeltaDesk
 from .feed import DeltaFeed
-from .learning import plan, tuned_atr_stop_mult
+from .exits import excursions, scan_bars
+from .learning import apply_backtest_prior, plan, tuned_atr_stop_mult
 from .market import Market
 from .paper import PaperBroker, Position
 from .reconcile import parse_positions, total_balance
@@ -49,6 +51,8 @@ class Engine:
         self._reconcile_status: dict = {"enabled": False, "ok": False, "at": None,
                                         "balance": None, "positions": 0,
                                         "paper_balance": None, "drift": None, "error": None}
+        self._backtest_latest: dict | None = self.store.backtest_latest()
+        self._backtest_running: bool = False
 
     def close(self) -> None:
         self.feed.stop()
@@ -60,6 +64,35 @@ class Engine:
 
     def connection_test(self) -> dict:
         return self.client.connection_test()
+
+    def backtest_latest(self) -> dict | None:
+        return self._backtest_latest
+
+    def run_backtest(self) -> dict:
+        """Walk-forward replay over `backtest_days` of history; blocks while it runs."""
+        if self._backtest_running:
+            return {"ok": False, "error": "backtest already running"}
+        self._backtest_running = True
+        try:
+            symbols = self.market.symbols()
+            if not symbols:
+                return {"ok": False, "error": "empty universe"}
+            specs = self.market.product_specs()
+            bars = self.market.history_candles(symbols, self.s.timeframes[0], self.s.backtest_days)
+            result = run_backtest(self.s, symbols, bars, specs)
+            self.store.save_backtest(
+                result, {"days": self.s.backtest_days, "resolution": self.s.timeframes[0],
+                         "symbols": len(symbols), "notional": self.s.backtest_notional}
+            )
+            self._backtest_latest = result
+            log.info("backtest complete: %d symbols, %d days", len(symbols), self.s.backtest_days)
+            return {"ok": True, "backtest": result}
+        finally:
+            self._backtest_running = False
+
+    def _allocations(self, regime_stats: dict) -> dict:
+        allocs = plan(list(STRATEGIES.keys()), regime_stats, self.s, self._regime)
+        return apply_backtest_prior(allocs, self._backtest_latest, self.s)
 
     def set_trading(self, enabled: bool) -> None:
         self.trading_enabled = bool(enabled)
@@ -126,10 +159,23 @@ class Engine:
             series = funding.get(sym) or []
             context["funding_series"] = series
             context["funding_rate"] = series[-1] if series else 0.0
+        if "orderbook" in cls.endpoints and ticker:
+            context["best_bid"] = ticker.get("best_bid", 0.0)
+            context["best_ask"] = ticker.get("best_ask", 0.0)
+            context["bid_size"] = ticker.get("bid_size", 0.0)
+            context["ask_size"] = ticker.get("ask_size", 0.0)
         return context
+
+    def _regime_allows(self, cls) -> bool:
+        """A strategy with declared regimes is suppressed outside them."""
+        if not cls.regimes or self._regime == "neutral":
+            return True
+        return self._regime in cls.regimes
 
     def _best_signal(self, cls, name: str, sym: str, bars_by_tf: dict, ticker: dict | None,
                      funding: dict[str, list[float]] | None = None):
+        if not self._regime_allows(cls):
+            return None
         context = self._context(cls, sym, ticker, funding or {})
         tuned = self._tuned_settings(name)
         for tf in self.s.timeframes:
@@ -221,7 +267,9 @@ class Engine:
     def _detect_regime(self, bars_by_tf: dict[str, dict[str, list[dict]]]) -> tuple[str, float]:
         symbols = self.market.symbols()
         sym = symbols[0] if symbols else "BTCUSD"
-        tf = self.s.timeframes[-1]
+        # Use the shortest timeframe: it has the longest history window, which
+        # is what the long trend MA needs (the 1h candles only span ~7 days).
+        tf = self.s.timeframes[0]
         bars = bars_by_tf.get(tf, {}).get(sym)
         if bars and len(bars) > self.s.trend_ma:
             return detect_regime(bars, self.s)
@@ -253,7 +301,7 @@ class Engine:
         self._regime, self._regime_confidence = self._detect_regime(bars_by_tf)
         regime_stats = self.store.regime_stats()
         self._regime_stats = regime_stats
-        allocations = plan(list(STRATEGIES.keys()), regime_stats, s, self._regime)
+        allocations = self._allocations(regime_stats)
 
         open_positions = self.broker.positions
 
@@ -313,6 +361,39 @@ class Engine:
                     per_strategy[name] += 1
                     open_by_strategy[name] = open_by_strategy.get(name, 0) + 1
                     lifetime[name] = lifetime.get(name, 0) + 1
+
+            # Cross-sectional strategies rank the whole universe once per pass
+            # instead of acting per symbol.
+            for name in strategy_names:
+                cls = STRATEGIES[name]
+                gen = getattr(cls, "generate_universe", None)
+                if gen is None or not self._regime_allows(cls):
+                    continue
+                if per_strategy.get(name, 0) >= s.max_per_strategy:
+                    continue
+                if open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
+                    continue
+                try:
+                    universe_sigs = gen(cls(), symbols, bars_by_tf, self._tuned_settings(name), context=None)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("%s universe generate failed: %s", name, exc)
+                    continue
+                for sig in universe_sigs:
+                    if len(open_positions) >= s.max_open_positions:
+                        break
+                    if per_strategy.get(name, 0) >= s.max_per_strategy:
+                        break
+                    if open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
+                        break
+                    sym = sig.symbol
+                    if sym in open_positions:
+                        continue
+                    cv = specs.get(sym, {}).get("contract_value", 1.0)
+                    ticker = tickers.get(sym)
+                    if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"], regime=self._regime):
+                        per_strategy[name] = per_strategy.get(name, 0) + 1
+                        open_by_strategy[name] = open_by_strategy.get(name, 0) + 1
+                        lifetime[name] = lifetime.get(name, 0) + 1
 
             self._random_fill(symbols, specs, tickers, bars_by_tf, allocations)
 
@@ -454,61 +535,18 @@ class Engine:
                 scout_open += 1
 
     def _scan_bars(self, pos, bars: list[dict], opened_ts: float):
-        """Walk 1m bars after entry, oldest-first, to find which level was hit first.
+        """Walk bars after entry, oldest-first, to find which level was hit first.
 
         Also tracks the most favourable (`best`) and most adverse (`worst`) price
         seen while the position was open, for MFE/MAE. When a single bar spans
         both stop and target we assume the stop (the pessimistic ordering); gaps
         through a level fill at the bar open.
         """
-        best: float | None = None
-        worst: float | None = None
-        risk = abs(pos.entry_price - pos.stop_price)
-        trigger = self.s.trail_trigger_r * risk
-        trail = self.s.trail_distance_r * risk
-        for b in bars:
-            try:
-                t = float(b.get("time", 0))
-                o = float(b["open"])
-                h = float(b["high"])
-                low = float(b["low"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if t <= opened_ts:
-                continue
-            if pos.side == "long":
-                best = h if best is None else max(best, h)
-                worst = low if worst is None else min(worst, low)
-                eff_stop = pos.stop_price
-                if risk > 0 and best - pos.entry_price >= trigger:
-                    eff_stop = max(eff_stop, best - trail)
-                if low <= eff_stop:
-                    return min(eff_stop, o), ("trail" if eff_stop > pos.stop_price else "stop"), best, worst
-                if h >= pos.target_price:
-                    return max(pos.target_price, o), "target", best, worst
-            else:
-                best = low if best is None else min(best, low)
-                worst = h if worst is None else max(worst, h)
-                eff_stop = pos.stop_price
-                if risk > 0 and pos.entry_price - best >= trigger:
-                    eff_stop = min(eff_stop, best + trail)
-                if h >= eff_stop:
-                    return max(eff_stop, o), ("trail" if eff_stop < pos.stop_price else "stop"), best, worst
-                if low <= pos.target_price:
-                    return min(pos.target_price, o), "target", best, worst
-        return None, None, best, worst
+        return scan_bars(pos, bars, opened_ts, self.s)[:4]
 
     def _excursions(self, pos, best: float | None, worst: float | None) -> tuple[float, float]:
         """MFE/MAE in currency terms, measured from the actual entry fill."""
-        contracts = pos.qty * pos.contract_value
-        entry = pos.entry_price
-        if pos.side == "long":
-            mfe = max(0.0, ((best - entry) if best is not None else 0.0) * contracts)
-            mae = max(0.0, ((entry - worst) if worst is not None else 0.0) * contracts)
-        else:
-            mfe = max(0.0, ((entry - best) if best is not None else 0.0) * contracts)
-            mae = max(0.0, ((worst - entry) if worst is not None else 0.0) * contracts)
-        return mfe, mae
+        return excursions(pos, best, worst)
 
     def reconcile(self) -> None:
         now = datetime.now(timezone.utc)
@@ -575,7 +613,7 @@ class Engine:
         aggregate_stats = self.store.strategy_stats()
         self._recompute_tuning(aggregate_stats)
         regime_stats = self.store.regime_stats()
-        allocations = plan(list(STRATEGIES.keys()), regime_stats, self.s, self._regime)
+        allocations = self._allocations(regime_stats)
         open_by_strategy: dict[str, int] = {}
         for p in self.broker.positions.values():
             open_by_strategy[p.strategy] = open_by_strategy.get(p.strategy, 0) + 1
@@ -682,6 +720,7 @@ class Engine:
             "unrealized": round(unrealized_total, 2),
             "total_equity": round(self.broker.equity + unrealized_total, 2),
             "open_positions": len(self.broker.positions),
+            "universe": self.market.symbols(),
             "wallet": self.wallet_view(),
             "reconcile": self._reconcile_status,
             "live_positions": self._live_positions,

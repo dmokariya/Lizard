@@ -170,6 +170,33 @@ class Market:
                 out[sym] = bars
         return out
 
+    def history_candles(self, symbols: list[str], resolution: str, days: int, limit: int = 4000) -> dict[str, list[dict]]:
+        """A deep candle window (up to ~`days` back) per symbol, oldest-first.
+
+        The REST history endpoint caps responses at 4000 candles, so `days` is a
+        soft target — longer resolutions reach further back. Used for backtests.
+        """
+        end = int(time.time())
+        start = end - days * 24 * 60 * 60
+        out: dict[str, list[dict]] = {}
+
+        def fetch(sym: str) -> tuple[str, list[dict]]:
+            try:
+                bars = self.client.candles(sym, resolution=resolution, start_sec=start, end_sec=end) or []
+                bars.sort(key=lambda b: b.get("time", 0))
+                return sym, bars[-limit:]
+            except Exception as exc:  # noqa: BLE001
+                log.warning("history candles %s %s failed: %s", sym, resolution, exc)
+                return sym, []
+
+        workers = max(1, self.settings.fetch_workers)
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(fetch, sym): sym for sym in symbols}
+            for fut in as_completed(futures):
+                sym, bars = fut.result()
+                out[sym] = bars
+        return out
+
     def candles_since(
         self,
         symbols: list[str],

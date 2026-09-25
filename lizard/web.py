@@ -125,6 +125,10 @@ class Dashboard:
     def _feed_payload(self) -> dict:
         return self.engine.feed.snapshot()
 
+    def _backtest_payload(self) -> dict:
+        return {"running": self.engine._backtest_running,
+                "backtest": self.engine.backtest_latest()}
+
     def _delta_call(self, payload: dict) -> dict:
         key = str(payload.get("key") or "").strip()
         if not key:
@@ -189,6 +193,8 @@ class Dashboard:
                     self._json(dashboard._delta_payload(qs))
                 elif parsed.path == "/api/feed":
                     self._json(dashboard._feed_payload())
+                elif parsed.path == "/api/backtest":
+                    self._json(dashboard._backtest_payload())
                 elif parsed.path == "/api/logs":
                     self._json(dashboard._logs_payload(qs))
                 else:
@@ -226,6 +232,12 @@ class Dashboard:
                 elif self.path == "/api/reset":
                     dashboard.engine.request_reset()
                     self._json({"ok": True, "reset": True})
+                elif self.path == "/api/backtest":
+                    if dashboard.engine._backtest_running:
+                        self._json({"ok": False, "error": "backtest already running"})
+                    else:
+                        threading.Thread(target=dashboard.engine.run_backtest, daemon=True).start()
+                        self._json({"ok": True, "started": True})
                 elif self.path in ("/api/wallet/deposit", "/api/wallet/withdraw"):
                     body = self._body()
                     try:
@@ -367,7 +379,6 @@ td.num{font-variant-numeric:tabular-nums}
   <div class="status">
     <button class="btn start" id="btnStart" onclick="control('start')">&#9654; Start Trading</button>
     <button class="btn stop" id="btnStop" onclick="control('stop')">&#9632; Stop Trading</button>
-    <button class="btn" id="btnReset" onclick="control('reset')">Reset</button>
   </div>
 </div>
 
@@ -378,6 +389,7 @@ td.num{font-variant-numeric:tabular-nums}
   <button class="tab" data-view="exits">Exits</button>
   <button class="tab" data-view="learning">Learning</button>
   <button class="tab" data-view="decisions">Decisions</button>
+  <button class="tab" data-view="backtest">Backtest</button>
   <button class="tab" data-view="delta">Delta API</button>
   <button class="tab" data-view="feed">Live Feed</button>
   <button class="tab" data-view="logs">Logs</button>
@@ -389,8 +401,8 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="cards">
       <div class="card"><div class="label">Total Equity</div><div class="val" id="c_equity">—</div><div class="sub" id="c_equitySub">—</div></div>
       <div class="card"><div class="label">Realized PnL (net)</div><div class="val" id="c_realized">—</div><div class="sub" id="c_realizedSub">gross — − costs —</div></div>
-      <div class="card"><div class="label">Unrealized PnL</div><div class="val" id="c_unrealized">—</div><div class="sub" id="c_openSub">—</div></div>
-      <div class="card"><div class="label">Open Positions</div><div class="val" id="c_open">—</div><div class="sub">of universe</div></div>
+      <div class="card"><div class="label">Unrealized PnL</div><div class="val" id="c_unrealized">—</div><div class="sub">mark-to-market</div></div>
+      <div class="card"><div class="label">Open Positions</div><div class="val" id="c_open">—</div><div class="sub" id="c_openSub">—</div></div>
       <div class="card"><div class="label">Total Trades</div><div class="val" id="c_trades">—</div><div class="sub" id="c_winrate">—</div></div>
       <div class="card"><div class="label">Gross Realized</div><div class="val" id="c_grossrealized">—</div><div class="sub">before fees &amp; costs</div></div>
       <div class="card"><div class="label">Total Costs</div><div class="val neg" id="c_costs">—</div><div class="sub" id="c_costsSub">fees + slippage + funding</div></div>
@@ -560,6 +572,31 @@ td.num{font-variant-numeric:tabular-nums}
     </div>
   </section>
 
+  <section id="view-backtest" class="view">
+    <div class="section">
+      <div class="section-head">Backtest — walk-forward replay <span class="count" id="btStatus"></span></div>
+      <div class="controls">
+        <button class="btn" id="btnBacktest" onclick="runBacktest()">Run Backtest</button>
+        <span class="logpath" id="btMeta">Replays every candle strategy over recent history using the same signal + exit + cost logic as live.</span>
+      </div>
+      <div class="cards" id="btCards"></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Per-strategy (whole window) <span class="count" id="btCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Avg Capture</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th class="num">Gross</th><th class="num">Net</th></tr></thead>
+        <tbody id="btBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Per-regime <span class="count" id="btRegimeNote"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Regime</th><th>Strategy</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Profit Factor</th><th class="num">Expectancy</th></tr></thead>
+        <tbody id="btRegimeBody"></tbody>
+      </table></div>
+    </div>
+  </section>
+
   <section id="view-delta" class="view">
     <div class="cards" id="dlCards"></div>
     <div class="section">
@@ -682,6 +719,7 @@ function showView(name){
   else if(name==='exits') loadExits();
   else if(name==='learning') loadLearning();
   else if(name==='decisions') loadDecisions();
+  else if(name==='backtest') loadBacktest();
   else if(name==='delta') loadDelta();
   else if(name==='feed') loadFeed();
   else if(name==='logs') loadLogs('all');
@@ -1013,6 +1051,80 @@ async function loadDecisions(){
     <td class="reason">${esc(s.reason)}</td></tr>`).join('');
   document.getElementById('dcBody').innerHTML=rows||'<tr><td colspan="14" class="empty">No strategies</td></tr>';
   document.getElementById('dcCount').textContent=list.length+' decisions';
+}
+
+let btPoll=null;
+function btRow(s){
+  const pf=s.profit_factor==null||s.profit_factor===Infinity?'∞':Number(s.profit_factor).toFixed(2);
+  return `<tr><td>${esc(s.name)}</td><td class="num">${fmtInt(s.trades)}</td>`+
+    `<td class="num">${(s.win_rate*100).toFixed(1)}%</td>`+
+    `<td class="num ${cls(s.expectancy)}">${fmt(s.expectancy)}</td>`+
+    `<td class="num ${s.profit_factor>1?'pos':(s.profit_factor<1?'neg':'')}">${pf}</td>`+
+    `<td class="num ${cls(s.avg_capture)}">${(s.avg_capture*100).toFixed(1)}%</td>`+
+    `<td class="num pos">${fmt(s.avg_mfe)}</td><td class="num neg">${fmt(s.avg_mae)}</td>`+
+    `<td class="num ${cls(s.gross_pnl)}">${fmt(s.gross_pnl)}</td>`+
+    `<td class="num ${cls(s.net_pnl)}">${fmt(s.net_pnl)}</td></tr>`;
+}
+function renderBacktest(d){
+  const bt=d.backtest;
+  const st=document.getElementById('btStatus');
+  const btn=document.getElementById('btnBacktest');
+  if(d.running){
+    st.textContent='running…';
+    btn.disabled=true;
+  }else{
+    st.textContent=bt?('as of '+dt(bt.at)):'no run yet';
+    btn.disabled=false;
+  }
+  if(!bt){
+    document.getElementById('btMeta').textContent='No backtest run yet — click "Run Backtest" to replay recent history.';
+    document.getElementById('btCards').innerHTML='';
+    document.getElementById('btBody').innerHTML='<tr><td colspan="9" class="empty">No backtest yet</td></tr>';
+    document.getElementById('btCount').textContent='';
+    document.getElementById('btRegimeBody').innerHTML='<tr><td colspan="5" class="empty">No backtest yet</td></tr>';
+    document.getElementById('btRegimeNote').textContent='';
+    return;
+  }
+  document.getElementById('btMeta').textContent=fmtInt(bt.symbols)+' symbols · '+bt.days+'d window · '+bt.resolution+' bars · ref '+esc(bt.regime_ref);
+  const strats=bt.strategies||{};
+  const order=Object.entries(strats).sort((a,b)=>b[1].net_pnl-a[1].net_pnl);
+  const total=order.reduce((a,[,s])=>a+s.trades,0);
+  const cards=[
+    ['Symbols', fmtInt(bt.symbols), 'universe size', ''],
+    ['Window', bt.days+'d', bt.resolution+' bars', ''],
+    ['Synthetic trades', fmtInt(total), 'across all strategies', ''],
+    ['Best net', order.length?('$'+fmt(order[0][1].net_pnl)):'—', order.length?esc(order[0][0]):'', 'pos'],
+  ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
+  document.getElementById('btCards').innerHTML=cards;
+  document.getElementById('btBody').innerHTML=order.map(([name,s])=>btRow({name,...s})).join('')||'<tr><td colspan="9" class="empty">No trades</td></tr>';
+  document.getElementById('btCount').textContent=Object.keys(strats).length+' strategies';
+  const regs=bt.regimes||{};
+  const regRows=[];
+  for(const reg of Object.keys(regs)){
+    for(const [name,s] of Object.entries(regs[reg])){
+      if(!s.trades) continue;
+      const pf=s.profit_factor==null||s.profit_factor===Infinity?'∞':Number(s.profit_factor).toFixed(2);
+      regRows.push(`<tr><td><span class="badge ${esc(reg)}">${esc(reg)}</span></td><td>${esc(name)}</td>`+
+        `<td class="num">${fmtInt(s.trades)}</td><td class="num">${(s.win_rate*100).toFixed(1)}%</td>`+
+        `<td class="num ${s.profit_factor>1?'pos':(s.profit_factor<1?'neg':'')}">${pf}</td>`+
+        `<td class="num ${cls(s.expectancy)}">${fmt(s.expectancy)}</td></tr>`);
+    }
+  }
+  document.getElementById('btRegimeBody').innerHTML=regRows.join('')||'<tr><td colspan="5" class="empty">No per-regime trades</td></tr>';
+  document.getElementById('btRegimeNote').textContent='trend · mean_reversion · neutral';
+}
+async function loadBacktest(){
+  let d={};
+  try{ d=await (await fetch('/api/backtest')).json(); }catch(e){ return; }
+  renderBacktest(d);
+  if(d.running && !btPoll){ btPoll=setInterval(loadBacktest,3000); }
+  else if(!d.running && btPoll){ clearInterval(btPoll); btPoll=null; }
+}
+async function runBacktest(){
+  document.getElementById('btnBacktest').disabled=true;
+  document.getElementById('btStatus').textContent='starting…';
+  try{ await fetch('/api/backtest',{method:'POST'}); }catch(e){}
+  loadBacktest();
 }
 
 async function loadLogs(level){

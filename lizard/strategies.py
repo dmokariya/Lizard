@@ -37,9 +37,16 @@ class BaseStrategy:
     # exactly these so a strategy always consumes the data its name implies
     # (e.g. FundingFarmer reads the funding-rate history, not a price feed).
     endpoints: tuple[str, ...] = ("candles",)
+    # Market regimes the signal is valid in ("trend" / "mean_reversion"); empty
+    # means regime-agnostic. The engine suppresses the strategy outside these.
+    regimes: tuple[str, ...] = ()
 
     def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         raise NotImplementedError
+
+    def generate_universe(self, symbols: list[str], bars_by_tf: dict[str, dict[str, list[dict]]],
+                          settings: Settings, context: dict | None = None) -> list[Signal]:
+        return []
 
     def _sig(self, symbol: str, side: str, entry: float, stop: float, rr: float, reason: str) -> Signal:
         dist = abs(entry - stop)
@@ -54,6 +61,7 @@ class MomentumRider(BaseStrategy):
     """Trend following: price above trend MA and fast MA above slow MA."""
 
     name = "MomentumRider"
+    regimes = ("trend",)
 
     def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
@@ -80,6 +88,7 @@ class GoldenCross(BaseStrategy):
     """Fast/slow EMA crossover."""
 
     name = "GoldenCross"
+    regimes = ("trend",)
 
     def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
@@ -105,6 +114,7 @@ class BreakoutBlitz(BaseStrategy):
     """Breakout of N-period high/low."""
 
     name = "BreakoutBlitz"
+    regimes = ("trend",)
 
     def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
@@ -131,6 +141,7 @@ class ReversionReaper(BaseStrategy):
     """Z-score mean reversion."""
 
     name = "ReversionReaper"
+    regimes = ("mean_reversion",)
 
     def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
@@ -155,6 +166,7 @@ class RSISwing(BaseStrategy):
     """RSI overbought/oversold reversal."""
 
     name = "RSISwing"
+    regimes = ("mean_reversion",)
 
     def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
@@ -179,6 +191,7 @@ class SqueezePlay(BaseStrategy):
     """Bollinger Band squeeze then expansion breakout."""
 
     name = "SqueezePlay"
+    regimes = ("trend",)
 
     def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
@@ -205,6 +218,7 @@ class VolumeVortex(BaseStrategy):
     """Volume spike with a directional candle."""
 
     name = "VolumeVortex"
+    regimes = ("trend",)
 
     def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
@@ -231,6 +245,7 @@ class TrendTrail(BaseStrategy):
     """Supertrend direction flip."""
 
     name = "TrendTrail"
+    regimes = ("trend",)
 
     def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         a = _arrays(bars)
@@ -304,6 +319,86 @@ class FundingFarmer(BaseStrategy):
         return []
 
 
+class CrossSection(BaseStrategy):
+    """Cross-sectional relative momentum: long the strongest and short the
+    weakest symbols by recent return, so the book bets on relative strength
+    rather than absolute direction. Produced once per pass for the whole
+    universe (see generate_universe), not per symbol."""
+
+    name = "CrossSection"
+    regimes = ("trend",)
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
+        return []
+
+    def generate_universe(self, symbols: list[str], bars_by_tf: dict[str, dict[str, list[dict]]],
+                          settings: Settings, context: dict | None = None) -> list[Signal]:
+        tf = settings.timeframes[-1]
+        bars_map = bars_by_tf.get(tf, {})
+        lb = settings.cross_sectional_lookback
+        scored: list[tuple[float, str, float, float]] = []
+        for sym in symbols:
+            bars = bars_map.get(sym) or []
+            if len(bars) < lb + settings.atr_period + 2:
+                continue
+            a = _arrays(bars)
+            close = a["close"]
+            atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+            if np.isnan(atr_[-1]) or atr_[-1] <= 0:
+                continue
+            ret = float(close[-1] / close[-lb - 1] - 1.0)
+            scored.append((ret, sym, float(close[-1]), float(atr_[-1])))
+        if not scored:
+            return []
+        scored.sort(key=lambda x: x[0])
+        k = settings.cross_sectional_k
+        out: list[Signal] = []
+        for ret, sym, entry, atr_val in scored[:k]:
+            stop = entry + settings.atr_stop_mult * atr_val
+            out.append(self._sig(sym, "short", entry, stop, settings.reward_risk,
+                                 f"weakest {lb}-bar momentum {ret:.1%}"))
+        for ret, sym, entry, atr_val in scored[-k:]:
+            stop = entry - settings.atr_stop_mult * atr_val
+            out.append(self._sig(sym, "long", entry, stop, settings.reward_risk,
+                                 f"strongest {lb}-bar momentum {ret:.1%}"))
+        return out
+
+
+class OrderFlow(BaseStrategy):
+    """Order-book L1 imbalance: a large resting bid vs ask is read as short-term
+    buying pressure (and vice versa). Uses live top-of-book sizes, so this is a
+    microstructure signal rather than a price indicator."""
+
+    name = "OrderFlow"
+    endpoints = ("candles", "orderbook")
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
+        a = _arrays(bars)
+        if a["n"] < settings.atr_period + 2:
+            return []
+        close = a["close"]
+        atr_ = ind.atr(a["high"], a["low"], close, settings.atr_period)
+        if np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        ctx = context or {}
+        bid = float(ctx.get("best_bid") or 0.0)
+        ask = float(ctx.get("best_ask") or 0.0)
+        bid_sz = float(ctx.get("bid_size") or 0.0)
+        ask_sz = float(ctx.get("ask_size") or 0.0)
+        if bid <= 0 or ask <= 0 or bid_sz <= 0 or ask_sz <= 0:
+            return []
+        imbalance = (bid_sz - ask_sz) / (bid_sz + ask_sz)
+        thr = settings.orderflow_imbalance
+        entry = float(close[-1])
+        if imbalance >= thr:
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "long", entry, stop, settings.reward_risk, f"bid wall {imbalance:.2f}")]
+        if imbalance <= -thr:
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "short", entry, stop, settings.reward_risk, f"ask wall {imbalance:.2f}")]
+        return []
+
+
 class RandomScout(BaseStrategy):
     """Pure random-direction baseline: always produces a coin-flip test trade.
 
@@ -341,6 +436,8 @@ STRATEGIES: dict[str, type[BaseStrategy]] = {
         VolumeVortex,
         TrendTrail,
         FundingFarmer,
+        CrossSection,
+        OrderFlow,
         RandomScout,
     )
 }
