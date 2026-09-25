@@ -329,6 +329,13 @@ a{color:var(--accent)}
 .card .label{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.5px;margin-bottom:7px}
 .card .val{font-size:22px;font-weight:700}
 .card .sub{color:var(--muted);font-size:11px;margin-top:4px}
+.card.clickable{cursor:pointer}
+.card.clickable:hover{border-color:var(--accent)}
+.qpanel{margin-top:-10px}
+.qrow{padding:12px 18px;border-bottom:1px solid var(--border)}
+.qrow:last-child{border-bottom:none}
+.qrow .qlabel{font-weight:700;font-size:13px}
+.qrow .qdetail{color:var(--muted);font-size:12px;margin-top:4px;white-space:pre-wrap}
 .pos{color:var(--green)} .neg{color:var(--red)}
 .section{background:var(--panel);border:1px solid var(--border);border-radius:12px;margin-bottom:18px;overflow:hidden}
 .section-head{display:flex;align-items:center;gap:10px;padding:13px 18px;border-bottom:1px solid var(--border);font-weight:700;font-size:13px;letter-spacing:.3px}
@@ -402,13 +409,18 @@ td.num{font-variant-numeric:tabular-nums}
       <div class="card"><div class="label">Total Equity</div><div class="val" id="c_equity">—</div><div class="sub" id="c_equitySub">—</div></div>
       <div class="card"><div class="label">Realized PnL (net)</div><div class="val" id="c_realized">—</div><div class="sub" id="c_realizedSub">gross — − costs —</div></div>
       <div class="card"><div class="label">Unrealized PnL</div><div class="val" id="c_unrealized">—</div><div class="sub">mark-to-market</div></div>
+      <div class="card"><div class="label">Today PnL (net)</div><div class="val" id="c_today">—</div><div class="sub" id="c_todaySub">today's closed trades</div></div>
       <div class="card"><div class="label">Open Positions</div><div class="val" id="c_open">—</div><div class="sub" id="c_openSub">—</div></div>
       <div class="card"><div class="label">Total Trades</div><div class="val" id="c_trades">—</div><div class="sub" id="c_winrate">—</div></div>
-      <div class="card"><div class="label">Gross Realized</div><div class="val" id="c_grossrealized">—</div><div class="sub">before fees &amp; costs</div></div>
-      <div class="card"><div class="label">Total Costs</div><div class="val neg" id="c_costs">—</div><div class="sub" id="c_costsSub">fees + slippage + funding</div></div>
+      <div class="card"><div class="label">Regime</div><div class="val" id="c_regime">—</div><div class="sub" id="c_regimeSub">drives allocation</div></div>
       <div class="card"><div class="label">Book Leverage</div><div class="val" id="c_lev">—</div><div class="sub" id="c_levSub">gross exposure</div></div>
       <div class="card"><div class="label">Entry Skips</div><div class="val" id="c_skips">—</div><div class="sub" id="c_skipsSub">cooldown / width gate</div></div>
-      <div class="card"><div class="label">Open Questions</div><div class="val" id="c_questions">—</div><div class="sub" id="c_questionsSub">tap for details</div></div>
+      <div class="card clickable" id="c_questionsCard" onclick="toggleQuestions()"><div class="label">Open Questions</div><div class="val" id="c_questions">—</div><div class="sub" id="c_questionsSub">no open questions</div></div>
+    </div>
+
+    <div class="section qpanel" id="questionsPanel" style="display:none">
+      <div class="section-head">Open Questions <span class="count">what the engine wants a human to look at</span></div>
+      <div id="questionsBody"></div>
     </div>
 
     <div class="section">
@@ -689,6 +701,8 @@ const excursionCells = (t) => `<td class="num pos">${fmt(t.mfe)}</td>`+
   `<td class="num ${cls(t.return_pct)}">${fmt(t.return_pct)}%</td>`;
 
 let currentView='overview';
+let questionsOpen=false;
+let lastSnapshot=null;
 let tradeOffset=0;
 const tradeLimit=100;
 const tradeFilters={strategy:'',reason:'',q:''};
@@ -785,25 +799,46 @@ async function walletTx(kind){
   if(d.ok) poll();
 }
 
+function renderQuestions(qs){
+  const body=document.getElementById('questionsBody');
+  if(!body) return;
+  body.innerHTML=(qs||[]).map(q=>`<div class="qrow"><div class="qlabel">${esc(q.label)}</div>`+
+    `<div class="qdetail">${esc(q.detail||'')}</div></div>`).join('')
+    ||'<div class="qrow qdetail">No open questions — everything looks nominal.</div>';
+}
+
+function toggleQuestions(){
+  questionsOpen=!questionsOpen;
+  const panel=document.getElementById('questionsPanel');
+  if(panel) panel.style.display=questionsOpen?'block':'none';
+}
+
 function renderOverview(d){
+  lastSnapshot=d;
   document.getElementById('c_equity').textContent='$'+fmt(d.total_equity);
   document.getElementById('c_equitySub').textContent='base $'+fmt(d.equity);
   renderWallet(d.wallet||{});
   renderLive(d.reconcile||{}, d.live_positions||[]);
   const c=d.costs||{};
-  document.getElementById('c_realized').textContent='$'+pnl(c.net_pnl);
-  document.getElementById('c_realized').className='val '+cls(c.net_pnl);
+  document.getElementById('c_realized').textContent='$'+pnl(d.realized);
+  document.getElementById('c_realized').className='val '+cls(d.realized);
   document.getElementById('c_realizedSub').textContent='gross $'+pnl(c.gross_pnl)+' − costs $'+fmt(c.total_cost);
   document.getElementById('c_unrealized').textContent='$'+pnl(d.unrealized);
   document.getElementById('c_unrealized').className='val '+cls(d.unrealized);
+  const td=d.pnl_day||{};
+  document.getElementById('c_today').textContent='$'+pnl(td.net_pnl);
+  document.getElementById('c_today').className='val '+cls(td.net_pnl);
+  document.getElementById('c_todaySub').textContent=fmtInt(td.trades||0)+' closed · '+((td.win_rate||0)*100).toFixed(0)+'% win · costs $'+fmt(td.total_cost);
+  const opos=d.positions||[];
+  const longs=opos.filter(p=>p.side==='long').length;
   document.getElementById('c_open').textContent=d.open_positions;
-  document.getElementById('c_openSub').textContent=(d.universe||[]).length+' symbols';
+  document.getElementById('c_openSub').textContent=longs+' long · '+(opos.length-longs)+' short · '+(d.universe||[]).length+' symbols';
   document.getElementById('c_trades').textContent=d.total_trades;
   document.getElementById('c_winrate').textContent='win rate '+(d.total_win_rate*100).toFixed(1)+'%';
-  document.getElementById('c_grossrealized').textContent='$'+pnl(c.gross_pnl);
-  document.getElementById('c_grossrealized').className='val '+cls(c.gross_pnl);
-  document.getElementById('c_costs').textContent='$'+fmt(c.total_cost);
-  document.getElementById('c_costsSub').textContent='fees $'+fmt(c.fees)+' · exec $'+fmt(c.execution_cost)+' · funding $'+fmt(c.funding);
+  const rg=(d.regime||'neutral');
+  document.getElementById('c_regime').textContent=rg.charAt(0).toUpperCase()+rg.slice(1);
+  document.getElementById('c_regime').className='val '+(rg==='bull'?'pos':rg==='bear'?'neg':'');
+  document.getElementById('c_regimeSub').textContent='confidence '+((d.regime_confidence||0)*100).toFixed(0)+'% · drives allocation';
   document.getElementById('c_lev').textContent=(d.book_leverage||0).toFixed(2)+'x / '+(d.max_total_leverage||0)+'x';
   document.getElementById('c_levSub').textContent='gross $'+fmt(d.gross_exposure)+' · '+((d.notional_frac||0)*100).toFixed(0)+'%/pos';
   const sk=d.skips||{};
@@ -811,7 +846,8 @@ function renderOverview(d){
   document.getElementById('c_skipsSub').textContent='blocked re-entry '+((d.reentry_cooldown_min||0))+'min · risk ≥ '+((d.min_risk_cost_mult||0)).toFixed(1)+'× round-trip cost';
   const qs=d.questions||[];
   document.getElementById('c_questions').textContent=qs.length;
-  document.getElementById('c_questionsSub').textContent=qs.map(q=>q.label).join(' · ')||'no open questions';
+  document.getElementById('c_questionsSub').textContent=qs.length?('click to view '+qs.length+' item'+(qs.length>1?'s':'')):'no open questions';
+  renderQuestions(qs);
   const cg=Math.abs(c.gross_pnl)||0;
   const costRows=`<tr><td class="reason">Gross PnL (pre-cost)</td>`+
     `<td class="num ${cls(c.gross_pnl)}">${pnl(c.gross_pnl)}</td><td class="num">—</td><td class="num">—</td></tr>`+

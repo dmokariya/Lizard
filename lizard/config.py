@@ -108,6 +108,8 @@ class Settings:
     funding_zscore_period: int = 20  # lookback for "extreme" funding detection
     funding_zscore: float = 1.5      # fade funding only beyond this many std devs
     funding_fade_rate: float = 0.02  # absolute fallback when history is unavailable
+    funding_stop_mult: float = 6.0   # carry trades hold with a wide stop to collect funding
+    funding_holding_hours: float = 72.0  # FundingFarmer holds through multiple settlements
 
     # Indicators.
     atr_period: int = 14
@@ -140,6 +142,9 @@ class Settings:
     # primary timeframe, sizing each synthetic trade at `backtest_notional`.
     backtest_days: int = 30
     backtest_notional: float = 1000.0
+    backtest_resolution: str = "15m"  # override to "4h"/"1d" for longer-horizon replays
+    # Archive top-of-book snapshots for future microstructure backtests.
+    book_archive_seconds: int = 300
 
     loop_seconds: int = 30
     universe_refresh_seconds: int = 1800

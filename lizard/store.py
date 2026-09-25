@@ -47,6 +47,16 @@ CREATE TABLE IF NOT EXISTS backtest (
     params TEXT NOT NULL,
     result TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS book_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    best_bid REAL NOT NULL DEFAULT 0,
+    best_ask REAL NOT NULL DEFAULT 0,
+    bid_size REAL NOT NULL DEFAULT 0,
+    ask_size REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_book_symbol_at ON book_snapshots(symbol, at);
 """
 
 # Columns added after the initial schema; existing databases are migrated in
@@ -374,6 +384,34 @@ class Store:
         return {"day": start.strftime("%Y-%m-%d"), "boundary": boundary,
                 "today": today_b, "old": old_b, "all": all_b}
 
+    def today_summary(self, day_offset_hours: float = 0.0) -> dict:
+        """Cheap aggregate for the Overview 'today' card (no trade lists)."""
+        now = datetime.now(timezone.utc)
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(hours=day_offset_hours)
+        with self._lock:
+            r = self.conn.execute(
+                """
+                SELECT COUNT(*) AS trades,
+                       COALESCE(SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                       COALESCE(SUM(gross_pnl), 0.0) AS gross_pnl,
+                       COALESCE(SUM(pnl), 0.0) AS net_pnl,
+                       COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost
+                FROM trades WHERE julianday(closed_at) >= julianday(?)
+                """,
+                (start.isoformat(),),
+            ).fetchone()
+        trades = r["trades"] or 0
+        wins = r["wins"] or 0
+        return {
+            "day": start.strftime("%Y-%m-%d"),
+            "trades": trades,
+            "wins": wins,
+            "gross_pnl": r["gross_pnl"] or 0.0,
+            "net_pnl": r["net_pnl"] or 0.0,
+            "total_cost": r["total_cost"] or 0.0,
+            "win_rate": (wins / trades) if trades else 0.0,
+        }
+
     def excursion_summary(self) -> dict:
         """Aggregate MFE/MAE and return-on-invested-capital across closed trades."""
         with self._lock:
@@ -528,3 +566,16 @@ class Store:
             return None
         result["params"] = json.loads(row["params"])
         return result
+
+    def record_book_snapshots(self, at: str, rows: list[dict]) -> None:
+        """Archive top-of-book snapshots (for future microstructure backtests)."""
+        if not rows:
+            return
+        with self._lock:
+            self.conn.executemany(
+                "INSERT INTO book_snapshots (at, symbol, best_bid, best_ask, bid_size, ask_size)"
+                " VALUES (?,?,?,?,?,?)",
+                [(at, r["symbol"], r.get("best_bid", 0.0), r.get("best_ask", 0.0),
+                  r.get("bid_size", 0.0), r.get("ask_size", 0.0)) for r in rows],
+            )
+            self.conn.commit()

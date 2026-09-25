@@ -28,6 +28,38 @@ def _round_trip(settings: Settings) -> float:
     return 2.0 * settings.taker_fee + 2.0 * (settings.slippage_bps / 10_000.0) + settings.spread_bps / 10_000.0
 
 
+def _scan_exit(pos, bars: list[dict], opened_ts: float, settings: Settings, max_hold_hours: float):
+    """Exit determination including the max-holding time-out.
+
+    Reuses `scan_bars` for stop/target/trail, then forces a "time" exit at
+    `opened_ts + max_hold_hours` when no level is hit first.
+    """
+    exit_ref, reason, best, worst, exit_t = scan_bars(pos, bars, opened_ts, settings)
+    if exit_ref is not None:
+        return exit_ref, reason, best, worst, exit_t
+    limit = opened_ts + max_hold_hours * 3600.0
+    best = worst = None
+    for b in bars:
+        try:
+            t = float(b.get("time", 0))
+            o = float(b["open"])
+            h = float(b["high"])
+            low = float(b["low"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if t <= opened_ts:
+            continue
+        if pos.side == "long":
+            best = h if best is None else max(best, h)
+            worst = low if worst is None else min(worst, low)
+        else:
+            best = low if best is None else min(best, low)
+            worst = h if worst is None else max(worst, h)
+        if t >= limit:
+            return o, "time", best, worst, t
+    return None, None, best, worst, None
+
+
 def _stats(rows: list[dict]) -> dict:
     trades = len(rows)
     if not trades:
@@ -92,7 +124,7 @@ def _walk_strategy(name: str, cls, sym: str, bars: list[dict], settings: Setting
         half_spread = entry * settings.spread_bps / 10_000.0 / 2.0
         pos = broker.open(sym, name, sig.side, qty, entry, stop, sig.target_price, cv, sig.reason,
                           half_spread=half_spread, funding_rate=0.0)
-        exit_ref, reason, best, worst, exit_t = scan_bars(pos, bars, t, settings)
+        exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars, t, settings, settings.max_holding_hours)
         free_after = exit_t if exit_t is not None else float("inf")
         if exit_ref is None:
             continue
@@ -157,9 +189,9 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
             continue
         scored.sort(key=lambda x: x[0])
         k = settings.cross_sectional_k
-        picks = [(sym, "short", entry, entry + settings.atr_stop_mult * a, cv)
+        picks = [(sym, "long", entry, entry - settings.atr_stop_mult * a, cv)
                  for _, sym, entry, a, cv in scored[:k]] + \
-                [(sym, "long", entry, entry - settings.atr_stop_mult * a, cv)
+                [(sym, "short", entry, entry + settings.atr_stop_mult * a, cv)
                  for _, sym, entry, a, cv in scored[-k:]]
         for sym, side, entry, stop, cv in picks:
             if t <= free_after.get(sym, float("-inf")):
@@ -175,7 +207,7 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
             bars_sym = bars_by_sym.get(sym) or []
             pos = broker.open(sym, name, side, qty, entry, stop, target, cv, "relative momentum",
                               half_spread=half_spread, funding_rate=0.0)
-            exit_ref, reason, best, worst, exit_t = scan_bars(pos, bars_sym, t, settings)
+            exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars_sym, t, settings, settings.max_holding_hours)
             free_after[sym] = exit_t if exit_t is not None else float("inf")
             if exit_ref is None:
                 continue
@@ -190,9 +222,66 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
             per_regime.setdefault((name, reg), []).append(row)
 
 
+def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: list[float],
+                  funding_rates: list[float], settings: Settings, specs: dict, regime_at,
+                  per_strategy: dict, per_regime: dict, broker: PaperBroker) -> None:
+    """Backtest FundingFarmer against historical funding rates (carry)."""
+    if not bars or not funding_rates:
+        return
+    cv = (specs.get(sym) or {}).get("contract_value", 1.0) or 1.0
+    bl = settings.bar_limit
+    free_after = float("-inf")
+    for i in range(len(bars)):
+        t = float(bars[i].get("time", 0))
+        if t <= free_after:
+            continue
+        reg = regime_at(t)
+        if cls.regimes and reg != "neutral" and reg not in cls.regimes:
+            continue
+        j = bisect.bisect_right(funding_times, t)
+        if j == 0:
+            continue
+        window = bars[max(0, i + 1 - bl):i + 1]
+        context = {"funding_series": funding_rates[:j][-100:], "funding_rate": funding_rates[j - 1]}
+        try:
+            sigs = cls().generate(sym, window, settings, context=context)
+        except Exception:  # noqa: BLE001
+            continue
+        if not sigs:
+            continue
+        sig = sigs[0]
+        entry = float(sig.entry_price)
+        stop = float(sig.stop_price)
+        if entry <= 0 or stop <= 0 or entry == stop:
+            continue
+        dist = abs(entry - stop)
+        if settings.min_risk_cost_mult > 0 and dist / entry < settings.min_risk_cost_mult * _round_trip(settings):
+            continue
+        qty = int(settings.backtest_notional / (cv * entry))
+        if qty < 1:
+            continue
+        half_spread = entry * settings.spread_bps / 10_000.0 / 2.0
+        pos = broker.open(sym, name, sig.side, qty, entry, stop, sig.target_price, cv, sig.reason,
+                          half_spread=half_spread, funding_rate=funding_rates[j - 1])
+        exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars, t, settings, settings.funding_holding_hours)
+        free_after = exit_t if exit_t is not None else float("inf")
+        if exit_ref is None:
+            continue
+        fill = broker.close(sym, exit_ref, reason)
+        if fill is None:
+            continue
+        fill.mfe, fill.mae = excursions(pos, best, worst)
+        row = {"symbol": sym, "side": pos.side, "pnl": fill.pnl, "gross_pnl": fill.gross_pnl,
+               "mfe": fill.mfe, "mae": fill.mae, "return_pct": fill.return_pct,
+               "notional": fill.notional, "reason": reason, "regime": reg, "opened_at": t}
+        per_strategy.setdefault(name, []).append(row)
+        per_regime.setdefault((name, reg), []).append(row)
+
+
 def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
-                 specs: dict, regime_ref: str | None = None) -> dict:
-    """Walk-forward replay of the candle strategies over historical bars.
+                 specs: dict, regime_ref: str | None = None,
+                 funding_by_sym: dict[str, list[tuple[float, float]]] | None = None) -> dict:
+    """Walk-forward replay of the candle + funding strategies over historical bars.
 
     Reuses the same signal, exit (`scan_bars`) and cost (`PaperBroker`) logic as
     the live engine so the results are comparable, and returns per-strategy and
@@ -222,7 +311,15 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
 
     _walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at, per_strategy, per_regime, broker)
 
-    all_names = (*_BACKTEST_STRATEGIES, "CrossSection")
+    if funding_by_sym:
+        cls = STRATEGIES["FundingFarmer"]
+        for sym in symbols:
+            series = funding_by_sym.get(sym) or []
+            _walk_funding("FundingFarmer", cls, sym, bars_by_sym.get(sym) or [],
+                          [x[0] for x in series], [x[1] for x in series],
+                          settings, specs, regime_at, per_strategy, per_regime, broker)
+
+    all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer")
     strategy_out = {n: _stats(per_strategy.get(n, [])) for n in all_names}
     regime_out: dict[str, dict] = {}
     for reg in ("trend", "mean_reversion", "neutral"):
@@ -230,7 +327,7 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
 
     return {
         "at": datetime.now(timezone.utc).isoformat(),
-        "resolution": settings.timeframes[0],
+        "resolution": settings.backtest_resolution,
         "days": settings.backtest_days,
         "symbols": len(symbols),
         "regime_ref": ref,

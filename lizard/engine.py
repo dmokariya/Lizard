@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import random
+import time
 from datetime import datetime, timedelta, timezone
 
 from .backtest import run_backtest
@@ -53,6 +54,7 @@ class Engine:
                                         "paper_balance": None, "drift": None, "error": None}
         self._backtest_latest: dict | None = self.store.backtest_latest()
         self._backtest_running: bool = False
+        self._last_book_archive: float = 0.0
 
     def close(self) -> None:
         self.feed.stop()
@@ -78,10 +80,11 @@ class Engine:
             if not symbols:
                 return {"ok": False, "error": "empty universe"}
             specs = self.market.product_specs()
-            bars = self.market.history_candles(symbols, self.s.timeframes[0], self.s.backtest_days)
-            result = run_backtest(self.s, symbols, bars, specs)
+            bars = self.market.history_candles(symbols, self.s.backtest_resolution, self.s.backtest_days)
+            funding_by_sym = self.market.funding_history_deep(symbols, self.s.backtest_days)
+            result = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym)
             self.store.save_backtest(
-                result, {"days": self.s.backtest_days, "resolution": self.s.timeframes[0],
+                result, {"days": self.s.backtest_days, "resolution": self.s.backtest_resolution,
                          "symbols": len(symbols), "notional": self.s.backtest_notional}
             )
             self._backtest_latest = result
@@ -93,6 +96,21 @@ class Engine:
     def _allocations(self, regime_stats: dict) -> dict:
         allocs = plan(list(STRATEGIES.keys()), regime_stats, self.s, self._regime)
         return apply_backtest_prior(allocs, self._backtest_latest, self.s)
+
+    def _archive_book(self, tickers: dict[str, dict]) -> None:
+        """Throttled archive of top-of-book quotes for future microstructure backtests."""
+        now = time.monotonic()
+        if self.s.book_archive_seconds <= 0 or now - self._last_book_archive < self.s.book_archive_seconds:
+            return
+        rows = [
+            {"symbol": sym, "best_bid": t.get("best_bid", 0.0), "best_ask": t.get("best_ask", 0.0),
+             "bid_size": t.get("bid_size", 0.0), "ask_size": t.get("ask_size", 0.0)}
+            for sym, t in tickers.items()
+            if (t.get("best_bid") or 0) > 0 and (t.get("best_ask") or 0) > 0
+        ]
+        if rows:
+            self.store.record_book_snapshots(datetime.now(timezone.utc).isoformat(), rows)
+        self._last_book_archive = now
 
     def set_trading(self, enabled: bool) -> None:
         self.trading_enabled = bool(enabled)
@@ -129,7 +147,7 @@ class Engine:
             "deposits": round(summary["deposits"], 2),
             "withdrawals": round(summary["withdrawals"], 2),
             "net_deposits": round(summary["net_deposits"], 2),
-            "realized_pnl": round(self.broker.realized, 2),
+            "realized_pnl": round(summary["realized_pnl"], 2),
             "transactions": self.store.wallet_transactions(100),
             "live": bool(self.s.live_trading),
         }
@@ -286,6 +304,7 @@ class Engine:
         tickers = self.market.tickers_map(symbols)
         self._last_tickers = tickers
         self.feed.set_symbols(symbols[:10])
+        self._archive_book(tickers)
 
         if self.s.live_trading:
             # Live mode: the broker mirrors the provider, so paper trading is
@@ -398,6 +417,7 @@ class Engine:
             self._random_fill(symbols, specs, tickers, bars_by_tf, allocations)
 
         self.reconcile()
+        self._check_drawdown()
         self.refresh_desk()
         self.last_pass_at = datetime.now(timezone.utc)
 
@@ -571,7 +591,8 @@ class Engine:
                     held = now - datetime.fromisoformat(pos.opened_at)
                 except ValueError:
                     held = timedelta(0)
-                if held > timedelta(hours=self.s.max_holding_hours):
+                max_hold = self.s.funding_holding_hours if pos.strategy == "FundingFarmer" else self.s.max_holding_hours
+                if held > timedelta(hours=max_hold):
                     ticker = self._last_tickers.get(sym)
                     exit_ref, reason = self._mid(ticker, pos.entry_price), "time"
             if exit_ref is None:
@@ -711,12 +732,11 @@ class Engine:
         trades = self.store.list_trades(200)
         total_trades = sum(st["trades"] for st in strategies)
         total_wins = sum(st["wins"] for st in strategies)
-        gross_pnl = sum(st["gross_pnl"] for st in strategies)
 
         return {
             "trading": self.trading_enabled,
             "equity": round(self.broker.equity, 2),
-            "realized": round(self.broker.realized, 2),
+            "realized": round(costs["net_pnl"], 2),
             "unrealized": round(unrealized_total, 2),
             "total_equity": round(self.broker.equity + unrealized_total, 2),
             "open_positions": len(self.broker.positions),
@@ -736,12 +756,9 @@ class Engine:
             "total_trades": total_trades,
             "total_wins": total_wins,
             "total_win_rate": round(total_wins / total_trades, 3) if total_trades else 0.0,
-            "total_pnl": round(gross_pnl, 2),
             "costs": costs,
             "excursions": excursions,
-            "gross_realized": round(costs["gross_pnl"], 2),
-            "total_cost": round(costs["total_cost"], 2),
-            "net_realized": round(costs["net_pnl"], 2),
+            "pnl_day": self.store.today_summary(self.s.pnl_day_offset_hours),
             "strategies": strategies,
             "regime": self._regime,
             "regime_confidence": round(self._regime_confidence, 3),

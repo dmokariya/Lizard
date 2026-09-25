@@ -145,6 +145,32 @@ class Market:
         series = self.funding_history(symbols)
         return {s: (series.get(s) or [0.0])[-1] for s in symbols}
 
+    def funding_history_deep(self, symbols: list[str], days: int = 30) -> dict[str, list[tuple[float, float]]]:
+        """Funding-rate history per symbol over `days`, as (time, rate) oldest-first.
+
+        Used to backtest FundingFarmer against historical carry.
+        """
+        end = int(time.time())
+        start = end - days * 24 * 3600
+        out: dict[str, list[tuple[float, float]]] = {}
+
+        def fetch(sym: str) -> tuple[str, list[tuple[float, float]]]:
+            try:
+                bars = self.client.candles(f"FUNDING:{sym}", resolution="1h", start_sec=start, end_sec=end) or []
+                bars.sort(key=lambda b: b.get("time", 0))
+                return sym, [(float(b["time"]), _f(b.get("close"))) for b in bars if b.get("close") is not None]
+            except Exception as exc:  # noqa: BLE001
+                log.debug("funding deep %s failed: %s", sym, exc)
+                return sym, []
+
+        workers = max(1, self.settings.fetch_workers)
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futures = {ex.submit(fetch, sym): sym for sym in symbols}
+            for fut in as_completed(futures):
+                sym, series = fut.result()
+                out[sym] = series
+        return out
+
     def candles(self, symbols: list[str], resolution: str, limit: int) -> dict[str, list[dict]]:
         """Most-recent `limit` candles per symbol, oldest-first.
 

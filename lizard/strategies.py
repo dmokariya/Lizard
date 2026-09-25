@@ -302,31 +302,31 @@ class FundingFarmer(BaseStrategy):
 
         if z is not None:
             if z <= -settings.funding_zscore:
-                stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+                stop = self._atr_stop("long", entry, float(atr_[-1]), settings.funding_stop_mult)
                 return [self._sig(symbol, "long", entry, stop, settings.reward_risk, f"funding extreme low z={z:.2f}")]
             if z >= settings.funding_zscore:
-                stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+                stop = self._atr_stop("short", entry, float(atr_[-1]), settings.funding_stop_mult)
                 return [self._sig(symbol, "short", entry, stop, settings.reward_risk, f"funding extreme high z={z:.2f}")]
             return []
 
         thr = settings.funding_fade_rate
         if rate <= -thr:
-            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.funding_stop_mult)
             return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "negative funding")]
         if rate >= thr:
-            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.funding_stop_mult)
             return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "positive funding")]
         return []
 
 
 class CrossSection(BaseStrategy):
-    """Cross-sectional relative momentum: long the strongest and short the
-    weakest symbols by recent return, so the book bets on relative strength
-    rather than absolute direction. Produced once per pass for the whole
-    universe (see generate_universe), not per symbol."""
+    """Cross-sectional mean-reversion: long the weakest and short the strongest
+    symbols by recent return, betting that short-horizon relative moves fade.
+    Produced once per pass for the whole universe (see generate_universe), not
+    per symbol."""
 
     name = "CrossSection"
-    regimes = ("trend",)
+    regimes = ("mean_reversion",)
 
     def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         return []
@@ -354,12 +354,12 @@ class CrossSection(BaseStrategy):
         k = settings.cross_sectional_k
         out: list[Signal] = []
         for ret, sym, entry, atr_val in scored[:k]:
-            stop = entry + settings.atr_stop_mult * atr_val
-            out.append(self._sig(sym, "short", entry, stop, settings.reward_risk,
-                                 f"weakest {lb}-bar momentum {ret:.1%}"))
-        for ret, sym, entry, atr_val in scored[-k:]:
             stop = entry - settings.atr_stop_mult * atr_val
             out.append(self._sig(sym, "long", entry, stop, settings.reward_risk,
+                                 f"weakest {lb}-bar momentum {ret:.1%}"))
+        for ret, sym, entry, atr_val in scored[-k:]:
+            stop = entry + settings.atr_stop_mult * atr_val
+            out.append(self._sig(sym, "short", entry, stop, settings.reward_risk,
                                  f"strongest {lb}-bar momentum {ret:.1%}"))
         return out
 
