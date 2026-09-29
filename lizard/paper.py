@@ -233,8 +233,10 @@ class PaperBroker:
             spread_cost = (pos.half_spread + pos.half_spread) * contracts
         exit_fee = pos.notional * fee_rate
         # Positive funding: longs pay shorts. Applied per settlement crossed.
+        # Delta quotes funding_rate as a PERCENT (e.g. 0.01 == 0.01% per
+        # settlement), so convert to a fraction before applying to notional.
         periods = self._funding_periods(pos.opened_at, closed_at)
-        funding_cost = pos.funding_rate * pos.notional * periods
+        funding_cost = (pos.funding_rate / 100.0) * pos.notional * periods
         if pos.side == "short":
             funding_cost = -funding_cost
         net = gross - pos.entry_fee - exit_fee - slippage_cost - spread_cost - funding_cost

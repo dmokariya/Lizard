@@ -19,10 +19,14 @@ def fill(strategy="MomentumRider", symbol="BTCUSD", entry=100.0, exit_=101.0,
 class LearningVerificationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        self.store = Store(os.path.join(self.tmp, "t.db"))
+        self.path = os.path.join(self.tmp, "t.db")
+        self.store = Store(self.path)
 
     def tearDown(self):
-        self.store.close()
+        try:
+            self.store.close()
+        except Exception:  # noqa: BLE001 - already closed by a test
+            pass
 
     def test_complete_trade_is_verified_and_counted(self):
         self.store.record_trade(fill())
@@ -48,6 +52,35 @@ class LearningVerificationTests(unittest.TestCase):
         self.assertEqual(stats["MomentumRider"]["trades"], 1)
         self.assertEqual(self.store.excursion_summary()["trades"], 1)
         self.assertEqual(self.store.exit_reason_counts().get("target"), 1)
+
+    def test_capture_is_robust_to_tiny_mfe(self):
+        tiny = fill(client_id="a")
+        tiny.mfe, tiny.pnl = 0.001, -50.0        # ratio would be -50000
+        big = fill(client_id="b")
+        big.mfe, big.pnl = 100.0, 100.0
+        self.store.record_trade(tiny)
+        self.store.record_trade(big)
+        cap = self.store.strategy_stats()["MomentumRider"]["avg_capture"]
+        self.assertLess(abs(cap), 10.0)          # sane aggregate, not -2e12
+        self.assertAlmostEqual(cap, (100.0 - 50.0) / 100.001, places=4)
+
+    def test_funding_scale_correction_runs_once(self):
+        self.store.record_trade(fill())
+        # Simulate a legacy row recorded with 100x-inflated funding.
+        self.store.conn.execute("UPDATE trades SET funding = 60.0, pnl = -50.0")
+        self.store.conn.execute("DELETE FROM meta WHERE key='funding_scale_fixed'")
+        self.store.conn.commit()
+        self.store.close()
+
+        reopened = Store(self.path)
+        row = reopened.list_trades()[0]
+        self.assertAlmostEqual(row["funding"], 0.6)               # 60 -> 0.6
+        self.assertAlmostEqual(row["pnl"], -50.0 + 0.99 * 60.0)   # 9.4
+        reopened.close()
+
+        again = Store(self.path)
+        self.assertAlmostEqual(again.list_trades()[0]["funding"], 0.6)  # not double-corrected
+        again.close()
 
     def test_record_trade_can_delete_position_atomically(self):
         pos = Position(symbol="BTCUSD", strategy="MomentumRider", side="long", qty=1,

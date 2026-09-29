@@ -81,7 +81,11 @@ def _stats(rows: list[dict]) -> dict:
     gross_loss = sum(r["pnl"] for r in rows if r["pnl"] < 0)
     net = sum(r["pnl"] for r in rows)
     gross = sum(r["gross_pnl"] for r in rows)
-    captures = [r["pnl"] / r["mfe"] for r in rows if r["mfe"] > 0]
+    # Aggregate capture (SUM pnl / SUM mfe over mfe>0) is robust; an average of
+    # pnl/mfe ratios explodes when mfe is tiny.
+    mfe_rows = [r for r in rows if r["mfe"] > 0]
+    sum_mfe = sum(r["mfe"] for r in mfe_rows)
+    capture = (sum(r["pnl"] for r in mfe_rows) / sum_mfe) if sum_mfe > 0 else 0.0
     win_pnls = [r["pnl"] for r in rows if r["pnl"] > 0]
     loss_pnls = [r["pnl"] for r in rows if r["pnl"] <= 0]
     avg_win = (sum(win_pnls) / len(win_pnls)) if win_pnls else 0.0
@@ -94,7 +98,7 @@ def _stats(rows: list[dict]) -> dict:
         "win_rate": wins / trades,
         "expectancy": net / trades,
         "profit_factor": (abs(gross_win) / abs(gross_loss)) if gross_loss < 0 else float("inf"),
-        "avg_capture": (sum(captures) / len(captures)) if captures else 0.0,
+        "avg_capture": capture,
         "gross_pnl": gross,
         "net_pnl": net,
         "avg_mfe": sum(r["mfe"] for r in rows) / trades,

@@ -215,7 +215,31 @@ class Store:
         self.conn.commit()
         row = self.conn.execute("SELECT value FROM meta WHERE key='learning_epoch'").fetchone()
         self._epoch: str | None = (row["value"] if row else None)
+        self._fix_funding_scale()
         self._backfill_learning_eligibility()
+
+    def _fix_funding_scale(self) -> None:
+        """One-time correction for trades recorded before the funding unit fix.
+
+        Paper funding was applied as if `funding_rate` were a fraction, but Delta
+        quotes it as a percent, overstating every funding leg by 100x. Rewriting
+        funding = funding/100 shifts pnl by +0.99*old_funding (pnl includes
+        -funding), keeping fees/execution untouched. Idempotent via a meta flag.
+        """
+        if self.conn.execute("SELECT 1 FROM meta WHERE key='funding_scale_fixed'").fetchone():
+            return
+        cur = self.conn.execute(
+            "UPDATE trades SET pnl = pnl + 0.99 * funding, funding = funding * 0.01"
+            " WHERE funding != 0"
+        )
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('funding_scale_fixed', '1')"
+            " ON CONFLICT(key) DO UPDATE SET value='1'"
+        )
+        self.conn.commit()
+        if cur.rowcount:
+            log.warning("funding unit fix applied to %d trades (100x overstatement corrected)",
+                        cur.rowcount)
 
     def _backfill_learning_eligibility(self) -> None:
         """Keep the explicit flag consistent with the epoch: a position opened
@@ -520,7 +544,8 @@ class Store:
                        AVG((julianday(closed_at) - julianday(opened_at)) * 86400.0) AS avg_holding_seconds,
                        COALESCE(AVG(mfe), 0.0) AS avg_mfe,
                        COALESCE(AVG(mae), 0.0) AS avg_mae,
-                       COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
+                       COALESCE(SUM(CASE WHEN mfe > 0 THEN pnl ELSE 0 END)
+                                / NULLIF(SUM(CASE WHEN mfe > 0 THEN mfe ELSE 0 END), 0), 0.0) AS avg_capture
                 FROM trades GROUP BY reason ORDER BY trades DESC
                 """
             ).fetchall()
@@ -569,7 +594,8 @@ class Store:
                        COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
                        COALESCE(AVG(notional), 0.0) AS avg_notional,
                        COALESCE(MIN(pnl), 0.0) AS worst_trade,
-                       COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
+                       COALESCE(SUM(CASE WHEN mfe > 0 THEN pnl ELSE 0 END)
+                                / NULLIF(SUM(CASE WHEN mfe > 0 THEN mfe ELSE 0 END), 0), 0.0) AS avg_capture
                 FROM trades WHERE {where}
                 GROUP BY strategy
                 """, params
@@ -625,7 +651,8 @@ class Store:
                        COALESCE(AVG(mfe), 0.0) AS avg_mfe,
                        COALESCE(AVG(mae), 0.0) AS avg_mae,
                        COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
-                       COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
+                       COALESCE(SUM(CASE WHEN mfe > 0 THEN pnl ELSE 0 END)
+                                / NULLIF(SUM(CASE WHEN mfe > 0 THEN mfe ELSE 0 END), 0), 0.0) AS avg_capture
                 FROM trades WHERE {where}
                 GROUP BY strategy, regime
                 """, params
@@ -768,7 +795,8 @@ class Store:
                        COALESCE(SUM(mfe), 0.0) AS total_mfe,
                        COALESCE(SUM(mae), 0.0) AS total_mae,
                        COALESCE(SUM(CASE WHEN mfe > 0 THEN pnl ELSE 0 END) / NULLIF(SUM(mfe), 0), 0.0) AS capture_ratio,
-                       COALESCE(AVG(CASE WHEN mfe > 0 THEN pnl / mfe END), 0.0) AS avg_capture
+                       COALESCE(SUM(CASE WHEN mfe > 0 THEN pnl ELSE 0 END)
+                                / NULLIF(SUM(CASE WHEN mfe > 0 THEN mfe ELSE 0 END), 0), 0.0) AS avg_capture
                 FROM trades WHERE {where}
                 """, params
             ).fetchone()

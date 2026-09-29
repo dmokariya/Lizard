@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 
 from lizard import lifecycle as lc
 from lizard.config import Settings
@@ -45,6 +46,20 @@ class PaperBrokerLifecycleTests(unittest.TestCase):
 
     def test_poll_fills_is_a_noop(self):
         self.assertEqual(self.broker.poll_fills(), [])
+
+    def test_funding_rate_is_percent_not_fraction(self):
+        # Delta quotes funding as a percent (0.01 == 0.01% per settlement).
+        b = PaperBroker(Settings(fill_mode="taker", funding_interval_hours=8.0),
+                        starting_equity=10_000.0)
+        pos = b.open("BTCUSD", "MomentumRider", "long", 1, 100.0, 95.0, 110.0, 1.0,
+                     "t", funding_rate=0.01, client_id="fund-1")
+        pos.opened_at = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        fill = b.close("BTCUSD", 100.0, "time")
+        periods = b._funding_periods(pos.opened_at, fill.closed_at)
+        self.assertGreaterEqual(periods, 3)
+        self.assertAlmostEqual(fill.funding, (0.01 / 100.0) * pos.notional * periods, places=6)
+        # A one-period 0.01% charge is tiny, never 1% of notional.
+        self.assertLess(abs(fill.funding), 0.05 * pos.notional)
 
 
 if __name__ == "__main__":
