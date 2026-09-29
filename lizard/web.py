@@ -996,7 +996,10 @@ function renderHealth(h, fn, d){
     ['Learning epoch', h.learning_epoch?dt(h.learning_epoch):'none', h.learning_epoch?'trades before this are audit only':'all history feeds learning', ''],
     ['Equity', '$'+fmt(h.total_equity), 'cash $'+fmt(h.equity)+' · peak $'+fmt(h.peak_equity), ''],
     ['Risk headroom', '$'+fmt(h.drawdown_headroom), h.catastrophic_breach?('BREACH: '+esc(h.catastrophic_reason||'')):'before catastrophic halt', h.catastrophic_breach?'neg':'pos'],
-    ['Execution model', esc((d.execution_model||'')+' (sim)'), 'maker fills are theoretical; taker is the conservative book', ''],
+    ['Execution model', esc((d.execution_model||'')+' (paper)'),
+      (d.execution_model==='taker')
+        ? 'crosses the spread like live market orders — the truthful book'
+        : 'theoretical maker: upper bound only, not edge', d.execution_model==='taker'?'pos':'warn'],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div>`+
     `<div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
   box.innerHTML=cards;

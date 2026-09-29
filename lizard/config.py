@@ -44,15 +44,17 @@ class Settings:
     starting_equity: float = 10_000.0
     taker_fee: float = 0.0005
     maker_fee: float = 0.0002
-    # "maker" posts passive orders at the near quote (earns the spread, lower
-    # fee, no market-impact slippage); "taker" crosses the spread. The maker
-    # model is THEORETICAL: it does not assume every posted quote fills. The
-    # expected spread credit is scaled by `maker_fill_prob` and reduced by
-    # `maker_adverse_selection_bps` per side. Those are conservative PRIORS, not
-    # measurements — measured crossing/adverse-selection evidence from the book
-    # archive is exposed separately (see Engine.maker_evidence) so they can be
-    # replaced with data later. Taker remains the conservative comparison.
-    fill_mode: str = "maker"
+    # Execution model for PAPER. "taker" crosses the spread and pays market
+    # impact, matching the live adapter which sends market orders — so paper is
+    # measured on the same conservative execution the live path would get. This
+    # is the default and the truthful book. "maker" posts passive orders at the
+    # near quote (lower fee, earns the spread) and is THEORETICAL only: it must
+    # not be read as edge because it does not assume every posted quote fills —
+    # the credit is scaled by `maker_fill_prob` and reduced by
+    # `maker_adverse_selection_bps` per side (conservative priors, not
+    # measurements; see Engine.maker_evidence). Use maker to compare, not to
+    # judge profitability.
+    fill_mode: str = "taker"
     maker_fill_prob: float = 0.5      # fraction of posted quotes assumed to fill
     maker_adverse_selection_bps: float = 1.0  # modeled adverse selection per side
     slippage_bps: float = 3.0       # market-impact slippage per side (taker only)
@@ -214,7 +216,7 @@ def load_settings() -> Settings:
         port=int(os.getenv("LIZARD_PORT", "4002")),
         # Execution model and universe are tunable without a code change so the
         # operator can gather evidence before widening them.
-        fill_mode=os.getenv("LIZARD_FILL_MODE", "maker").strip().lower() or "maker",
+        fill_mode=os.getenv("LIZARD_FILL_MODE", "taker").strip().lower() or "taker",
         universe_size=int(os.getenv("LIZARD_UNIVERSE_SIZE", "50")),
         min_turnover_usd=float(os.getenv("LIZARD_MIN_TURNOVER_USD", "1000000")),
         exploration_live_enabled=_env_bool("LIZARD_EXPLORATION_LIVE", False),

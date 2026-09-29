@@ -12,6 +12,11 @@ def open_close(settings):
 
 
 class MakerLabelTests(unittest.TestCase):
+    def test_paper_default_matches_live_market_order_execution(self):
+        s = Settings()
+        self.assertEqual(s.fill_mode, "taker")          # truthful default
+        self.assertEqual(s.live_order_type, "market_order")  # live crosses too
+
     def test_taker_fill_labeled(self):
         b = PaperBroker(Settings(fill_mode="taker"), starting_equity=10_000.0)
         pos = b.open("BTCUSD", "MomentumRider", "long", 1, 100.0, 95.0, 110.0, 1.0, "t",
