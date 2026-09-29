@@ -122,7 +122,11 @@ class Dashboard:
         }
 
     def _pnl_payload(self) -> dict:
-        return self.engine.store.pnl_breakdown(self.engine.s.pnl_day_offset_hours)
+        out = self.engine.store.pnl_breakdown(self.engine.s.pnl_day_offset_hours)
+        # Lifetime truth is the wallet, not the epoch-filtered breakdown.
+        out["lifetime"] = {"net_pnl": round(self.engine.store.realized_pnl(), 2)}
+        out["learning_epoch"] = self.engine.store.learning_epoch()
+        return out
 
     def _learning_payload(self) -> dict:
         strategies = [s for s in self.engine.strategy_view() if s["state"] in ("learning", "probation")]
@@ -464,7 +468,7 @@ td.num{font-variant-numeric:tabular-nums}
 <nav class="tabs">
   <button class="tab active" data-view="overview">Overview</button>
   <button class="tab" data-view="pnl">PnL</button>
-  <button class="tab" data-view="oldtrades">Old Trades</button>
+  <button class="tab" data-view="oldtrades">Closed Trades</button>
   <button class="tab" data-view="exits">Exits</button>
   <button class="tab" data-view="learning">Learning</button>
   <button class="tab" data-view="decisions">Decisions</button>
@@ -480,11 +484,11 @@ td.num{font-variant-numeric:tabular-nums}
   <section id="view-overview" class="view active">
     <div class="cards">
       <div class="card"><div class="label">Total Equity</div><div class="val" id="c_equity">—</div><div class="sub" id="c_equitySub">—</div></div>
-      <div class="card"><div class="label">Realized PnL (net)</div><div class="val" id="c_realized">—</div><div class="sub" id="c_realizedSub">gross — − costs —</div></div>
+      <div class="card"><div class="label">Day 0 Realized (net)</div><div class="val" id="c_realized">—</div><div class="sub" id="c_realizedSub">since learning epoch · gross — − costs —</div></div>
       <div class="card"><div class="label">Unrealized PnL</div><div class="val" id="c_unrealized">—</div><div class="sub">mark-to-market</div></div>
-      <div class="card"><div class="label">Today PnL (net)</div><div class="val" id="c_today">—</div><div class="sub" id="c_todaySub">today's closed trades</div></div>
+      <div class="card"><div class="label">Today PnL (net)</div><div class="val" id="c_today">—</div><div class="sub" id="c_todaySub">since UTC midnight (epoch)</div></div>
       <div class="card"><div class="label">Open Positions</div><div class="val" id="c_open">—</div><div class="sub" id="c_openSub">—</div></div>
-      <div class="card"><div class="label">Total Trades</div><div class="val" id="c_trades">—</div><div class="sub" id="c_winrate">—</div></div>
+      <div class="card"><div class="label">Day 0 Trades</div><div class="val" id="c_trades">—</div><div class="sub" id="c_winrate">—</div></div>
       <div class="card"><div class="label">Regime</div><div class="val" id="c_regime">—</div><div class="sub" id="c_regimeSub">drives allocation</div></div>
       <div class="card"><div class="label">Book Leverage</div><div class="val" id="c_lev">—</div><div class="sub" id="c_levSub">gross exposure</div></div>
       <div class="card"><div class="label">Entry Skips</div><div class="val" id="c_skips">—</div><div class="sub" id="c_skipsSub">cooldown / width gate</div></div>
@@ -513,7 +517,7 @@ td.num{font-variant-numeric:tabular-nums}
         <div class="card"><div class="label">Wallet Balance</div><div class="val" id="w_balance">—</div><div class="sub" id="w_balanceSub">—</div></div>
         <div class="card"><div class="label">Total Deposited</div><div class="val pos" id="w_deposits">—</div><div class="sub">into wallet</div></div>
         <div class="card"><div class="label">Total Withdrawn</div><div class="val neg" id="w_withdrawals">—</div><div class="sub">out of wallet</div></div>
-        <div class="card"><div class="label">Realized PnL</div><div class="val" id="w_pnl">—</div><div class="sub">trading result</div></div>
+        <div class="card"><div class="label">Lifetime Realized PnL</div><div class="val" id="w_pnl">—</div><div class="sub">all closed trades (wallet truth)</div></div>
       </div>
       <div class="controls">
         <input class="input" id="w_amount" type="number" step="0.01" min="0" placeholder="Amount (USD)">
@@ -578,7 +582,7 @@ td.num{font-variant-numeric:tabular-nums}
     </div>
 
     <div class="section">
-      <div class="section-head">Recent Trade History <span class="count" id="tradeCount"></span></div>
+      <div class="section-head">Recent Trade History — lifetime <span class="count" id="tradeCount"></span></div>
       <div style="overflow-x:auto"><table>
         <thead><tr><th>Closed</th><th>Strategy</th><th>Kind</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th>Reason</th></tr></thead>
         <tbody id="tradeBody"></tbody>
@@ -589,9 +593,9 @@ td.num{font-variant-numeric:tabular-nums}
   <section id="view-pnl" class="view">
     <div class="cards" id="pnlCards"></div>
     <div class="section">
-      <div class="section-head">Day vs All — PnL &amp; charges <span class="count" id="pnlDay"></span></div>
+      <div class="section-head">Today vs Epoch (Day 0) — PnL &amp; charges <span class="count" id="pnlDay"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Component</th><th class="num">Today</th><th class="num">All-time</th></tr></thead>
+        <thead><tr><th>Component</th><th class="num">Today</th><th class="num">Epoch (Day 0)</th></tr></thead>
         <tbody id="pnlCompare"></tbody>
       </table></div>
     </div>
@@ -610,14 +614,14 @@ td.num{font-variant-numeric:tabular-nums}
       </table></div>
     </div>
     <div class="section">
-      <div class="section-head">Old — Winning Trades <span class="count" id="pnlOldW"></span></div>
+      <div class="section-head">Earlier in epoch — Winning Trades <span class="count" id="pnlOldW"></span></div>
       <div style="overflow-x:auto"><table>
         <thead id="pnlOldWHead"></thead>
         <tbody id="pnlOldWBody"></tbody>
       </table></div>
     </div>
     <div class="section">
-      <div class="section-head">Old — Losing Trades <span class="count" id="pnlOldL"></span></div>
+      <div class="section-head">Earlier in epoch — Losing Trades <span class="count" id="pnlOldL"></span></div>
       <div style="overflow-x:auto"><table>
         <thead id="pnlOldLHead"></thead>
         <tbody id="pnlOldLBody"></tbody>
@@ -627,7 +631,7 @@ td.num{font-variant-numeric:tabular-nums}
 
   <section id="view-oldtrades" class="view">
     <div class="section">
-      <div class="section-head">Old Trades — full closed-trade history <span class="count" id="otCount"></span></div>
+      <div class="section-head">Closed Trades — lifetime history (all epochs, incl. exploration) <span class="count" id="otCount"></span></div>
       <div class="controls">
         <select class="select" id="otStrategy"></select>
         <select class="select" id="otReason"></select>
@@ -1029,7 +1033,7 @@ function renderOverview(d){
   document.getElementById('c_open').textContent=d.open_positions;
   document.getElementById('c_openSub').textContent=longs+' long · '+(opos.length-longs)+' short · '+(d.universe||[]).length+' symbols';
   document.getElementById('c_trades').textContent=d.total_trades;
-  document.getElementById('c_winrate').textContent='win rate '+(d.total_win_rate*100).toFixed(1)+'%';
+  document.getElementById('c_winrate').textContent='learning-eligible · win rate '+(d.total_win_rate*100).toFixed(1)+'%';
   const rg=(d.regime||'neutral');
   document.getElementById('c_regime').textContent=rg.charAt(0).toUpperCase()+rg.slice(1);
   document.getElementById('c_regime').className='val '+(rg==='bull'?'pos':rg==='bear'?'neg':'');
@@ -1060,7 +1064,7 @@ function renderOverview(d){
     `<tr><td class="reason">Net PnL (= gross − cost)</td>`+
     `<td class="num ${cls(c.net_pnl)}">${pnl(c.net_pnl)}</td><td class="num">—</td><td class="num">—</td></tr>`;
   document.getElementById('costBody').innerHTML=costRows;
-  document.getElementById('costCount').textContent=fmtInt(c.trades||0)+' trades';
+  document.getElementById('costCount').textContent=fmtInt(c.trades||0)+' trades (epoch)';
 
   const x=d.excursions||{};
   const excCards=[
@@ -1084,7 +1088,7 @@ function renderOverview(d){
       `<td class="num">${fmt(s.avg_notional)}</td></tr>`;
   }).join('');
   document.getElementById('excBody').innerHTML=excRows||'<tr><td colspan="8" class="empty">No trades yet</td></tr>';
-  document.getElementById('excCount').textContent=fmtInt(x.trades||0)+' trades';
+  document.getElementById('excCount').textContent=fmtInt(x.trades||0)+' trades (epoch)';
 
   const ps=(d.positions||[]).map(p=>`<tr>
     <td>${esc(p.symbol)}</td><td>${esc(p.strategy)}</td>
@@ -1216,18 +1220,20 @@ const pnlRow=(t)=>`<tr>
 async function loadPnL(){
   let d={};
   try{ d=await (await fetch('/api/pnl')).json(); }catch(e){ return; }
-  const T=d.today||{}, O=d.old||{}, A=d.all||{};
+  const T=d.today||{}, O=d.old||{}, A=d.all||{}, L=d.lifetime||{};
   const cards=[
     ['Today Net PnL', '$'+pnl(T.net_pnl), fmtInt(T.trades)+' trades · '+((T.win_rate||0)*100).toFixed(1)+'% win', cls(T.net_pnl)],
     ['Today Gross PnL', '$'+pnl(T.gross_pnl), 'before charges', cls(T.gross_pnl)],
     ['Today Total Charges', '$'+fmt(T.total_cost), 'fees $'+fmt(T.fees)+' · exec $'+fmt(T.execution_cost)+' · funding $'+fmt(T.funding), 'neg'],
-    ['All-time Net PnL', '$'+pnl(A.net_pnl), fmtInt(A.trades)+' trades · '+((A.win_rate||0)*100).toFixed(1)+'% win', cls(A.net_pnl)],
-    ['All-time Gross PnL', '$'+pnl(A.gross_pnl), 'before charges', cls(A.gross_pnl)],
-    ['All-time Charges', '$'+fmt(A.total_cost), 'fees $'+fmt(A.fees)+' · exec $'+fmt(A.execution_cost)+' · funding $'+fmt(A.funding), 'neg'],
+    ['Epoch (Day 0) Net PnL', '$'+pnl(A.net_pnl), fmtInt(A.trades)+' trades since epoch · '+((A.win_rate||0)*100).toFixed(1)+'% win', cls(A.net_pnl)],
+    ['Epoch Gross PnL', '$'+pnl(A.gross_pnl), 'before charges', cls(A.gross_pnl)],
+    ['Epoch Charges', '$'+fmt(A.total_cost), 'fees $'+fmt(A.fees)+' · exec $'+fmt(A.execution_cost)+' · funding $'+fmt(A.funding), 'neg'],
+    ['Lifetime Net PnL', '$'+pnl(L.net_pnl), 'all closed trades (wallet truth)', cls(L.net_pnl)],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div>`+
     `<div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
   document.getElementById('pnlCards').innerHTML=cards;
-  document.getElementById('pnlDay').textContent='day '+esc(d.day)+' · boundary '+esc((d.boundary||'').slice(11,16))+' UTC';
+  document.getElementById('pnlDay').textContent='day '+esc(d.day)+' · boundary '+esc((d.boundary||'').slice(11,16))+
+    ' UTC · learning epoch '+(d.learning_epoch?esc(String(d.learning_epoch).slice(0,10)):'none');
 
   const cmp=[
     ['Gross PnL (pre-cost)', pnl(T.gross_pnl), pnl(A.gross_pnl), cls(T.gross_pnl), cls(A.gross_pnl)],
