@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from lizard import lifecycle as lc
 from lizard.config import Settings
+from lizard.market import settlement_rate_sum
 from lizard.paper import PaperBroker
 
 
@@ -60,6 +61,35 @@ class PaperBrokerLifecycleTests(unittest.TestCase):
         self.assertAlmostEqual(fill.funding, (0.01 / 100.0) * pos.notional * periods, places=6)
         # A one-period 0.01% charge is tiny, never 1% of notional.
         self.assertLess(abs(fill.funding), 0.05 * pos.notional)
+
+    def test_engine_funding_override_is_used(self):
+        b = PaperBroker(Settings(fill_mode="taker"), starting_equity=10_000.0)
+        b.open("BTCUSD", "MomentumRider", "long", 1, 100.0, 95.0, 110.0, 1.0, "t",
+               funding_rate=0.5, client_id="c1")  # deliberately wrong entry rate
+        fill = b.close("BTCUSD", 100.0, "time", funding_cost=3.25)
+        self.assertAlmostEqual(fill.funding, 3.25)  # override wins
+
+    def test_exit_spread_is_used_for_the_exit_leg(self):
+        b = PaperBroker(Settings(fill_mode="taker"), starting_equity=10_000.0)
+        b.open("BTCUSD", "MomentumRider", "long", 1, 100.0, 95.0, 110.0, 1.0, "t",
+               half_spread=0.05, client_id="c1")
+        fill_tight = b.close("BTCUSD", 100.0, "time", exit_half_spread=0.05)
+
+        b2 = PaperBroker(Settings(fill_mode="taker"), starting_equity=10_000.0)
+        b2.open("BTCUSD", "MomentumRider", "long", 1, 100.0, 95.0, 110.0, 1.0, "t",
+                half_spread=0.05, client_id="c1")
+        fill_wide = b2.close("BTCUSD", 100.0, "time", exit_half_spread=0.5)
+        self.assertGreater(fill_wide.spread_cost, fill_tight.spread_cost)
+        self.assertLess(fill_wide.pnl, fill_tight.pnl)
+
+    def test_settlement_rate_sum(self):
+        # t=0 is a settlement boundary; rates observed at boundaries.
+        series = [(0.0, 0.01), (8 * 3600.0, 0.02), (16 * 3600.0, 0.03)]
+        # open just after 0 -> one settlement (8h) -> rate at that boundary
+        self.assertAlmostEqual(settlement_rate_sum(series, 1.0, 8 * 3600.0, 8.0), 0.02)
+        # two settlements -> 0.02 + 0.03
+        self.assertAlmostEqual(settlement_rate_sum(series, 1.0, 16 * 3600.0, 8.0), 0.05)
+        self.assertEqual(settlement_rate_sum([], 0.0, 3600.0, 8.0), 0.0)
 
 
 if __name__ == "__main__":

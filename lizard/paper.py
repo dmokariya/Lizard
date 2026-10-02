@@ -199,19 +199,24 @@ class PaperBroker:
             return 0
         return int((closed - first) // interval) + 1
 
-    def close(self, symbol: str, exit_ref: float, reason: str) -> Fill | None:
+    def close(self, symbol: str, exit_ref: float, reason: str, *,
+              exit_half_spread: float | None = None,
+              funding_cost: float | None = None) -> Fill | None:
         pos = self.positions.pop(symbol, None)
         if pos is None:
             return None
         closed_at = datetime.now(timezone.utc).isoformat()
+        # The exit leg uses the spread quoted at exit when the engine supplies it,
+        # otherwise the entry-time spread as a fallback.
+        hs_exit = exit_half_spread if exit_half_spread is not None else pos.half_spread
         maker = self.s.fill_mode == "maker"
         fee_rate = self.s.maker_fee if maker else self.s.taker_fee
         if maker:
             exit_slip = 0.0
-            exit_price = exit_ref + pos.half_spread if pos.side == "long" else exit_ref - pos.half_spread
+            exit_price = exit_ref + hs_exit if pos.side == "long" else exit_ref - hs_exit
         else:
             exit_slip = self.slippage(exit_ref)
-            adverse = exit_slip + pos.half_spread
+            adverse = exit_slip + hs_exit
             exit_price = exit_ref - adverse if pos.side == "long" else exit_ref + adverse
         direction = 1.0 if pos.side == "long" else -1.0
         contracts = pos.qty * pos.contract_value
@@ -226,19 +231,20 @@ class PaperBroker:
             # prior, replaceable with measured crossing evidence) and an
             # adverse-selection cost is charged per side.
             prob = min(max(self.s.maker_fill_prob, 0.0), 1.0)
-            spread_cost = -prob * (pos.half_spread + pos.half_spread) * contracts
+            spread_cost = -prob * (pos.half_spread + hs_exit) * contracts
             slippage_cost = 2.0 * (self.s.maker_adverse_selection_bps / 10_000.0) * exit_ref * contracts
         else:
             slippage_cost = (pos.entry_slippage + exit_slip) * contracts
-            spread_cost = (pos.half_spread + pos.half_spread) * contracts
+            spread_cost = (pos.half_spread + hs_exit) * contracts
         exit_fee = pos.notional * fee_rate
-        # Positive funding: longs pay shorts. Applied per settlement crossed.
-        # Delta quotes funding_rate as a PERCENT (e.g. 0.01 == 0.01% per
-        # settlement), so convert to a fraction before applying to notional.
-        periods = self._funding_periods(pos.opened_at, closed_at)
-        funding_cost = (pos.funding_rate / 100.0) * pos.notional * periods
-        if pos.side == "short":
-            funding_cost = -funding_cost
+        # Realized funding over the hold when the engine supplies it (observed
+        # rate at each settlement); otherwise fall back to the entry-time rate.
+        # Delta quotes funding_rate as a PERCENT (0.01 == 0.01% per settlement).
+        if funding_cost is None:
+            periods = self._funding_periods(pos.opened_at, closed_at)
+            funding_cost = (pos.funding_rate / 100.0) * pos.notional * periods
+            if pos.side == "short":
+                funding_cost = -funding_cost
         net = gross - pos.entry_fee - exit_fee - slippage_cost - spread_cost - funding_cost
         # The entry fee was already deducted from equity at open, but it is still
         # part of `net` here, so add it back to avoid double-counting it in the

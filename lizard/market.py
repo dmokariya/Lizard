@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import bisect
 import logging
+import math
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -18,6 +20,26 @@ def _f(value) -> float:
         return 0.0
 
 
+def settlement_rate_sum(series: list[tuple[float, float]], start_ts: float, end_ts: float,
+                        interval_hours: float = 8.0) -> float:
+    """Sum the observed funding rate (percent) at each settlement crossed while a
+    position was open. `series` is (time, rate%) oldest-first; the rate in effect
+    at a boundary is the latest observation at or before it. This replaces
+    extrapolating the entry-time rate across the whole hold."""
+    if interval_hours <= 0 or not series or end_ts <= start_ts:
+        return 0.0
+    interval = interval_hours * 3600.0
+    times = [t for t, _ in series]
+    boundary = (math.floor(start_ts / interval) + 1) * interval
+    total = 0.0
+    while boundary <= end_ts:
+        i = bisect.bisect_right(times, boundary) - 1
+        if i >= 0:
+            total += series[i][1]
+        boundary += interval
+    return total
+
+
 class Market:
     """Delta market-data facade: liquid-universe discovery, candles, tickers."""
 
@@ -28,6 +50,7 @@ class Market:
         self._universe_at: datetime | None = None
         self.last_universe_stats: dict = {}
         self._funding: dict[str, list[float]] = {}
+        self._funding_series: dict[str, list[tuple[float, float]]] = {}
         self._funding_at: float = 0.0
 
     def refresh_universe(self, force: bool = False) -> list[dict]:
@@ -102,26 +125,23 @@ class Market:
             }
         return out
 
-    def funding_history(self, symbols: list[str], resolution: str = "1h", limit: int = 100) -> dict[str, list[float]]:
-        """Recent funding-rate history per symbol, oldest-first.
-
-        Uses the `FUNDING:` candle endpoint (the correct source for carry) and
-        falls back to the ticker's snapshotted funding rate when history is
-        unavailable. Cached for `funding_refresh_seconds`.
-        """
+    def _funding_timed(self, symbols: list[str], resolution: str = "1h",
+                       limit: int = 100) -> dict[str, list[tuple[float, float]]]:
+        """(time, rate%) funding history per symbol, oldest-first, cached."""
         now = time.monotonic()
-        if self._funding and (now - self._funding_at) < self.settings.funding_refresh_seconds:
-            return {s: self._funding.get(s, []) for s in symbols}
+        if self._funding_series and (now - self._funding_at) < self.settings.funding_refresh_seconds:
+            return {s: self._funding_series.get(s, []) for s in symbols}
 
-        series: dict[str, list[float]] = {}
+        series: dict[str, list[tuple[float, float]]] = {}
 
-        def fetch(sym: str) -> tuple[str, list[float]]:
+        def fetch(sym: str) -> tuple[str, list[tuple[float, float]]]:
             try:
                 bars = self.client.candles(f"FUNDING:{sym}", resolution=resolution) or []
                 bars.sort(key=lambda b: b.get("time", 0))
-                rates = [_f(b.get("close")) for b in bars if b.get("close") is not None]
-                if rates:
-                    return sym, rates[-limit:]
+                pairs = [(float(b["time"]), _f(b.get("close")))
+                         for b in bars if b.get("close") is not None]
+                if pairs:
+                    return sym, pairs[-limit:]
             except Exception as exc:  # noqa: BLE001
                 log.debug("funding history %s failed: %s", sym, exc)
             return sym, []
@@ -130,21 +150,40 @@ class Market:
         with ThreadPoolExecutor(max_workers=workers) as ex:
             futures = {ex.submit(fetch, sym): sym for sym in symbols}
             for fut in as_completed(futures):
-                sym, rates = fut.result()
-                series[sym] = rates
+                sym, pairs = fut.result()
+                series[sym] = pairs
 
         missing = [s for s in symbols if not series.get(s)]
         if missing:
             try:
                 fallback = self.tickers_map(missing)
+                stamp = time.time()
                 for sym in missing:
                     rate = fallback.get(sym, {}).get("funding_rate", 0.0)
-                    series[sym] = [rate] if rate else []
+                    series[sym] = [(stamp, rate)] if rate else []
             except Exception as exc:  # noqa: BLE001
                 log.debug("funding fallback failed: %s", exc)
 
-        self._funding = series
+        self._funding_series = series
+        self._funding = {s: [r for _, r in pairs] for s, pairs in series.items()}
         self._funding_at = now
+        return series
+
+    def funding_history(self, symbols: list[str], resolution: str = "1h", limit: int = 100) -> dict[str, list[float]]:
+        """Recent funding-rate history per symbol (rates only), oldest-first."""
+        series = self._funding_timed(symbols, resolution, limit)
+        return {s: [r for _, r in series.get(s, [])] for s in symbols}
+
+    def funding_series(self, symbols: list[str], resolution: str = "1h",
+                       limit: int = 100) -> dict[str, list[tuple[float, float]]]:
+        """Timestamped (time, rate%) funding history for realized-funding math."""
+        return self._funding_timed(symbols, resolution, limit)
+
+    def funding_series_cached(self, symbols: list[str]) -> dict[str, list[tuple[float, float]]]:
+        """Cached-only funding series (no fetch). Used on the close path, where
+        the universe was already fetched this pass — avoids network calls while
+        closing positions."""
+        return {s: self._funding_series.get(s, []) for s in symbols}
         return series
 
     def funding_rates(self, symbols: list[str]) -> dict[str, float]:

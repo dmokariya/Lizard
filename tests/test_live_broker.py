@@ -105,6 +105,17 @@ class LiveBrokerTests(unittest.TestCase):
         self.assertEqual(pos.state, lc.CLOSED)
         self.assertAlmostEqual(fills[0].pnl, 2 * (105.0 - 100.0) - 0.01 - 0.02)
 
+    def test_exit_funding_from_engine_is_included_in_pnl(self):
+        pos = self.open()
+        self.desk.fill(pos.exchange_order_id, price=100.0)
+        self.broker.poll_fills()
+        self.broker.close("BTCUSD", 105.0, "target", funding_cost=3.0)
+        self.desk.fill(pos.exit_order_id, price=105.0)
+        fills = self.broker.poll_fills()
+        self.assertEqual(len(fills), 1)
+        self.assertAlmostEqual(fills[0].funding, 3.0)
+        self.assertAlmostEqual(fills[0].pnl, 2 * (105.0 - 100.0) - 3.0)
+
     def test_rejection_is_explicit(self):
         self.desk.fail = True
         pos = self.open()

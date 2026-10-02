@@ -81,20 +81,24 @@ def plan(strategy_names: list[str], regime_stats: dict[tuple[str, str], dict],
     return out
 
 
-def tuned_exits(capture: float, trades: int, span_days: float, settings: Settings) -> dict:
+def tuned_exits(capture: float, trades: int, span_days: float, expectancy: float,
+                profit_factor: float, settings: Settings) -> dict:
     """One adaptation, one sample gate: derive the exit-shape overrides from
-    realised capture.
+    realised capture — but only for a strategy that is actually making money.
 
-    Low capture (net PnL << MFE) means the strategy is giving back favourable
-    moves, so the ATR stop and trail widen to give winners room; high capture
-    tightens them to lock profit sooner. This replaces the two identical-shape
-    tuners (stop and trail) with a single decision, and only engages on a
-    robust sample (`tune_min_trades` over `tune_min_span_days`) rather than the
-    handful of trades that satisfy the promotion gate. Everything is clamped so
-    adaptation is gradual and reversible; `{}` means "keep the config defaults".
+    Low capture (net PnL << MFE) means a *profitable* strategy is giving back
+    favourable moves, so the ATR stop and trail widen to give winners room; high
+    capture tightens them to lock profit sooner. A strategy with non-positive
+    expectancy or profit factor is left on the config defaults: widening stops
+    on a loser only deepens the loss, so tuning must never engage there. Engages
+    only on a robust sample (`tune_min_trades` over `tune_min_span_days`), not
+    the handful of trades that satisfy the promotion gate. Everything is clamped
+    so adaptation is gradual and reversible; `{}` means "keep the defaults".
     """
     if (trades < settings.tune_min_trades or span_days < settings.tune_min_span_days
             or capture <= 0.0):
+        return {}
+    if expectancy <= 0.0 or profit_factor <= 1.0:
         return {}
     c = min(max(capture, 0.0), 1.0)
     shape = 1.0 + settings.tune_target_capture - c

@@ -29,7 +29,7 @@ from .lifecycle import (
     is_terminal,
     new_client_id,
 )
-from .market import Market
+from .market import Market, settlement_rate_sum
 from .paper import PaperBroker, Position
 from .reconcile import parse_positions, total_balance
 from .regime import detect as detect_regime
@@ -504,7 +504,9 @@ class Engine:
             capture = st.get("avg_capture", 0.0) if st else 0.0
             trades = st.get("trades", 0) if st else 0
             span = st.get("span_days", 0.0) if st else 0.0
-            overrides = tuned_exits(capture, trades, span, self.s)
+            expectancy = st.get("expectancy", 0.0) if st else 0.0
+            pf = st.get("profit_factor", 0.0) if st else 0.0
+            overrides = tuned_exits(capture, trades, span, expectancy, pf, self.s)
             keep = {k: v for k, v in overrides.items() if abs(v - getattr(self.s, k)) > 1e-9}
             if keep:
                 self._tuning[name] = keep
@@ -960,6 +962,21 @@ class Engine:
         """MFE/MAE in currency terms, measured from the actual entry fill."""
         return excursions(pos, best, worst)
 
+    def _exit_funding_cost(self, pos, closed_ts: float) -> float | None:
+        """Realized funding over the hold, from the observed rate at each
+        settlement. Currency, signed as a cost (+ long pays positive funding).
+        None means 'no series' so the adapter falls back to its own estimate."""
+        try:
+            series = self.market.funding_series_cached([pos.symbol]).get(pos.symbol) or []
+            opened = datetime.fromisoformat(pos.opened_at).timestamp()
+        except (ValueError, TypeError, KeyError):
+            return None
+        if not series or closed_ts <= opened:
+            return None
+        pct_sum = settlement_rate_sum(series, opened, closed_ts, self.s.funding_interval_hours)
+        cost = (pct_sum / 100.0) * pos.notional
+        return -cost if pos.side == "short" else cost
+
     def reconcile(self) -> None:
         """Shared exit path: scan bars for stop/target/trail/time on every
         confirmed position and hand the exit to the adapter. Paper closes
@@ -992,7 +1009,12 @@ class Engine:
                     exit_ref, reason = self._mid(ticker, pos.entry_price), "time"
             if exit_ref is None:
                 continue
-            fill = self.broker.close(sym, exit_ref, reason)
+            ticker = self._last_tickers.get(sym)
+            fill = self.broker.close(
+                sym, exit_ref, reason,
+                exit_half_spread=self._half_spread(ticker, exit_ref),
+                funding_cost=self._exit_funding_cost(pos, now.timestamp()),
+            )
             if fill is not None:
                 fill.mfe, fill.mae = self._excursions(pos, best, worst)
                 self._archive_closed(pos, fill)
@@ -1029,7 +1051,11 @@ class Engine:
                 continue
             ticker = self._last_tickers.get(sym)
             ref = self._mid(ticker, pos.entry_price)
-            fill = self.broker.close(sym, ref, reason)
+            fill = self.broker.close(
+                sym, ref, reason,
+                exit_half_spread=self._half_spread(ticker, ref),
+                funding_cost=self._exit_funding_cost(pos, datetime.now(timezone.utc).timestamp()),
+            )
             if fill is not None:
                 fill.mfe, fill.mae = self._excursions(pos, None, None)
                 self._archive_closed(pos, fill)

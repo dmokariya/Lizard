@@ -82,6 +82,9 @@ class LiveBroker:
         self.external: list[dict] = []
         self.last_error: str | None = None
         self.orders_ok: bool = False
+        # Engine-supplied realized funding (currency) per client id, consumed
+        # when the exit fill is confirmed so live PnL includes funding.
+        self._exit_funding: dict[str, float] = {}
 
     def set_specs(self, specs: dict[str, dict]) -> None:
         self.specs = specs
@@ -148,15 +151,23 @@ class LiveBroker:
         self.positions[symbol] = pos
         return pos
 
-    def close(self, symbol: str, exit_ref: float, reason: str) -> Fill | None:
+    def close(self, symbol: str, exit_ref: float, reason: str, *,
+              exit_half_spread: float | None = None,
+              funding_cost: float | None = None) -> Fill | None:
         """Submit a reduce-only exit. Returns a Fill only if the exchange response
         already proves the exit; otherwise the position moves to EXIT_SUBMITTED
-        and `poll_fills` confirms it later. LTP is never treated as a fill."""
+        and `poll_fills` confirms it later. LTP is never treated as a fill.
+
+        `funding_cost` (realized funding over the hold, currency) is stashed and
+        applied when the exit is confirmed; the exchange prices already embed
+        spread/slippage so `exit_half_spread` is not used here."""
         pos = self.positions.get(symbol)
         if pos is None or not is_live(pos.state):
             return None
         pos.exit_ref = exit_ref
         pos.exit_reason = reason
+        if funding_cost is not None:
+            self._exit_funding[pos.client_id] = funding_cost
         # Reuse the exit client id across retries so the exchange deduplicates:
         # an exit that landed but whose response was lost is adopted, never
         # submitted twice.
@@ -331,10 +342,11 @@ class LiveBroker:
                 pos.updated_at = _iso()
             return None
         exit_fee = self._fill_fee(entry, order_fills)
+        funding = self._exit_funding.pop(pos.client_id, 0.0) or 0.0
         direction = 1.0 if pos.side == "long" else -1.0
         contracts = pos.qty * pos.contract_value
         gross = (price - pos.entry_price) * direction * contracts
-        net = gross - pos.entry_fee - exit_fee
+        net = gross - pos.entry_fee - exit_fee - funding
         now = _iso()
         pos.state = CLOSED
         pos.exit_price = price
@@ -349,7 +361,7 @@ class LiveBroker:
             entry_price=pos.entry_price, exit_price=price, stop_price=pos.stop_price,
             target_price=pos.target_price, pnl=net, reason=pos.exit_reason or "exit",
             opened_at=pos.opened_at, closed_at=now, regime=pos.regime,
-            entry_fee=pos.entry_fee, exit_fee=exit_fee, gross_pnl=gross,
+            entry_fee=pos.entry_fee, exit_fee=exit_fee, funding=funding, gross_pnl=gross,
             notional=pos.notional,
             return_pct=(net / pos.notional * 100.0) if pos.notional else 0.0,
             client_id=pos.client_id,

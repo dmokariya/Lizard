@@ -90,6 +90,35 @@ class EngineRecoveryTests(unittest.TestCase):
         self.assertEqual(trail, ["INTENT", "SUBMITTED", "ACKNOWLEDGED", "FILLED", "OPEN"])
         e.close()
 
+    def test_live_engine_exit_submitted_then_confirmed_once(self):
+        e = Engine(settings_for(self.tmp, live_trading=True))
+        desk = FakeDesk()
+        e.broker = LiveBroker(desk, e.s)
+        e.broker.equity = 10_000.0
+        sig = Signal("MomentumRider", "BTCUSD", "long", 100.0, 95.0, 110.0, "momentum")
+        e._open("BTCUSD", "MomentumRider", sig, {"best_bid": 99.9, "best_ask": 100.1},
+                1.0, 1.0, regime="trend")
+        pos = e.broker.positions["BTCUSD"]
+        desk.fill(pos.exchange_order_id, price=100.0)
+        e._confirm_fills()
+        self.assertEqual(pos.state, "OPEN")
+
+        pos.opened_at = datetime.fromtimestamp(BASE, tz=timezone.utc).isoformat()
+        e._last_tickers = {"BTCUSD": {"best_bid": 110.9, "best_ask": 111.1}}
+        e.market.candles_since = lambda symbols, res, start, end: {
+            "BTCUSD": [{"time": BASE + 60, "open": 100.0, "high": 111.0,
+                        "low": 99.0, "close": 110.5}]}
+        e.reconcile()
+        self.assertEqual(pos.state, "EXIT_SUBMITTED")   # submitted, not assumed filled
+        self.assertTrue(pos.exit_order_id)
+
+        desk.fill(pos.exit_order_id, price=110.0)
+        e._confirm_fills()
+        self.assertEqual(pos.state, "CLOSED")
+        self.assertEqual(e.store.count_trades(), 1)
+        self.assertNotIn("BTCUSD", e.broker.positions)
+        e.close()
+
     def test_live_fill_confirmation_archives_trade_exactly_once(self):
         e = Engine(self.settings)
         desk = FakeDesk()

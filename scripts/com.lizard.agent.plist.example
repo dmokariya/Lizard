@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Example launchd agent to keep Lizard running across terminal sessions and
+  reboots on macOS. Replace YOUR_USER and the repo path, then:
+
+    cp scripts/com.lizard.agent.plist.example ~/Library/LaunchAgents/com.lizard.agent.plist
+    launchctl load  ~/Library/LaunchAgents/com.lizard.agent.plist
+    launchctl start com.lizard.agent
+
+  It runs the supervisor (which also restarts on a dead health endpoint).
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.lizard.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/YOUR_USER/Documents/GitHub/Lizard/scripts/supervise.sh</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/YOUR_USER/Documents/GitHub/Lizard</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/YOUR_USER/Documents/GitHub/Lizard/lizard.supervisor.log</string>
+  <key>StandardErrorPath</key><string>/Users/YOUR_USER/Documents/GitHub/Lizard/lizard.supervisor.log</string>
+</dict>
+</plist>
