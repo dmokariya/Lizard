@@ -52,6 +52,16 @@ class Market:
         self._funding: dict[str, list[float]] = {}
         self._funding_series: dict[str, list[tuple[float, float]]] = {}
         self._funding_at: float = 0.0
+        self._candles_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+
+    _RES_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800,
+                    "1h": 3600, "2h": 7200, "4h": 14400, "6h": 21600,
+                    "12h": 43200, "1d": 86400, "1w": 604800}
+
+    def _candle_ttl(self, resolution: str) -> float:
+        if self.settings.candle_cache_seconds > 0:
+            return float(self.settings.candle_cache_seconds)
+        return max(60.0, self._RES_SECONDS.get(resolution, 900) / 4.0)
 
     def refresh_universe(self, force: bool = False) -> list[dict]:
         now = datetime.now(timezone.utc)
@@ -221,9 +231,21 @@ class Market:
         """Most-recent `limit` candles per symbol, oldest-first.
 
         Delta returns candles newest-first, so we must sort ascending before
-        slicing — otherwise the strategies would analyse week-old bars.
+        slicing — otherwise the strategies would analyse week-old bars. Cached
+        per (resolution, symbol) for `_candle_ttl` so the daemon does not
+        re-download the whole universe every pass (quota); exits use
+        `candles_since`, which is never cached.
         """
+        ttl = self._candle_ttl(resolution)
+        now = time.monotonic()
         out: dict[str, list[dict]] = {}
+        missing: list[str] = []
+        for sym in symbols:
+            hit = self._candles_cache.get((resolution, sym))
+            if hit and now - hit[0] < ttl:
+                out[sym] = hit[1]
+            else:
+                missing.append(sym)
 
         def fetch(sym: str) -> tuple[str, list[dict]]:
             try:
@@ -234,12 +256,20 @@ class Market:
                 log.warning("candles %s %s failed: %s", sym, resolution, exc)
                 return sym, []
 
-        workers = max(1, self.settings.fetch_workers)
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {ex.submit(fetch, sym): sym for sym in symbols}
-            for fut in as_completed(futures):
-                sym, bars = fut.result()
-                out[sym] = bars
+        if missing:
+            workers = max(1, self.settings.fetch_workers)
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                futures = {ex.submit(fetch, sym): sym for sym in missing}
+                for fut in as_completed(futures):
+                    sym, bars = fut.result()
+                    out[sym] = bars
+                    if bars:
+                        self._candles_cache[(resolution, sym)] = (now, bars)
+
+        # Drop entries well past their TTL so the cache stays bounded.
+        cutoff = now - max(ttl * 4.0, 600.0)
+        for key in [k for k, v in self._candles_cache.items() if v[0] < cutoff]:
+            self._candles_cache.pop(key, None)
         return out
 
     def history_candles(self, symbols: list[str], resolution: str, days: int, limit: int = 4000) -> dict[str, list[dict]]:

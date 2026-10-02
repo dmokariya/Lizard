@@ -32,7 +32,7 @@ from .lifecycle import (
 from .market import Market, settlement_rate_sum
 from .paper import PaperBroker, Position
 from .reconcile import parse_positions, total_balance
-from .regime import detect as detect_regime
+from .regime import detect_market as detect_market_regime
 from .risk import drawdown_breach, pretrade_check
 from .store import Store
 from .strategies import STRATEGIES
@@ -530,15 +530,15 @@ class Engine:
                 self._tuning[name] = keep
 
     def _detect_regime(self, bars_by_tf: dict[str, dict[str, list[dict]]]) -> tuple[str, float]:
-        symbols = self.market.symbols()
-        sym = symbols[0] if symbols else "BTCUSD"
-        # Use the shortest timeframe: it has the longest history window, which
-        # is what the long trend MA needs (the 1h candles only span ~7 days).
+        # Breadth vote across the universe rather than one reference symbol, so a
+        # BTC trend does not suppress every mean-reversion strategy market-wide.
+        # Shortest timeframe: it has the longest history window for the trend MA.
         tf = self.s.timeframes[0]
-        bars = bars_by_tf.get(tf, {}).get(sym)
-        if bars and len(bars) > self.s.trend_ma:
-            return detect_regime(bars, self.s)
-        return "neutral", 0.0
+        bars_map = bars_by_tf.get(tf, {})
+        symbols = self.market.symbols()
+        if not symbols:
+            return "neutral", 0.0
+        return detect_market_regime(bars_map, symbols, self.s)
 
     def run_pass(self) -> None:
         s = self.s

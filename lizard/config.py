@@ -110,6 +110,10 @@ class Settings:
     # Timeframes / bars.
     timeframes: tuple[str, ...] = ("15m", "1h")
     bar_limit: int = 300
+    # Signal candles are re-fetched every pass today; they barely change at
+    # 15m/1h, so cache them per (resolution, symbol). 0 = auto (a quarter of the
+    # timeframe, min 60s). Exit candles (candles_since) are never cached.
+    candle_cache_seconds: int = 0
     max_holding_hours: float = 24.0
     # PnL day boundary: hours to add to UTC midnight to define "today".
     # 0 = UTC midnight; set 5.5 for IST so the day rolls over at local midnight.

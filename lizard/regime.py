@@ -44,3 +44,32 @@ def detect(bars: list[dict], settings: Settings) -> tuple[Regime, float]:
         label = "mean_reversion"
         confidence = min(1.0, 1.5 / max(abs(z), 0.05))
     return label, confidence
+
+
+def detect_market(bars_by_sym: dict[str, list[dict]], symbols: list[str],
+                  settings: Settings, max_symbols: int = 30) -> tuple[str, float]:
+    """Market regime from a breadth vote across the liquid universe.
+
+    Using one reference symbol (BTC) meant a BTC trend suppressed every
+    mean-reversion strategy market-wide. Vote across up to `max_symbols` and
+    take the majority; without a clear majority (>50%) the market is treated as
+    neutral, which suppresses nothing.
+    """
+    votes: dict[str, int] = {}
+    confs: list[float] = []
+    for sym in symbols[:max_symbols]:
+        bars = bars_by_sym.get(sym)
+        if not bars or len(bars) <= settings.trend_ma:
+            continue
+        label, conf = detect(bars, settings)
+        votes[label] = votes.get(label, 0) + 1
+        confs.append(conf)
+    total = sum(votes.values())
+    if not total:
+        return "neutral", 0.0
+    label, count = max(votes.items(), key=lambda kv: kv[1])
+    share = count / total
+    if label != "neutral" and share <= 0.5:
+        return "neutral", round(share, 3)
+    avg_conf = (sum(confs) / len(confs)) if confs else 0.0
+    return label, round(share * avg_conf, 3)
