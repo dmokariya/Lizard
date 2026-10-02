@@ -306,6 +306,8 @@ class Dashboard:
                     self._json({"ok": True, "reset": True})
                 elif self.path == "/api/reset_learning":
                     self._json(dashboard.engine.reset_learning())
+                elif self.path == "/api/rebase_baseline":
+                    self._json(dashboard.engine.rebase_risk_baseline())
                 elif self.path == "/api/backtest":
                     if dashboard.engine._backtest_running:
                         self._json({"ok": False, "error": "backtest already running"})
@@ -507,6 +509,7 @@ td.num{font-variant-numeric:tabular-nums}
         <span class="logpath">Decision funnel (this scan):</span>
         <span id="funnelInline" class="reason"></span>
         <button class="btn" style="margin-left:auto" onclick="resetLearning()">Reset Learning (keep positions)</button>
+        <button class="btn" onclick="rebaseBaseline()" title="Resets the catastrophic-drawdown peak to current equity (loosens a safety gate)">Rebase Risk Peak</button>
         <span class="logpath" id="lrMsg"></span>
       </div>
     </div>
@@ -878,6 +881,15 @@ async function resetLearning(){
   let d={};
   try{ d=await (await fetch('/api/reset_learning',{method:'POST'})).json(); }catch(e){ if(msg) msg.textContent='failed'; return; }
   if(msg) msg.textContent = d.ok ? ('epoch '+d.epoch.slice(0,19)+' · kept '+d.trades_retained+' audit trades, '+d.positions_preserved+' positions') : ('error: '+(d.error||''));
+  poll();
+}
+
+async function rebaseBaseline(){
+  if(!confirm('Rebase the catastrophic-drawdown peak to current equity? This loosens a safety gate and lets trading resume.')) return;
+  const msg=document.getElementById('lrMsg');
+  let d={};
+  try{ d=await (await fetch('/api/rebase_baseline',{method:'POST'})).json(); }catch(e){ if(msg) msg.textContent='failed'; return; }
+  if(msg) msg.textContent = d.ok ? ('risk peak '+fmt(d.peak_before)+' -> '+fmt(d.peak_after)) : ('error: '+(d.error||''));
   poll();
 }
 

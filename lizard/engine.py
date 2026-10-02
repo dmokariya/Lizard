@@ -302,6 +302,24 @@ class Engine:
         log.warning("LEARNING RESET -> epoch %s (preserved: %s)", info["epoch"], before)
         return {"ok": True, **info, "preserved": before}
 
+    def rebase_risk_baseline(self) -> dict:
+        """Reset the catastrophic-drawdown high-water mark to the current
+        mark-to-market equity so the guard measures drawdown forward from now.
+
+        Keeps the wallet, open positions, trades, lifecycle journal and the
+        learning epoch untouched. This is the risk-side counterpart to a fresh
+        learning run: use it deliberately, it loosens a safety gate."""
+        equity = self.broker.equity + self._unrealized()
+        if equity <= 0:
+            equity = self.broker.equity
+        before = self._peak_equity
+        self._peak_equity = equity
+        self.store.set_meta(self._peak_key(), str(round(equity, 2)))
+        log.warning("RISK BASELINE rebased: peak %.2f -> %.2f (equity %.2f)",
+                    before, equity, self.broker.equity)
+        return {"ok": True, "peak_before": round(before, 2),
+                "peak_after": round(equity, 2), "equity": round(equity, 2)}
+
     def wallet_deposit(self, amount: float, note: str = "") -> dict:
         if self.s.live_trading:
             return {"ok": False, "error": "wallet is on Delta in live mode; deposit there"}

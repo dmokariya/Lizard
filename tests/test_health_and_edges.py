@@ -44,6 +44,20 @@ class HealthTests(unittest.TestCase):
         self.assertFalse(h["catastrophic_breach"])
         e.close()
 
+    def test_rebase_risk_baseline_clears_breach(self):
+        e = engine_for(self.tmp)
+        e._peak_equity = e.broker.equity * 2  # simulated old lifetime high-water mark
+        e.store.set_meta(e._peak_key(), str(e._peak_equity))
+        before_breach, _ = e._catastrophic_state()
+        self.assertTrue(before_breach)
+        out = e.rebase_risk_baseline()
+        self.assertTrue(out["ok"])
+        self.assertAlmostEqual(e._peak_equity, e.broker.equity, places=2)
+        self.assertEqual(e.store.get_meta(e._peak_key()), str(round(e.broker.equity, 2)))
+        after_breach, _ = e._catastrophic_state()
+        self.assertFalse(after_breach)
+        e.close()
+
     def test_maker_evidence_without_archive(self):
         e = engine_for(self.tmp)
         out = e.maker_evidence()

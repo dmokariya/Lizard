@@ -37,6 +37,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="FULL WIPE: delete trades, wallet, positions, orders and learning, then exit")
     parser.add_argument("--reset-learning", action="store_true",
                         help="start a fresh learning epoch (keep positions/orders/wallet/audit trades) and exit")
+    parser.add_argument("--rebase-baseline", action="store_true",
+                        help="reset the catastrophic-drawdown peak to current equity and exit")
     parser.add_argument("--interval", type=int, default=None, help="loop interval in seconds")
     parser.add_argument("--port", type=int, default=None, help="dashboard port (default 4002)")
     parser.add_argument("--no-web", action="store_true", help="disable the local dashboard")
@@ -60,6 +62,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.reset_learning:
         info = engine.reset_learning()
+        print(info)
+        engine.close()
+        return 0
+
+    if args.rebase_baseline:
+        info = engine.rebase_risk_baseline()
         print(info)
         engine.close()
         return 0
