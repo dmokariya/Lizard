@@ -176,6 +176,18 @@ class Settings:
     # Order-book L1 imbalance threshold: |bid_size - ask_size| / (bid+ask) above
     # this is read as short-term directional pressure.
     orderflow_imbalance: float = 0.6
+    # Liquidity sweep: a bar must take out the prior `sweep_lookback`-bar extreme
+    # and close back inside it (stop-hunt reversal).
+    sweep_lookback: int = 24
+    # Volume profile: volume-at-price over `volume_profile_lookback` bars binned
+    # into `volume_profile_bins`; `value_area_fraction` of volume defines the
+    # value area the price is faded back toward.
+    volume_profile_lookback: int = 96
+    volume_profile_bins: int = 24
+    value_area_fraction: float = 0.70
+    # Anchored VWAP: anchored this many bars back; a close crossing it is read as
+    # control changing hands.
+    vwap_anchor_bars: int = 48
     # Backtest: walk-forward replay over `backtest_days` of history at the
     # primary timeframe, sizing each synthetic trade at `backtest_notional`.
     backtest_days: int = 30

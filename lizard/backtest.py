@@ -24,6 +24,7 @@ log = logging.getLogger(__name__)
 _BACKTEST_STRATEGIES = (
     "MomentumRider", "GoldenCross", "BreakoutBlitz", "ReversionReaper",
     "RSISwing", "SqueezePlay", "VolumeVortex", "TrendTrail",
+    "LiquiditySweep", "VolumeProfile", "AnchoredVWAP",
 )
 
 

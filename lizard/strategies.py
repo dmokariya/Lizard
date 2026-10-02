@@ -399,6 +399,139 @@ class OrderFlow(BaseStrategy):
         return []
 
 
+class LiquiditySweep(BaseStrategy):
+    """Stop-hunt reversal: a bar takes out a prior swing extreme and closes back
+    inside it.
+
+    Price trading beyond the recent N-bar low (or high) hits the resting stops,
+    but a close back inside the range shows the breakout failed and the trapped
+    side is the fuel for the turn. Faded back toward the range."""
+
+    name = "LiquiditySweep"
+    regimes = ("mean_reversion",)
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
+        a = _arrays(bars)
+        lb = settings.sweep_lookback
+        if a["n"] < lb + settings.atr_period + 2:
+            return []
+        high, low, close = a["high"], a["low"], a["close"]
+        atr_ = ind.atr(high, low, close, settings.atr_period)
+        if np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        entry = float(close[-1])
+        prior_high = float(np.max(high[-lb - 1:-1]))
+        prior_low = float(np.min(low[-lb - 1:-1]))
+        if low[-1] < prior_low and close[-1] > prior_low:
+            stop = float(low[-1])
+            if entry > stop:
+                return [self._sig(symbol, "long", entry, stop, settings.reward_risk,
+                                  "liquidity sweep of lows")]
+        if high[-1] > prior_high and close[-1] < prior_high:
+            stop = float(high[-1])
+            if entry < stop:
+                return [self._sig(symbol, "short", entry, stop, settings.reward_risk,
+                                  "liquidity sweep of highs")]
+        return []
+
+
+class VolumeProfile(BaseStrategy):
+    """Volume-at-price value area: fade a move outside the value area back toward
+    the point of control.
+
+    Each bar's volume is spread across the price bins its range covers; the bins
+    holding `value_area_fraction` of the volume form the value area. Price below
+    the area is bought back toward it, price above is sold."""
+
+    name = "VolumeProfile"
+    regimes = ("mean_reversion",)
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
+        a = _arrays(bars)
+        lb = settings.volume_profile_lookback
+        bins = max(3, settings.volume_profile_bins)
+        if a["n"] < lb + settings.atr_period + 2:
+            return []
+        high, low, close, volume = a["high"], a["low"], a["close"], a["volume"]
+        atr_ = ind.atr(high, low, close, settings.atr_period)
+        if np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+        w_hi, w_lo, w_cl, w_v = high[-lb:], low[-lb:], close[-lb:], volume[-lb:]
+        lo = float(np.min(w_lo))
+        hi = float(np.max(w_hi))
+        if hi <= lo:
+            return []
+        size = (hi - lo) / bins
+        profile = np.zeros(bins)
+        for i in range(lb):
+            b_lo, b_hi, vol = float(w_lo[i]), float(w_hi[i]), float(w_v[i])
+            if vol <= 0:
+                continue
+            first = min(bins - 1, max(0, int((b_lo - lo) / size)))
+            last = min(bins - 1, max(0, int((b_hi - lo) / size)))
+            profile[first:last + 1] += vol / (last - first + 1)
+        total = float(profile.sum())
+        if total <= 0:
+            return []
+        target = total * settings.value_area_fraction
+        acc = 0.0
+        included: list[int] = []
+        for b in np.argsort(profile)[::-1]:
+            acc += profile[b]
+            included.append(int(b))
+            if acc >= target:
+                break
+        val = lo + min(included) * size
+        vah = lo + (max(included) + 1) * size
+        entry = float(close[-1])
+        if entry < val:
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "below value area")]
+        if entry > vah:
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "above value area")]
+        return []
+
+
+class AnchoredVWAP(BaseStrategy):
+    """Trend continuation on an anchored-VWAP reclaim.
+
+    VWAP anchored `vwap_anchor_bars` back is the average price since that
+    reference. A close crossing above it shows buyers taking control (short
+    below), read as continuation."""
+
+    name = "AnchoredVWAP"
+    regimes = ("trend",)
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
+        a = _arrays(bars)
+        anchor = settings.vwap_anchor_bars
+        if a["n"] < anchor + settings.atr_period + 2:
+            return []
+        high, low, close, volume = a["high"], a["low"], a["close"], a["volume"]
+        atr_ = ind.atr(high, low, close, settings.atr_period)
+        if np.isnan(atr_[-1]) or atr_[-1] <= 0:
+            return []
+
+        def avwap(end: int) -> float:
+            h, l, c, v = high[end - anchor:end], low[end - anchor:end], close[end - anchor:end], volume[end - anchor:end]
+            cv = float(np.sum(v))
+            if cv <= 0:
+                return float(np.mean(c))
+            return float(np.sum(((h + l + c) / 3.0) * v) / cv)
+
+        cur = avwap(a["n"])
+        prev = avwap(a["n"] - 1)
+        entry = float(close[-1])
+        if close[-2] <= prev and close[-1] > cur:
+            stop = self._atr_stop("long", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "long", entry, stop, settings.reward_risk, "reclaim anchored vwap")]
+        if close[-2] >= prev and close[-1] < cur:
+            stop = self._atr_stop("short", entry, float(atr_[-1]), settings.atr_stop_mult)
+            return [self._sig(symbol, "short", entry, stop, settings.reward_risk, "lose anchored vwap")]
+        return []
+
+
 class RandomScout(BaseStrategy):
     """Pure random-direction baseline: always produces a coin-flip test trade.
 
@@ -438,6 +571,9 @@ STRATEGIES: dict[str, type[BaseStrategy]] = {
         FundingFarmer,
         CrossSection,
         OrderFlow,
+        LiquiditySweep,
+        VolumeProfile,
+        AnchoredVWAP,
         RandomScout,
     )
 }
