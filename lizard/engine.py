@@ -560,6 +560,16 @@ class Engine:
 
         open_positions = self.broker.positions
 
+        # Never open into a catastrophic breach: if the account is already below
+        # the floor (e.g. right after a restart recovering a deep drawdown),
+        # flatten what is open and halt instead of adding risk.
+        if self.trading_enabled:
+            breached, why = self._catastrophic_state()
+            if breached:
+                self._flatten("liquidation")
+                self.set_trading(False)
+                log.error("CATASTROPHIC stop before entries: %s", why)
+
         if self.trading_enabled:
             # Every strategy is allowed to take trades. Learning state only scales
             # risk (`weight`); the one hard gate is the null-prior bench for
@@ -1023,13 +1033,10 @@ class Engine:
                 # confirm it rather than resubmit or lose it.
                 self._journal(pos, f"exit {reason}")
 
-    def _check_drawdown(self) -> None:
-        """Catastrophic exposure guard: flatten and halt when equity breaches
-        the peak-relative or absolute floor. Runs in paper and live alike."""
-        if not self.trading_enabled:
-            return
-        # Mark-to-market equity, so an open book that is deeply underwater trips
-        # the guard before the losses are realized one by one.
+    def _catastrophic_state(self) -> tuple[bool, str]:
+        """Evaluate the catastrophic guard on mark-to-market equity, updating and
+        persisting the peak. Shared by the pre-entry gate and the end-of-pass
+        check so a breach can never be opened into."""
         equity = self.broker.equity + self._unrealized()
         self._peak_equity = max(self._peak_equity, equity)
         self.store.set_meta(self._peak_key(), str(round(self._peak_equity, 2)))
@@ -1038,7 +1045,14 @@ class Engine:
         # starting equity.
         base = self.s.starting_equity if not self.s.live_trading else (
             self._peak_equity or equity)
-        breached, why = drawdown_breach(equity, self._peak_equity, base, self.s)
+        return drawdown_breach(equity, self._peak_equity, base, self.s)
+
+    def _check_drawdown(self) -> None:
+        """Catastrophic exposure guard: flatten and halt when equity breaches
+        the peak-relative or absolute floor. Runs in paper and live alike."""
+        if not self.trading_enabled:
+            return
+        breached, why = self._catastrophic_state()
         if not breached:
             return
         self._flatten("liquidation")
