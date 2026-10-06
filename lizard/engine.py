@@ -697,7 +697,12 @@ class Engine:
     def _forward_outcome(self, row: dict, bars: list[dict]) -> dict | None:
         """Direction-adjusted forward returns and excursions after `row.at`.
         Independent of whether the candidate was traded; costs are applied to
-        produce the hypothetical net outcome at the 1h horizon."""
+        produce the hypothetical net outcome at the 1h horizon.
+
+        A candidate is only finalised once every horizon (through 4h) has a
+        measurable price. If the 4h bar is not yet available (the exchange has
+        not closed it), return None so the row stays unresolved and is retried
+        on a later pass rather than being given a fabricated/NULL 4h outcome."""
         try:
             at = datetime.fromisoformat(row["at"]).timestamp()
         except (TypeError, ValueError):
@@ -724,7 +729,7 @@ class Engine:
                                ("fwd_1h", 3600.0), ("fwd_4h", 14400.0)):
             price = price_at(seconds)
             fwd[label] = (direction * (price / entry - 1.0)) if price else None
-        if fwd["fwd_1h"] is None:
+        if fwd["fwd_1h"] is None or fwd["fwd_4h"] is None:
             return None
         window = [b for b in future if float(b.get("time", 0)) <= at + 14400.0]
         if not window:
@@ -751,7 +756,10 @@ class Engine:
         if now - self._last_edge_resolve < self.s.edge_resolve_seconds:
             return
         self._last_edge_resolve = now
-        horizon = self.s.edge_resolve_horizon_hours * 3600.0
+        # Wait for one closed exit-resolution bar past the 4h horizon so the 4h
+        # price exists when the candidate is selected for resolution.
+        bar = getattr(self.market, "_RES_SECONDS", {}).get(self.s.exit_resolution, 300)
+        horizon = self.s.edge_resolve_horizon_hours * 3600.0 + bar
         lookup = self.s.edge_resolve_lookup_hours * 3600.0
         try:
             pending = self.store.pending_candidates(horizon, lookup, self.s.edge_resolve_limit)

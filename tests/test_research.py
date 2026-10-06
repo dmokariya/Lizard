@@ -259,6 +259,29 @@ class EngineResearchTests(unittest.TestCase):
         self.assertEqual(len(view["strategies"]), len(research.FAMILY_BY_STRATEGY))
         self.assertIn("edges", e.snapshot())
 
+    def test_resolution_waits_until_4h_price_exists(self):
+        now = datetime.now(timezone.utc)
+        at = now - timedelta(hours=6)
+        self.engine.store.record_candidates([{
+            "at": at.isoformat(), "strategy": "MomentumRider", "symbol": "BTCUSD",
+            "side": "long", "entry_ref": 100.0, "stop_price": 95.0, "target_price": 110.0,
+            "accepted": 1, "families": json.dumps(["price"])}])
+        start = at.timestamp()
+
+        def bars(n):
+            return [{"time": start + 900 * (i + 1), "open": 100.0, "high": 100.4,
+                     "low": 99.9, "close": 100.2} for i in range(n)]
+
+        self.engine.market.candles_since = lambda *a, **k: {"BTCUSD": bars(4)}
+        self.engine._resolve_candidates()
+        self.assertEqual(self.engine.store.candidate_summary()["resolved"], 0)
+
+        self.engine.market.candles_since = lambda *a, **k: {"BTCUSD": bars(20)}
+        self.engine._resolve_candidates()
+        self.assertEqual(self.engine.store.candidate_summary()["resolved"], 1)
+        row = self.engine.store.candidate_rows(resolved=True)[0]
+        self.assertIsNotNone(row["fwd_4h"])
+
     def test_edge_allocation_only_acts_on_adequate_evidence(self):
         self.engine._regime = "neutral"
         self.engine._edge_states = {}
