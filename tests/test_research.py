@@ -148,6 +148,18 @@ class StoreCandidateTests(unittest.TestCase):
         hist = self.store.edge_state_history("MomentumRider")
         self.assertEqual([h["state"] for h in hist], ["EDGE", "PROMISING"])
 
+    def test_missing_features_persist_as_null_not_zero(self):
+        self.store.record_candidates([{
+            "at": datetime.now(timezone.utc).isoformat(), "strategy": "OrderFlow",
+            "symbol": "BTCUSD", "side": "long", "accepted": 0,
+            "funding_z": None, "ob_imbalance": None, "vol_dir": None, "sweep_state": None,
+            "rel_rank": 0.9, "turnover_usd": 5e6}])
+        row = self.store.candidate_rows(resolved=False)[0]
+        for col in ("funding_z", "ob_imbalance", "vol_dir", "sweep_state"):
+            self.assertIsNone(row[col], col)
+        self.assertAlmostEqual(row["rel_rank"], 0.9)
+        self.assertAlmostEqual(row["turnover_usd"], 5e6)
+
     def test_edge_state_survives_restart(self):
         self.store.save_edge_state("FundingFarmer", {"state": "EDGE", "samples": 90,
                                                      "expectancy": 0.002, "profit_factor": 1.6,

@@ -1203,13 +1203,22 @@ class Store:
         placeholders = ",".join("?" for _ in _CANDIDATE_FIELDS)
         int_fields = {"qty", "accepted", "families_aligned", "families_present",
                       "mr_dislocation", "cont_dislocation"}
-        text_fields = {"at", "strategy", "symbol", "side", "kind", "reject_reason", "families"}
+        text_fields = {"at", "strategy", "symbol", "side", "kind"}
+        # A feature that was genuinely unavailable at decision time must persist
+        # as NULL, not as a synthetic 0.0 that would look like a real neutral
+        # reading. Only columns declared NOT NULL may receive a default.
+        nullable = {"regime", "reject_reason", "families", "funding_z", "rel_ret",
+                    "rel_rank", "mkt_rel_ret", "abs_mom", "trend_sign", "btc_dir",
+                    "ob_imbalance", "spread_bps", "turnover_usd", "atr_pct",
+                    "vol_dir", "sweep_state"}
 
         def value(field: str, row: dict):
             v = row.get(field)
             if field == "accepted":
                 return 1 if v else 0
             if v is None:
+                if field in nullable:
+                    return None
                 return "" if field in text_fields else (0 if field in int_fields else 0.0)
             return v
 
