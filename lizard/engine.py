@@ -3,6 +3,7 @@ from __future__ import annotations
 import bisect
 import dataclasses
 import logging
+import math
 import random
 import time
 from datetime import datetime, timedelta, timezone
@@ -165,6 +166,7 @@ class Engine:
             updated_at=row["updated_at"] or "",
             kind=row["kind"] or "EDGE", execution_model=row["execution_model"],
             learning_eligible=bool(row["learning_eligible"]),
+            partial_exit_pnl=row.get("partial_exit_pnl") or 0.0,
         )
 
     def recover_state(self) -> None:
@@ -775,6 +777,10 @@ class Engine:
             if pos is not None and pos.state == CLOSED:
                 self._archive_closed(pos, fill)
         self._sync_journal()
+        for client_id, state, detail in getattr(self.broker, "events", [])[:]:
+            self.store.log_event(client_id, state, detail)
+        if getattr(self.broker, "events", None):
+            self.broker.events.clear()
 
     def _lifecycle_trail(self, client_id: str) -> list[dict]:
         if not client_id:
@@ -810,25 +816,33 @@ class Engine:
 
         status = {
             "enabled": True,
-            "ok": bool(balances["ok"] and positions["ok"]),
+            "ok": bool(balances["ok"] and positions["ok"] and balance is not None),
             "at": datetime.now(timezone.utc).isoformat(),
             "balance": round(balance, 2) if balance is not None else None,
             "positions": len(live_positions),
             "paper_balance": round(self.broker.equity, 2),
             "drift": None,
             "external": 0,
+            "conflicts": 0,
+            "unknown": 0,
             "error": balances["error"] or positions["error"] or None,
         }
 
-        if balances["ok"] and balance is not None:
+        # Only adopt broker truth when *both* reads succeeded: a positions read
+        # that failed would otherwise look like "every position vanished" and
+        # park the whole book as UNKNOWN.
+        if balances["ok"] and positions["ok"] and balance is not None:
             status["drift"] = round(self.broker.equity - balance, 2)
             self.broker.sync_account(balance, live_positions)
             status["external"] = len(getattr(self.broker, "external", []))
+            status["conflicts"] = len(getattr(self.broker, "conflicts", {}))
+            status["unknown"] = sum(1 for p in self.broker.positions.values()
+                                    if p.state == UNKNOWN)
         self._live_positions = live_positions
         self._reconcile_status = status
-        if status["ok"] and balance is not None:
-            log.info("live reconcile: balance=%.2f positions=%d external=%d",
-                     balance, len(live_positions), status["external"])
+        if status["ok"]:
+            log.info("live reconcile: balance=%.2f positions=%d external=%d conflicts=%d",
+                     balance, len(live_positions), status["external"], status["conflicts"])
 
     def delta_read(self, key: str, path_params: dict | None = None, query: dict | None = None):
         return self.desk.read(key, path_params=path_params, query=query)
@@ -836,9 +850,79 @@ class Engine:
     def delta_write(self, key: str, path_params: dict | None = None, query: dict | None = None, body: dict | None = None):
         return self.desk.write(key, path_params=path_params, query=query, body=body)
 
+    def live_preflight(self, symbol: str | None = None, strategy: str | None = None) -> dict:
+        """Fail-closed readiness gate for opening *new* live exposure.
+
+        The identical checks run at the execution boundary (`_open`) and in the
+        dashboard, so a `LIVE READY: NO` on the UI means no order can be
+        submitted — the status is enforced, not decorative. Every reason is
+        concrete so the operator knows what to fix."""
+        if not self.s.live_trading:
+            return {"applicable": False, "ready": False,
+                    "reasons": ["paper venue — live preflight does not apply"]}
+        reasons: list[str] = []
+        if not self.trading_enabled:
+            reasons.append("trading is halted")
+        if not (self.s.api_key and self.s.api_secret):
+            reasons.append("Delta API credentials missing")
+        sections = self.desk.summary().get("sections", {}) or {}
+        for name in ("wallet_balances", "positions"):
+            sec = sections.get(name) or {}
+            if not sec.get("ok"):
+                reasons.append(f"{name} read failed: {sec.get('error') or 'no data yet'}")
+        recon = self._reconcile_status or {}
+        if not recon.get("enabled"):
+            reasons.append("account not reconciled yet")
+        elif not recon.get("ok"):
+            reasons.append(f"account reconcile unhealthy: {recon.get('error') or 'failed'}")
+        unknown = sorted({p.symbol for p in self.broker.positions.values()
+                          if p.state == UNKNOWN})
+        if unknown:
+            reasons.append("unresolved position(s) UNKNOWN: " + ", ".join(unknown))
+        conflicts = getattr(self.broker, "conflicts", None) or {}
+        if conflicts:
+            reasons.append("reconciliation conflict: " + ", ".join(sorted(conflicts)))
+        if symbol:
+            exposed = getattr(self.broker, "exposed_symbols", None)
+            if exposed is not None and symbol in exposed():
+                reasons.append(f"{symbol} holds an unowned exchange position")
+        db = self.store.db_health()
+        if not db.get("ok"):
+            reasons.append(f"database unhealthy: {db.get('error')}")
+        equity = self.broker.equity + self._unrealized()
+        if not math.isfinite(equity) or equity <= 0:
+            reasons.append("equity is not a positive finite number")
+        base = self._peak_equity or equity
+        breached, why = drawdown_breach(equity, self._peak_equity, base, self.s)
+        if breached:
+            reasons.append(f"catastrophic risk: {why}")
+        if self.last_pass_at is not None:
+            age = (datetime.now(timezone.utc) - self.last_pass_at).total_seconds()
+            stale = max(self.s.loop_seconds * 5, 60)
+            if age > stale:
+                reasons.append(f"market data stale ({age:.0f}s since last scan)")
+        if symbol:
+            ticker = self._last_tickers.get(symbol) or {}
+            bid = ticker.get("best_bid") or 0.0
+            ask = ticker.get("best_ask") or 0.0
+            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0):
+                reasons.append(f"no usable market data for {symbol}")
+        if strategy and strategy in self.s.bench_strategies:
+            reasons.append(f"{strategy} is benched by its null prior")
+        return {"applicable": True, "ready": not reasons, "reasons": reasons,
+                "at": datetime.now(timezone.utc).isoformat(), "symbol": symbol}
+
     def _open(self, sym: str, name: str, sig, ticker: dict | None, cv: float,
               weight: float, regime: str | None = None, kind: str = "EDGE") -> bool:
         s = self.s
+        if s.live_trading:
+            preflight = self.live_preflight(sym, name)
+            if not preflight["ready"]:
+                detail = "; ".join(preflight["reasons"])
+                self._bump("preflight_rejected")
+                self._record_rejection("preflight_rejected", name, sig, detail=detail)
+                log.warning("LIVE preflight blocked %s %s: %s", name, sym, detail)
+                return False
         exposed = getattr(self.broker, "exposed_symbols", None)
         if exposed is not None and sym in exposed():
             self._bump("symbol_conflict")
@@ -924,6 +1008,16 @@ class Engine:
             self._journal(pos, "rejected")
             self.store.delete_position(client_id)
             self.broker.positions.pop(sym, None)
+            return False
+        if pos.state == UNKNOWN:
+            # The submission outcome is unknown: Delta may hold the order. Keep
+            # the position under ownership, journal it, and let poll_fills
+            # resolve it by client id — never roll it back as if it never
+            # existed, and never retry it blindly.
+            self._bump("submission_uncertain")
+            self._journal(pos, "submission uncertain — reconciling by client id")
+            log.warning("LIVE entry unresolved %s %s client=%s: %s",
+                        name, sym, client_id, pos.reason)
             return False
         if pos.venue == "paper" and pos.state == OPEN:
             # Paper fills synchronously; record the intermediate lifecycle so the
@@ -1197,6 +1291,16 @@ class Engine:
                       "detail": "; ".join(s["name"] for s in benched) +
                        " — backtest expectancy reliably worse than random coin-flip entries "
                        "with the same exits (see Backtest tab → sweep)"})
+        conflicts = getattr(self.broker, "conflicts", None) or {}
+        if conflicts:
+            q.append({"id": "conflict", "label": f"{len(conflicts)} reconciliation conflict(s)",
+                      "detail": "; ".join(f"{sym}: {why}" for sym, why in sorted(conflicts.items())[:4]) +
+                       " — the exchange book contradicts the journal; new exposure on those symbols "
+                       "is blocked until the account is reconciled by hand"})
+        preflight = self.live_preflight()
+        if preflight.get("applicable") and not preflight.get("ready"):
+            q.append({"id": "preflight", "label": "LIVE preflight is blocking entries",
+                      "detail": "; ".join(preflight["reasons"][:5])})
         return q
 
     def health(self) -> dict:
@@ -1211,6 +1315,19 @@ class Engine:
         pending = sum(1 for p in self.broker.positions.values()
                       if not is_live(p.state) and p.state != REJECTED)
         unknown = sum(1 for p in self.broker.positions.values() if p.state == UNKNOWN)
+        unknown_detail = [
+            {"symbol": p.symbol, "client_id": p.client_id, "state": p.state,
+             "reason": p.reason, "lifecycle": self._lifecycle_trail(p.client_id)}
+            for p in sorted(self.broker.positions.values(), key=lambda x: x.symbol)
+            if p.state == UNKNOWN
+        ]
+        conflicts = getattr(self.broker, "conflicts", {}) or {}
+        external = [
+            {"symbol": lp.get("symbol"), "side": lp.get("side"), "size": lp.get("size"),
+             "entry_price": lp.get("entry_price"),
+             "unrealised_pnl": lp.get("unrealised_pnl")}
+            for lp in getattr(self.broker, "external", []) or []
+        ]
         data_age = (now - self.last_pass_at).total_seconds() if self.last_pass_at else None
         return {
             "venue": "LIVE" if self.s.live_trading else "PAPER",
@@ -1222,6 +1339,7 @@ class Engine:
             "delta": self.desk.summary(),
             "universe": len(self.market.symbols()),
             "learning_epoch": self.store.learning_epoch(),
+            "learning_sample": self.store.learning_sample(),
             "last_pass_at": self.last_pass_at.isoformat() if self.last_pass_at else None,
             "data_age_seconds": data_age,
             "last_reconcile_at": self._reconcile_status.get("at"),
@@ -1230,6 +1348,10 @@ class Engine:
             "open_positions": sum(1 for p in self.broker.positions.values() if is_live(p.state)),
             "pending_orders": pending,
             "unknown_orders": unknown,
+            "unknown_detail": unknown_detail,
+            "reconcile_conflicts": conflicts,
+            "external_positions": external,
+            "live_preflight": self.live_preflight(),
             "equity": round(self.broker.equity, 2),
             "total_equity": round(equity, 2),
             "peak_equity": round(self._peak_equity, 2),

@@ -25,7 +25,10 @@ class Settings:
     order_prefix: str = "lz"
     live_order_type: str = "market_order"
     live_time_in_force: str = "ioc"
-    order_confirm_timeout_seconds: int = 300  # unresolved order becomes UNKNOWN
+    # Grace before an order that never appeared in the order list is verified
+    # against Delta by client id: a proven-absent entry is rolled back as
+    # REJECTED, an unreadable broker keeps it owned as UNKNOWN.
+    order_confirm_timeout_seconds: int = 300
 
     # WebSocket market/account feed.
     feed_enabled: bool = True

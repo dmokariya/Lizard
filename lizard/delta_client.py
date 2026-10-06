@@ -300,7 +300,8 @@ class DeltaClient:
             headers["Content-Type"] = "application/json"
         if signed:
             if not self.api_key or not self.api_secret:
-                raise DeltaError("signed request requires api_key and api_secret")
+                raise DeltaError("signed request requires api_key and api_secret",
+                                 code="not_signed")
             timestamp = str(int(time.time()))
             headers["api-key"] = self.api_key
             headers["timestamp"] = timestamp
@@ -313,7 +314,9 @@ class DeltaClient:
                 method, url, headers=headers, content=payload if body is not None else None
             )
         except httpx.HTTPError as exc:
-            raise DeltaError(f"network error: {exc}") from exc
+            # status 0: the request may or may not have reached Delta, so a
+            # caller can never read this as a proven rejection.
+            raise DeltaError(f"network error: {exc}", 0, "network_error") from exc
 
         if resp.status_code == 429:
             reset = resp.headers.get("X-RATE-LIMIT-RESET", "5000")
@@ -333,7 +336,8 @@ class DeltaClient:
         try:
             payload_obj = resp.json()
         except Exception as exc:
-            raise DeltaError("malformed JSON response", resp.status_code) from exc
+            raise DeltaError("malformed JSON response", resp.status_code,
+                             "malformed_response") from exc
 
         if isinstance(payload_obj, dict) and payload_obj.get("success") is False:
             code = payload_obj.get("error", {}).get("code")
@@ -358,12 +362,12 @@ class DeltaClient:
         guarantees complete coverage of Delta's API surface."""
         ep = ENDPOINTS.get(key)
         if ep is None:
-            raise DeltaError(f"unknown endpoint: {key}")
+            raise DeltaError(f"unknown endpoint: {key}", code="local_error")
         path = ep.path
         for name in ep.path_params:
             value = (path_params or {}).get(name)
             if value in (None, ""):
-                raise DeltaError(f"missing path param '{name}' for {key}")
+                raise DeltaError(f"missing path param '{name}' for {key}", code="local_error")
             path = path.replace("{" + name + "}", str(value))
         result = self._request(ep.method, path, params=query, body=body, signed=ep.signed, raw=ep.raw)
         if ep.raw:

@@ -1,9 +1,39 @@
+import dataclasses
 import unittest
+from datetime import datetime, timezone
 
 from lizard import lifecycle as lc
 from lizard.config import Settings
+from lizard.delta_client import DeltaError
 from lizard.live import LiveBroker
 from lizard.paper import Position
+
+
+def mark_live_ready(engine, symbol: str | None = None, bid: float = 99.9,
+                    ask: float = 100.1):
+    """Satisfy every live preflight check so a test exercises the code path it
+    is actually about: credentials, a healthy Delta account read, a completed
+    reconcile, a finite book and usable market data for the symbol."""
+    engine.s = dataclasses.replace(engine.s, api_key="test-key", api_secret="test-secret")
+    if hasattr(engine, "broker") and hasattr(engine.broker, "s"):
+        engine.broker.s = engine.s
+    engine.trading_enabled = True
+    now = datetime.now(timezone.utc)
+    engine.last_pass_at = now
+    engine._reconcile_status = {
+        "enabled": True, "ok": True, "at": now.isoformat(), "error": None,
+        "drift": 0.0, "conflicts": 0, "unknown": 0, "balance": 10_000.0,
+        "positions": 0, "external": 0, "paper_balance": 10_000.0,
+    }
+    engine.desk._cache = {"at": now.isoformat(), "sections": {
+        "wallet_balances": {"ok": True, "error": None, "data": []},
+        "positions": {"ok": True, "error": None, "data": []},
+    }}
+    if getattr(engine.broker, "conflicts", None) is not None:
+        engine.broker.conflicts = {}
+    if symbol:
+        engine._last_tickers[symbol] = {"best_bid": bid, "best_ask": ask}
+    return engine
 
 
 class FakeDesk:
@@ -15,7 +45,10 @@ class FakeDesk:
         self.fills = []
         self.placed = []
         self.fail = False
+        self.fail_reject = False
         self.write_then_fail = False
+        self.record_on_fail = True
+        self.fail_lookup = False
         self._id = 0
 
     def _record(self, body):
@@ -33,8 +66,15 @@ class FakeDesk:
     def write(self, key, path_params=None, query=None, body=None):
         if key != "place_order":
             raise AssertionError(f"unexpected write: {key}")
+        if self.fail_reject:
+            raise DeltaError("size must be positive", 400, "invalid_size")
         if self.fail:
             raise RuntimeError("exchange unreachable")
+        if self.write_then_fail and not self.record_on_fail:
+            # The request never reached Delta: nothing was recorded.
+            self.write_then_fail = False
+            self.placed.append(body)
+            raise RuntimeError("response lost")
         oid = self._record(body)
         if self.write_then_fail:
             # Exchange accepted the order but the response was lost.
@@ -48,6 +88,8 @@ class FakeDesk:
         if key == "fills":
             return list(self.fills)
         if key == "order_by_client_id":
+            if self.fail_lookup:
+                raise RuntimeError("order lookup unreachable")
             cid = (path_params or {}).get("client_oid")
             for o in self.orders.values():
                 if o["client_order_id"] == cid:
@@ -55,11 +97,13 @@ class FakeDesk:
             return {}
         return []
 
-    def fill(self, oid, price, commission=0.0):
+    def fill(self, oid, price, commission=0.0, size=None):
         o = self.orders[str(oid)]
         o["state"] = "closed"
         o["average_fill_price"] = price
         o["paid_commission"] = commission
+        if size is not None:
+            o["filled_size"] = size
 
 
 class LiveBrokerTests(unittest.TestCase):
@@ -116,8 +160,16 @@ class LiveBrokerTests(unittest.TestCase):
         self.assertAlmostEqual(fills[0].funding, 3.0)
         self.assertAlmostEqual(fills[0].pnl, 2 * (105.0 - 100.0) - 3.0)
 
-    def test_rejection_is_explicit(self):
+    def test_unreachable_exchange_is_uncertain_not_rejected(self):
+        # A lost connection may have left the order on Delta: the position must
+        # keep being owned so it can be reconciled by client id.
         self.desk.fail = True
+        pos = self.open()
+        self.assertEqual(pos.state, lc.UNKNOWN)
+        self.assertIsNotNone(pos.client_id)
+
+    def test_proven_rejection_is_rejected(self):
+        self.desk.fail_reject = True
         pos = self.open()
         self.assertEqual(pos.state, lc.REJECTED)
 
@@ -157,14 +209,30 @@ class LiveBrokerTests(unittest.TestCase):
         self.broker.poll_fills()
         self.desk.write_then_fail = True
         self.broker.close("BTCUSD", 105.0, "target")
-        self.assertEqual(pos.state, lc.OPEN)  # retryable, not lost
-        # Next pass: the same exit client id is found on the exchange; no resubmit.
-        self.broker.close("BTCUSD", 105.0, "target")
+        # Whether the reduce-only exit landed is unknown: no blind retry.
+        self.assertEqual(pos.state, lc.UNKNOWN)
+        self.assertEqual(sum(1 for b in self.desk.placed if b.get("reduce_only")), 1)
+        # Next pass finds the same exit client id on the exchange and adopts it.
+        self.broker.poll_fills()
         self.assertEqual(pos.state, lc.EXIT_SUBMITTED)
         self.assertEqual(sum(1 for b in self.desk.placed if b.get("reduce_only")), 1)
         self.desk.fill(pos.exit_order_id, 105.0)
         fills = self.broker.poll_fills()
         self.assertEqual(len(fills), 1)
+
+    def test_lost_exit_response_that_never_landed_resumes_exit(self):
+        pos = self.open()
+        self.desk.fill(pos.exchange_order_id, 100.0)
+        self.broker.poll_fills()
+        self.desk.write_then_fail = True
+        self.desk.record_on_fail = False
+        self.broker.close("BTCUSD", 105.0, "target")
+        self.assertEqual(pos.state, lc.UNKNOWN)
+        # The exchange proves no exit exists for the id we own: resume rather
+        # than leaving the position unresolved forever.
+        self.broker.poll_fills()
+        self.assertEqual(pos.state, lc.OPEN)
+        self.assertIsNone(pos.exit_client_id)
 
     def test_sync_account_flags_missing_position_unknown(self):
         pos = self.open()

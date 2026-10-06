@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import logging
+import math
 
 from .config import Settings
 from .lifecycle import is_live
 
 log = logging.getLogger(__name__)
+
+
+def _finite(*values) -> bool:
+    """Every risk input must be a real number. NaN defeats `<=` comparisons, so
+    a non-finite value here means 'cannot assess risk' and the caller blocks
+    rather than sizing into it."""
+    return all(isinstance(v, (int, float)) and math.isfinite(v) for v in values)
 
 
 def size_contracts(equity: float, entry: float, stop: float, contract_value: float,
@@ -16,6 +24,8 @@ def size_contracts(equity: float, entry: float, stop: float, contract_value: flo
     never risks more than `risk_pct` on the stop distance. The catastrophic caps
     in `Settings` are applied here too, so an adapter cannot size outside them.
     """
+    if not _finite(equity, entry, stop, contract_value, risk_pct, gross_notional):
+        return 0
     if equity <= 0 or entry <= 0 or contract_value <= 0:
         return 0
     dist = abs(entry - stop)
@@ -47,6 +57,8 @@ def pretrade_check(symbol: str, side: str, qty: int, price: float, stop: float,
     """Catastrophic sanity gate before any order. Normal strategy sizing already
     stays well inside these bounds; they only trip on a bug, a gap or a bad
     mark, and they are agent-agnostic (paper and live both call this)."""
+    if not _finite(qty, price, stop, contract_value, equity):
+        return False, "non-finite risk input"
     if qty <= 0 or price <= 0 or contract_value <= 0:
         return False, "invalid size"
     if equity <= 0:
@@ -54,6 +66,8 @@ def pretrade_check(symbol: str, side: str, qty: int, price: float, stop: float,
     new_notional = qty * contract_value * price
     live = {k: p for k, p in positions.items() if is_live(p.state)}
     gross = sum(p.notional for p in live.values())
+    if not _finite(gross):
+        return False, "non-finite book notional"
     if len(live) >= settings.max_open_positions:
         return False, f"max open positions ({settings.max_open_positions})"
     if new_notional > equity * settings.max_position_notional_frac:
@@ -72,7 +86,12 @@ def pretrade_check(symbol: str, side: str, qty: int, price: float, stop: float,
 def drawdown_breach(equity: float, peak_equity: float, starting_equity: float,
                     settings: Settings) -> tuple[bool, str]:
     """Catastrophic drawdown from the equity high-water mark, plus an absolute
-    floor. Distinct from the soft `max_drawdown_pct` halt on starting equity."""
+    floor. Distinct from the soft `max_drawdown_pct` halt on starting equity.
+
+    A non-finite equity cannot be compared against any floor, so it counts as a
+    breach: the guard must never be disabled by a NaN."""
+    if not _finite(equity, peak_equity, starting_equity):
+        return True, "equity or peak is not a finite number"
     floor = starting_equity * settings.min_equity_frac
     if equity <= floor:
         return True, f"equity ${equity:,.0f} at floor ${floor:,.0f}"

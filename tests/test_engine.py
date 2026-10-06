@@ -8,7 +8,7 @@ from lizard.config import load_settings
 from lizard.engine import Engine
 from lizard.live import LiveBroker
 from lizard.strategies import Signal
-from tests.test_live_broker import FakeDesk
+from tests.test_live_broker import FakeDesk, mark_live_ready
 
 BASE = 1_700_000_000.0
 
@@ -95,6 +95,7 @@ class EngineRecoveryTests(unittest.TestCase):
         desk = FakeDesk()
         e.broker = LiveBroker(desk, e.s)
         e.broker.equity = 10_000.0
+        mark_live_ready(e, "BTCUSD")
         sig = Signal("MomentumRider", "BTCUSD", "long", 100.0, 95.0, 110.0, "momentum")
         e._open("BTCUSD", "MomentumRider", sig, {"best_bid": 99.9, "best_ask": 100.1},
                 1.0, 1.0, regime="trend")

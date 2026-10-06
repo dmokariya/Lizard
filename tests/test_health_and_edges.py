@@ -2,6 +2,7 @@ import dataclasses
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 
 from lizard import lifecycle as lc
 from lizard.config import load_settings
@@ -13,6 +14,10 @@ from lizard.strategies import Signal
 from tests.test_live_broker import FakeDesk
 
 
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
 def engine_for(tmp, **over):
     s = load_settings()
     kwargs = dict(db_path=os.path.join(tmp, "lizard.db"), live_trading=False,
@@ -21,11 +26,11 @@ def engine_for(tmp, **over):
     return Engine(dataclasses.replace(s, **kwargs))
 
 
-def live_pos(client_id="sub-1", state=lc.SUBMITTED, exit_ref=0.0):
+def live_pos(client_id="sub-1", state=lc.SUBMITTED, exit_ref=0.0, opened_at="2024-01-01T00:00:00+00:00"):
     return Position(symbol="BTCUSD", strategy="MomentumRider", side="long", qty=1,
                     entry_price=100.0, stop_price=95.0, target_price=110.0,
                     contract_value=1.0, notional=100.0, entry_fee=0.0,
-                    opened_at="2024-01-01T00:00:00+00:00", reason="r",
+                    opened_at=opened_at, reason="r", updated_at=opened_at,
                     client_id=client_id, state=state, venue="live", exit_ref=exit_ref)
 
 
@@ -109,8 +114,31 @@ class RestartEdgeTests(unittest.TestCase):
         b.poll_fills()
         self.assertEqual(b.positions["BTCUSD"].state, lc.OPEN)
 
-    def test_submission_without_order_stays_pending(self):
-        b = LiveBroker(FakeDesk(), dataclasses.replace(self.settings, live_trading=True))
+    def test_submission_within_confirm_timeout_stays_pending(self):
+        # Not enough time has passed to ask the exchange whether the order
+        # exists: absence here means nothing yet.
+        b = LiveBroker(FakeDesk(), dataclasses.replace(
+            self.settings, live_trading=True, order_confirm_timeout_seconds=300))
+        b.positions["BTCUSD"] = live_pos(state=lc.SUBMITTED, opened_at=_now())
+        b.poll_fills()
+        self.assertEqual(b.positions["BTCUSD"].state, lc.SUBMITTED)
+
+    def test_aged_submission_proven_absent_is_rejected(self):
+        # Delta answered for this exact client id and the order list read also
+        # succeeded: "never submitted" is now a fact, not a guess.
+        b = LiveBroker(FakeDesk(), dataclasses.replace(
+            self.settings, live_trading=True, order_confirm_timeout_seconds=300))
+        b.positions["BTCUSD"] = live_pos(state=lc.SUBMITTED)
+        b.poll_fills()
+        self.assertEqual(b.positions["BTCUSD"].state, lc.REJECTED)
+
+    def test_aged_submission_with_unreadable_exchange_stays_pending(self):
+        # No proof either way: the position keeps being owned rather than being
+        # discarded as rejected.
+        desk = FakeDesk()
+        desk.fail_lookup = True
+        b = LiveBroker(desk, dataclasses.replace(
+            self.settings, live_trading=True, order_confirm_timeout_seconds=300))
         b.positions["BTCUSD"] = live_pos(state=lc.SUBMITTED)
         b.poll_fills()
         self.assertEqual(b.positions["BTCUSD"].state, lc.SUBMITTED)

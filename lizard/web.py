@@ -556,7 +556,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">In-flight Orders &amp; Lifecycle <span class="count" id="pendingCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Symbol</th><th>Strategy</th><th>State</th><th>Client ID</th><th class="num">Qty</th><th>Venue</th><th>Lifecycle</th></tr></thead>
+        <thead><tr><th>Symbol</th><th>Strategy</th><th>State</th><th>Client ID</th><th class="num">Qty</th><th>Venue</th><th>Reason</th><th>Lifecycle</th></tr></thead>
         <tbody id="pendingBody"></tbody>
       </table></div>
     </div>
@@ -997,17 +997,42 @@ function renderHealth(h, fn, d){
   const ageTxt = age==null?'never':(age<60?Math.round(age)+'s':(age/60).toFixed(1)+'m');
   const dataState = (h.trading && age!=null && age<180)?'pos':'neg';
   const venue = h.venue||'PAPER';
+  const pre=(h.live_preflight||{});
+  const preReady=!!pre.ready;
+  const conflicts=h.reconcile_conflicts||{};
+  const conflictN=Object.keys(conflicts).length;
+  const conflictDetail=Object.keys(conflicts).map(k=>k+': '+conflicts[k]).join(' | ');
+  const extPos=h.external_positions||[];
+  const unknownDetail=h.unknown_detail||[];
+  const sample=h.learning_sample||{};
   const cards=[
     ['Mode', venue, h.live_trading?'LIVE capital at risk':'paper simulated', h.live_trading?'neg':''],
     ['Trading', h.trading?'ON':'OFF', h.trading?'scanning for opportunities':'entries halted', h.trading?'pos':'neg'],
+    ['LIVE READY', h.live_trading?(preReady?'YES':'NO'):'n/a',
+      h.live_trading?(preReady?'all live preflight checks pass':esc((pre.reasons||[]).join('; ')))
+        :'paper venue — live preflight not applicable',
+      h.live_trading?(preReady?'pos':'neg'):''],
     ['Market data', age!=null?(ageTxt+' ago'):'never', dataState==='pos'?'last scan is fresh':'stale or no scan yet', dataState],
     ['WebSocket feed', pub.connected?'connected':(h.feed&&h.feed.enabled?'down':'disabled'), pub.error||(priv.authenticated?'private authed':'public only'), pub.connected?'pos':'neg'],
     ['Delta auth', dk.live_trading?((priv.authenticated?'signed OK':'unauthenticated')):(dk.at?'read-only':'not connected'), dk.at?('last '+dt(dk.at)):'no API reads yet', (priv.authenticated||!h.live_trading)?'':'neg'],
     ['Database', db.ok?'OK':'ERROR', (db.trades||0)+' trades · '+(db.open_positions||0)+' open rows', db.ok?'pos':'neg'],
     ['Last scan', h.last_pass_at?dt(h.last_pass_at):'never', 'universe '+(h.universe||0)+' symbols', ''],
-    ['Reconcile', h.live_trading?(h.reconcile_ok?'OK':'PENDING'):'n/a (paper)', h.last_reconcile_at?dt(h.last_reconcile_at):'local state is authoritative', ''],
-    ['Open / pending', (h.open_positions||0)+' / '+(h.pending_orders||0), (h.unknown_orders||0)+' unknown · venue '+venue, (h.unknown_orders?'neg':'')],
-    ['Learning epoch', h.learning_epoch?dt(h.learning_epoch):'none', h.learning_epoch?'trades before this are audit only':'all history feeds learning', ''],
+    ['Reconcile', h.live_trading?(h.reconcile_ok?'OK':'PENDING'):'n/a (paper)',
+      h.live_trading?((h.last_reconcile_at?dt(h.last_reconcile_at):'never')+' · '+conflictN+' conflict · '+extPos.length+' external')
+        :(h.last_reconcile_at?dt(h.last_reconcile_at):'local state is authoritative'), conflictN?'neg':''],
+    ['Conflicts', conflictN?String(conflictN):'0',
+      conflictN?conflictDetail:'journal and exchange book agree', conflictN?'neg':'pos'],
+    ['External exposure', String(extPos.length),
+      extPos.length?('unowned: '+extPos.map(p=>p.symbol+' '+p.side+' '+fmt(p.size)).join(', ')):'no unowned exchange positions',
+      extPos.length?'warn':'pos'],
+    ['Open / pending', (h.open_positions||0)+' / '+(h.pending_orders||0),
+      (h.unknown_orders||0)+' unresolved · venue '+venue, (h.unknown_orders?'neg':'')],
+    ['Unresolved', String(h.unknown_orders||0),
+      (h.unknown_orders?unknownDetail.map(p=>p.symbol+': '+(p.reason||'')).join(' | ')
+        :'no unresolved order transitions'), (h.unknown_orders?'neg':'pos')],
+    ['Learning epoch', h.learning_epoch?dt(h.learning_epoch):'none',
+      (h.learning_epoch?'trades before this are audit only':'all history feeds learning')+
+      ' · '+(sample.trades||0)+' trade(s)/'+(sample.days||0)+' day(s) in sample', ''],
     ['Equity', '$'+fmt(h.total_equity), 'cash $'+fmt(h.equity)+' · peak $'+fmt(h.peak_equity), ''],
     ['Risk headroom', '$'+fmt(h.drawdown_headroom), h.catastrophic_breach?('BREACH: '+esc(h.catastrophic_reason||'')):'before catastrophic halt', h.catastrophic_breach?'neg':'pos'],
     ['Execution model', esc((d.execution_model||'')+' (paper)'),
@@ -1125,9 +1150,9 @@ function renderOverview(d){
     return `<tr><td>${esc(p.symbol)}</td><td>${esc(p.strategy)}</td>`+
       `<td><span class="badge ${lcBadge(p.state)}">${esc(p.state)}</span></td>`+
       `<td class="reason">${esc(p.client_id||'')}</td><td class="num">${fmtInt(p.qty)}</td>`+
-      `<td>${esc(p.venue||'paper')}</td><td class="reason">${trail}</td></tr>`;
+      `<td>${esc(p.venue||'paper')}</td><td class="reason">${esc(p.reason||'')}</td><td class="reason">${trail}</td></tr>`;
   }).join('');
-  document.getElementById('pendingBody').innerHTML=pend||'<tr><td colspan="7" class="empty">No in-flight orders</td></tr>';
+  document.getElementById('pendingBody').innerHTML=pend||'<tr><td colspan="8" class="empty">No in-flight orders</td></tr>';
   document.getElementById('pendingCount').textContent=(d.pending_orders||[]).length+' in flight';
 
   const ss=(d.strategies||[]).map(s=>`<tr>

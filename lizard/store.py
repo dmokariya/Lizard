@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -166,6 +167,7 @@ _POSITION_MIGRATIONS: dict[str, str] = {
     "kind": "TEXT NOT NULL DEFAULT 'EDGE'",
     "execution_model": "TEXT",
     "learning_eligible": "INTEGER NOT NULL DEFAULT 1",
+    "partial_exit_pnl": "REAL NOT NULL DEFAULT 0",
 }
 
 # Order of the durable positions journal columns. Kept explicit so the journal
@@ -177,27 +179,61 @@ _POSITION_FIELDS: tuple[str, ...] = (
     "reason", "regime", "state", "exchange_order_id", "exit_order_id",
     "exit_client_id", "exit_ref", "exit_price", "exit_fee", "exit_reason",
     "pnl", "closed_at", "updated_at", "kind", "execution_model", "learning_eligible",
+    "partial_exit_pnl",
 )
 
 _UNVERIFIED_STRATEGIES = {"live", "external", "", None}
 
 
 def verify_fill(fill) -> bool:
-    """True only for a complete trade with real provenance: positive qty and
-    entry/exit prices, both timestamps, and a named strategy. Partial or
-    mirrored records must never reach the learner."""
+    """True only for a complete trade with real provenance: positive finite qty
+    and entry/exit prices, two parseable timestamps that do not go backwards,
+    and a named strategy. Partial, mirrored or unparseable records must never
+    reach the learner."""
     try:
-        if float(getattr(fill, "qty", 0) or 0) <= 0:
+        if not _finite_positive(getattr(fill, "qty", 0)):
             return False
-        if float(getattr(fill, "entry_price", 0) or 0) <= 0:
+        if not _finite_positive(getattr(fill, "entry_price", 0)):
             return False
-        if float(getattr(fill, "exit_price", 0) or 0) <= 0:
+        if not _finite_positive(getattr(fill, "exit_price", 0)):
             return False
-        if not getattr(fill, "opened_at", None) or not getattr(fill, "closed_at", None):
+        opened, closed = getattr(fill, "opened_at", None), getattr(fill, "closed_at", None)
+        if not opened or not closed:
+            return False
+        opened_at, closed_at = _timestamp(opened), _timestamp(closed)
+        if opened_at is None or closed_at is None or opened_at > closed_at:
             return False
         return getattr(fill, "strategy", None) not in _UNVERIFIED_STRATEGIES
     except (TypeError, ValueError):
         return False
+
+
+def _timestamp(value) -> datetime | None:
+    """Parse a stored timestamp, or None when it is not a usable date.
+
+    Every epoch comparison goes through this, so a malformed value can only be
+    excluded from learning rather than sorted ahead of it.
+    """
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _finite_positive(value) -> bool:
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(number) and number > 0
 
 
 class Store:
@@ -250,15 +286,19 @@ class Store:
             return
         with self._lock:
             # Only trades opened AND closed at/after the epoch are eligible;
-            # everything older stays audit-only (wallet still counts it).
+            # anything older or unparseable stays audit-only (wallet still
+            # counts it).
             self.conn.execute(
                 "UPDATE positions SET learning_eligible ="
-                " CASE WHEN opened_at >= ? THEN 1 ELSE 0 END",
+                " CASE WHEN opened_at >= ? AND julianday(opened_at) IS NOT NULL"
+                "       AND julianday(closed_at) IS NOT NULL THEN 1 ELSE 0 END",
                 (self._epoch,),
             )
             self.conn.execute(
                 "UPDATE trades SET learning_eligible ="
-                " CASE WHEN opened_at >= ? AND closed_at >= ? THEN 1 ELSE 0 END",
+                " CASE WHEN opened_at >= ? AND closed_at >= ?"
+                "       AND julianday(opened_at) IS NOT NULL"
+                "       AND julianday(closed_at) IS NOT NULL THEN 1 ELSE 0 END",
                 (self._epoch, self._epoch),
             )
             self.conn.commit()
@@ -289,18 +329,42 @@ class Store:
     def learning_epoch(self) -> str | None:
         return self._epoch
 
+    def learning_sample(self) -> dict:
+        """Size of the post-epoch sample every learning decision rests on, so
+        the dashboard can show whether a strategy has any evidence at all."""
+        where, params = self._learning_clause()
+        try:
+            with self._lock:
+                row = self.conn.execute(
+                    f"SELECT COUNT(*) AS trades,"
+                    f" COUNT(DISTINCT date(closed_at)) AS days,"
+                    f" COUNT(DISTINCT strategy) AS strategies"
+                    f" FROM trades WHERE {where}", params
+                ).fetchone()
+            return {"trades": row["trades"] or 0, "days": row["days"] or 0,
+                    "strategies": row["strategies"] or 0, "epoch": self._epoch}
+        except Exception as exc:  # noqa: BLE001
+            log.error("learning sample read failed: %s", exc)
+            return {"trades": 0, "days": 0, "strategies": 0, "epoch": self._epoch,
+                    "error": str(exc)}
+
     def _learning_clause(self, extra: str | None = None) -> tuple[str, list]:
         """WHERE fragment for learning/performance aggregates.
 
         A trade counts towards the current learning run only when it is verified,
-        marked learning-eligible, and both opened *and* closed at or after the
-        epoch. Pre-epoch positions are marked ineligible at reset, but the
-        opened_at guard also covers anything opened before the epoch.
+        marked learning-eligible, both timestamps parse as real dates with
+        opened <= closed, and both opened *and* closed at or after the epoch.
+        Pre-epoch positions are marked ineligible at reset, but the timestamp
+        guard is what keeps a malformed value such as 'xyz' from sorting above
+        the epoch textually and silently entering the sample.
         """
         clauses = ["verified = 1", "learning_eligible = 1"]
         params: list = []
         if extra:
             clauses.append(extra)
+        clauses.append("julianday(opened_at) IS NOT NULL")
+        clauses.append("julianday(closed_at) IS NOT NULL")
+        clauses.append("julianday(opened_at) <= julianday(closed_at)")
         if self._epoch:
             clauses.append("opened_at >= ?")
             params.append(self._epoch)

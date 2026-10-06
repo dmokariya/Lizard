@@ -7,7 +7,7 @@ from lizard.config import load_settings
 from lizard.engine import Engine
 from lizard.live import LiveBroker
 from lizard.strategies import Signal
-from tests.test_live_broker import FakeDesk
+from tests.test_live_broker import FakeDesk, mark_live_ready
 
 
 def engine_for(tmp, **over):
@@ -73,6 +73,7 @@ class RejectionAccountingTests(unittest.TestCase):
         e = engine_for(self.tmp, live_trading=True)
         e.broker = LiveBroker(FakeDesk(), e.s)
         e.broker.equity = 10_000.0
+        mark_live_ready(e, "BTCUSD")
         ok = e._open("BTCUSD", "RandomScout", self.sig, {"best_bid": 99.9, "best_ask": 100.1},
                      1.0, 0.25, regime="trend", kind="EXPLORATION")
         self.assertFalse(ok)
@@ -83,6 +84,7 @@ class RejectionAccountingTests(unittest.TestCase):
         e = engine_for(self.tmp, live_trading=True, exploration_live_enabled=True)
         e.broker = LiveBroker(FakeDesk(), e.s)
         e.broker.equity = 10_000.0
+        mark_live_ready(e, "BTCUSD")
         ok = e._open("BTCUSD", "RandomScout", self.sig, {"best_bid": 99.9, "best_ask": 100.1},
                      1.0, 0.25, regime="trend", kind="EXPLORATION")
         self.assertTrue(ok)

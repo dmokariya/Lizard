@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 log = logging.getLogger(__name__)
 
 
 def _num(value: Any) -> float | None:
+    """Parse a number, returning None for anything unusable. Non-finite values
+    (NaN/inf) are rejected here so they can never be summed into an equity or a
+    position size and silently disable a threshold comparison."""
     if value is None or value == "":
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def total_balance(balances: Any) -> float | None:

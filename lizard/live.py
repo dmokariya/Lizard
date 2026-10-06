@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -24,6 +25,41 @@ log = logging.getLogger(__name__)
 
 # Delta order lifecycle strings we treat as terminal/unsuccessful.
 _DEAD_ORDER_STATES = {"cancelled", "rejected", "expired"}
+# Raised before the request left this process: Delta cannot have acted on it.
+_PRE_SEND_CODES = {"not_signed", "local_error", "live_trading_disabled",
+                   "use_write", "not_write"}
+# HTTP statuses that prove Delta refused the request without acting on it.
+_REJECTION_STATUSES = frozenset({400, 401, 402, 403, 404, 405, 409, 410, 415, 422})
+
+
+def submission_outcome(exc: BaseException) -> str:
+    """'rejected' only when Delta's refusal is proven. Everything else — a lost
+    connection, a 5xx, a timeout, a 429, a malformed reply — may have left an
+    order on the exchange, so it is 'uncertain' and the position must keep
+    being owned rather than be discarded as if it never existed."""
+    code = str(getattr(exc, "code", "") or "")
+    if code in _PRE_SEND_CODES:
+        return "rejected"
+    status = getattr(exc, "status", None)
+    if isinstance(status, int) and status in _REJECTION_STATUSES:
+        return "rejected"
+    return "uncertain"
+
+
+def _age_seconds(pos: Position) -> float | None:
+    """Seconds since this position last changed state. None when unparseable,
+    which callers treat as 'unknown age' rather than 'old enough'."""
+    for stamp in (pos.updated_at, pos.opened_at):
+        if not stamp:
+            continue
+        try:
+            at = datetime.fromisoformat(stamp)
+        except (TypeError, ValueError):
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - at).total_seconds())
+    return None
 
 
 def _first(d: dict, keys: tuple[str, ...]) -> Any:
@@ -59,6 +95,40 @@ def _extract_id(resp: Any) -> str | None:
     return None
 
 
+# Entry price may differ from our fill by this fraction before the exchange
+# book is treated as holding something other than our position.
+_ENTRY_DRIFT_LIMIT = 0.05
+
+
+def _contradiction(pos: Position, lp: dict) -> str | None:
+    """Why the exchange book cannot be trusted as our position, or None when it
+    matches what we own. A smaller size is adopted (broker truth shrinks our
+    risk); a different side, a larger size or a wildly different entry price
+    means the book holds something we do not own and must block, not overwrite."""
+    raw = lp.get("size")
+    try:
+        size = int(abs(raw))
+    except (TypeError, ValueError):
+        return f"unreadable exchange size {raw!r}"
+    side = lp.get("side")
+    if side and side != pos.side:
+        return f"exchange holds {side} {size} but Lizard owns {pos.side} {pos.qty}"
+    if size == 0:
+        return "exchange reports zero size for a held position"
+    if size > pos.qty:
+        return f"exchange size {size} exceeds the {pos.qty} Lizard owns"
+    entry = lp.get("entry_price")
+    if entry is not None and pos.entry_price > 0:
+        try:
+            drift = abs(float(entry) - pos.entry_price) / pos.entry_price
+        except (TypeError, ValueError):
+            return f"unreadable exchange entry price {entry!r}"
+        if drift > _ENTRY_DRIFT_LIMIT:
+            return (f"exchange entry {entry} drifts {drift:.0%} from the "
+                    f"local fill {pos.entry_price}")
+    return None
+
+
 class LiveBroker:
     """Execution adapter that routes the engine's shared entry/exit decisions to
     Delta's live order endpoints.
@@ -82,6 +152,15 @@ class LiveBroker:
         self.external: list[dict] = []
         self.last_error: str | None = None
         self.orders_ok: bool = False
+        # symbol -> human reason the exchange book contradicts our journal.
+        # Recomputed from broker truth every reconciliation.
+        self.conflicts: dict[str, str] = {}
+        # (client_id, state, detail) rows the engine writes into the lifecycle
+        # journal: adapter-side events that matter after a crash or a conflict.
+        self.events: list[tuple[str, str, str]] = []
+        # Last parsed exchange position book, keyed by symbol, for ownership
+        # proofs during fill confirmation.
+        self._book: dict[str, dict] = {}
         # Engine-supplied realized funding (currency) per client id, consumed
         # when the exit fill is confirmed so live PnL includes funding.
         self._exit_funding: dict[str, float] = {}
@@ -143,11 +222,20 @@ class LiveBroker:
             log.warning("LIVE entry submitted %s %s qty=%d client=%s order=%s",
                         side, symbol, qty, pos.client_id, pos.exchange_order_id)
         except Exception as exc:  # noqa: BLE001
-            pos.state = REJECTED
-            pos.exit_reason = None
-            pos.reason = f"{reason} | rejected: {exc}"
             self.last_error = str(exc)
-            log.error("LIVE entry rejected %s %s: %s", side, symbol, exc)
+            if submission_outcome(exc) == "rejected":
+                pos.state = REJECTED
+                pos.exit_reason = None
+                pos.reason = f"{reason} | rejected: {exc}"
+                log.error("LIVE entry rejected %s %s: %s", side, symbol, exc)
+            else:
+                # The order may exist on Delta: keep it owned and let
+                # poll_fills resolve it by client id instead of dropping it.
+                pos.state = UNKNOWN
+                pos.reason = f"{reason} | submission uncertain: {exc}"
+                log.warning("LIVE entry SUBMISSION UNCERTAIN %s %s client=%s: %s "
+                            "(order may exist on Delta; reconciling by client id)",
+                            side, symbol, pos.client_id, exc)
         self.positions[symbol] = pos
         return pos
 
@@ -173,13 +261,20 @@ class LiveBroker:
         # submitted twice.
         if not pos.exit_client_id:
             pos.exit_client_id = new_client_id(self.s.order_prefix)
-        else:
-            existing = self._fetch_order_by_client(pos.exit_client_id)
-            if existing is not None:
-                pos.exit_order_id = _extract_id(existing)
-                pos.state = EXIT_SUBMITTED
-                pos.updated_at = _iso()
-                return None
+        status, existing = self._lookup_order(pos.exit_client_id)
+        if existing is not None:
+            pos.exit_order_id = _extract_id(existing)
+            pos.state = EXIT_SUBMITTED
+            pos.updated_at = _iso()
+            return None
+        if status == "error":
+            # The exchange cannot be reached to prove whether an exit already
+            # exists: never submit blind, park it as unresolved instead.
+            pos.state = UNKNOWN
+            pos.updated_at = _iso()
+            log.error("LIVE exit unresolved %s client=%s: order lookup failed",
+                      symbol, pos.exit_client_id)
+            return None
         body = {
             "product_symbol": symbol,
             "size": pos.qty,
@@ -198,22 +293,42 @@ class LiveBroker:
             log.info("LIVE exit submitted %s %s qty=%d client=%s",
                      pos.side, symbol, pos.qty, pos.exit_client_id)
         except Exception as exc:  # noqa: BLE001
-            # State stays OPEN so the next pass retries; the idempotent client id
-            # means a lost response cannot cause a duplicate close.
-            pos.state = OPEN
+            # Same rule as the entry: a proven refusal leaves the position in
+            # its current state for a retry (we still hold it, so abandoning it
+            # would be worse than retrying), anything else is unresolved and
+            # must not be retried blindly. The idempotent client id still
+            # prevents a duplicate close once the exchange answers.
             self.last_error = str(exc)
-            log.error("LIVE exit submit failed %s: %s", symbol, exc)
+            if submission_outcome(exc) == "rejected":
+                self.events.append((pos.client_id, pos.state,
+                                    f"exit refused by Delta: {exc}"))
+                log.error("LIVE exit rejected %s %s: %s", symbol, pos.exit_reason, exc)
+            else:
+                pos.state = UNKNOWN
+                pos.updated_at = _iso()
+                log.error("LIVE exit SUBMISSION UNCERTAIN %s client=%s: %s",
+                          symbol, pos.exit_client_id, exc)
         return None
 
-    def _fetch_order_by_client(self, client_oid: str):
+    def _lookup_order(self, client_oid: str) -> tuple[str, dict | None]:
+        """Resolve an order by *our* client id. 'found' means Delta returned the
+        order, 'missing' means Delta answered for this exact id and it does not
+        exist (so submitting is safe), and 'error' means we learned nothing.
+        Absence is only ever reported when the broker actually answered."""
         try:
             resp = self.desk.read("order_by_client_id",
                                   path_params={"client_oid": client_oid})
-        except Exception:  # noqa: BLE001
-            return None
+        except Exception as exc:  # noqa: BLE001
+            if getattr(exc, "status", 0) == 404:
+                return "missing", None
+            return "error", None
         if isinstance(resp, list):
-            return resp[0] if resp else None
-        return resp or None
+            return ("found", resp[0]) if resp else ("missing", None)
+        if isinstance(resp, dict) and resp:
+            if resp.get("id") is not None or resp.get("client_order_id"):
+                return "found", resp
+            return "missing", None
+        return "missing", None
 
     # ---- fill confirmation (the only place positions advance) ----
 
@@ -221,6 +336,11 @@ class LiveBroker:
         """Advance pending entries/exits using exchange order and fill records.
 
         Returns Fills for confirmed exits so the engine can record them once.
+        Every transition here rests on a broker record: an order that cannot be
+        found is only treated as never-submitted after Delta answered for that
+        exact client id, an unreadable broker leaves the position untouched, and
+        an exit that vanished without a fill resumes normal exit management
+        rather than being submitted a second time.
         """
         pending = [p for p in self.positions.values()
                    if p.state in (INTENT, SUBMITTED, ACKNOWLEDGED, EXIT_SUBMITTED, UNKNOWN)]
@@ -238,28 +358,131 @@ class LiveBroker:
 
         confirmed: list[Fill] = []
         for pos in list(pending):
-            if pos.state == INTENT:
-                # Crash between journaling the intent and the submit response:
-                # only the exchange can say whether the order exists.
-                entry = by_client.get(pos.client_id)
+            entry_phase = pos.state in (INTENT, SUBMITTED, ACKNOWLEDGED) or (
+                pos.state == UNKNOWN and pos.exit_ref <= 0)
+            if entry_phase:
+                entry = self._entry_order(pos, by_client, by_order)
                 if entry is None:
-                    if self.orders_ok:
-                        pos.state = REJECTED
                     continue
                 self._confirm_entry(pos, entry, fills_by_order)
                 continue
-            exiting = pos.state == EXIT_SUBMITTED or (pos.state == UNKNOWN and pos.exit_ref > 0)
-            if exiting:
-                entry = (by_order.get(str(pos.exit_order_id)) if pos.exit_order_id else None)
-                if entry is None and pos.exit_client_id:
-                    entry = by_client.get(pos.exit_client_id)
-                f = self._confirm_exit(pos, entry, fills_by_order)
-                if f is not None:
-                    confirmed.append(f)
-            else:
-                entry = by_client.get(pos.client_id) or by_order.get(str(pos.exchange_order_id))
-                self._confirm_entry(pos, entry, fills_by_order)
+            if pos.state == UNKNOWN and pos.exit_client_id is None:
+                # Ownership was put in doubt (vanished or contradictory book)
+                # and no exit attempt exists: only re-adopt it when our entry
+                # order provably filled *and* the exchange currently holds the
+                # same side and size we believe we own.
+                self._adopt_if_owned(pos, by_client, by_order, fills_by_order)
+                continue
+            entry = self._exit_order(pos, by_client, by_order)
+            if entry is None:
+                continue
+            f = self._confirm_exit(pos, entry, fills_by_order)
+            if f is not None:
+                confirmed.append(f)
         return confirmed
+
+    def _entry_order(self, pos: Position, by_client: dict, by_order: dict) -> dict | None:
+        entry = by_client.get(pos.client_id)
+        if entry is None and pos.exchange_order_id:
+            entry = by_order.get(str(pos.exchange_order_id))
+        if entry is not None:
+            return entry
+        # Not in the recent order page. Give an in-flight order time to surface
+        # before asking the exchange directly about this client id.
+        timeout = self.s.order_confirm_timeout_seconds
+        age = _age_seconds(pos)
+        if timeout > 0 and (age is None or age < timeout):
+            return None
+        status, found = self._lookup_order(pos.client_id)
+        if found is not None:
+            return found
+        if status == "missing" and self.orders_ok:
+            # Proven absence: Delta answered for this exact client id, the order
+            # list read also succeeded, and neither shows it. Only now is
+            # "never submitted" a fact rather than a guess.
+            if pos.state != REJECTED:
+                pos.state = REJECTED
+                pos.updated_at = _iso()
+                log.error("LIVE entry absent on Delta %s client=%s: rolled back",
+                          pos.symbol, pos.client_id)
+        return None
+
+    def _exit_order(self, pos: Position, by_client: dict, by_order: dict) -> dict | None:
+        if pos.exit_order_id:
+            entry = by_order.get(str(pos.exit_order_id))
+            if entry is not None:
+                return entry
+        if not pos.exit_client_id:
+            return None
+        entry = by_client.get(pos.exit_client_id)
+        if entry is None:
+            status, found = self._lookup_order(pos.exit_client_id)
+            if status == "error":
+                # Cannot establish whether the exit exists: wait, never resubmit.
+                return None
+            entry = found
+        if entry is not None:
+            if pos.exit_order_id is None:
+                pos.exit_order_id = _extract_id(entry)
+            if pos.state == UNKNOWN:
+                # The exit we could not confirm earlier is sitting on the
+                # exchange: adopted, never submitted a second time.
+                pos.state = EXIT_SUBMITTED
+                pos.updated_at = _iso()
+                self.events.append((pos.client_id, EXIT_SUBMITTED,
+                                    "exit order located on Delta; adopted"))
+            return entry
+        if pos.exit_order_id is None and pos.state in (EXIT_SUBMITTED, UNKNOWN):
+            # Delta proves no order exists for the id we own, so the attempt
+            # never landed. Hand the position back to normal exit management
+            # instead of leaving it parked forever.
+            pos.state = OPEN
+            pos.exit_client_id = None
+            pos.exit_order_id = None
+            pos.updated_at = _iso()
+            self.events.append((pos.client_id, OPEN,
+                                "exit absent on Delta; exit will be resubmitted"))
+            log.warning("LIVE exit never landed %s client=%s; resuming exit management",
+                        pos.symbol, pos.client_id)
+        return None
+
+    def _adopt_if_owned(self, pos: Position, by_client: dict, by_order: dict,
+                        fills_by_order: dict) -> None:
+        """Re-adopt a position whose ownership was put in doubt.
+
+        Two independent facts must agree: our entry order is closed with a real
+        fill, and the exchange currently holds exactly the side and size in our
+        journal. Anything less stays UNKNOWN and keeps the symbol blocked."""
+        lp = self._book.get(pos.symbol)
+        if not lp:
+            return
+        if lp.get("side") and lp["side"] != pos.side:
+            return
+        try:
+            if int(abs(lp.get("size") or 0)) != int(pos.qty):
+                return
+        except (TypeError, ValueError):
+            return
+        entry = by_client.get(pos.client_id) or by_order.get(str(pos.exchange_order_id or ""))
+        if entry is None:
+            status, found = self._lookup_order(pos.client_id)
+            if found is None:
+                return
+            entry = found
+        if self._order_state(entry) != "closed":
+            return
+        price = self._fill_price(entry, fills_by_order.get(str(pos.exchange_order_id or ""), []))
+        if not price or price <= 0:
+            return
+        pos.entry_price = price
+        pos.notional = pos.qty * pos.contract_value * price
+        pos.state = OPEN
+        pos.updated_at = _iso()
+        self.conflicts.pop(pos.symbol, None)
+        self.events.append((pos.client_id, OPEN,
+                            f"ownership re-verified against Delta: {pos.side} {pos.qty} @ {price}"))
+        log.warning("LIVE ownership re-adopted %s %s %s qty=%d @ %.6f",
+                    pos.strategy, pos.side, pos.symbol, pos.qty, price)
 
     def _fetch_orders_fills(self) -> tuple[list[dict], list[dict]]:
         orders: list[dict] = []
@@ -331,6 +554,63 @@ class LiveBroker:
             pos.updated_at = _iso()
             log.error("LIVE entry %s %s: order %s", pos.symbol, state, pos.client_id)
 
+    @staticmethod
+    def _filled_size(entry: dict | None, fills: list[dict]) -> float | None:
+        """Size the exchange actually filled, or None when it is not stated."""
+        if entry is not None:
+            raw = _first(entry, ("filled_size", "size_filled", "filled_quantity",
+                                 "executed_size"))
+            try:
+                size = float(raw) if raw is not None else 0.0
+            except (TypeError, ValueError):
+                size = 0.0
+            if math.isfinite(size) and size > 0:
+                return size
+        if fills:
+            total = sum(abs(_num(f, ("size", "filled_size", "amount"), 0.0)) for f in fills)
+            if total > 0:
+                return total
+        return None
+
+    def _mark_unknown(self, pos: Position, detail: str) -> None:
+        pos.state = UNKNOWN
+        pos.updated_at = _iso()
+        if detail not in (pos.reason or ""):
+            pos.reason = f"{pos.reason} | {detail}" if pos.reason else detail
+        self.events.append((pos.client_id, UNKNOWN, detail))
+
+    def _settle_partial(self, pos: Position, price: float, filled: float,
+                        entry: dict | None, order_fills: list[dict]) -> Fill | None:
+        """Bank a partial exit and keep the remainder under management.
+
+        Closing the whole position on a partial fill would leave the residual
+        size on the exchange with nobody tracking it, so the position is reduced
+        and the exit is retried for the rest. The trade is only recorded when
+        the remainder is gone."""
+        closed_qty = int(round(filled))
+        if closed_qty <= 0 or closed_qty >= pos.qty:
+            self._mark_unknown(pos, f"uninterpretable exit fill size {filled}")
+            return None
+        if pos.qty - closed_qty < 1:
+            self._mark_unknown(pos, f"fractional remainder after exit fill {filled}")
+            return None
+        direction = 1.0 if pos.side == "long" else -1.0
+        gross = (price - pos.entry_price) * direction * closed_qty * pos.contract_value
+        fee = self._fill_fee(entry, order_fills)
+        pos.partial_exit_pnl = (pos.partial_exit_pnl or 0.0) + gross
+        pos.exit_fee = (pos.exit_fee or 0.0) + fee
+        pos.qty -= closed_qty
+        pos.notional = pos.qty * pos.contract_value * pos.entry_price
+        pos.exit_client_id = None
+        pos.exit_order_id = None
+        pos.state = OPEN
+        pos.updated_at = _iso()
+        detail = (f"partial exit {closed_qty} of {pos.qty + closed_qty} @ {price} "
+                  f"gross={gross:.4f}; {pos.qty} still open")
+        self.events.append((pos.client_id, OPEN, detail))
+        log.warning("LIVE partial exit %s %s %s", pos.strategy, pos.symbol, detail)
+        return None
+
     def _confirm_exit(self, pos: Position, entry: dict | None, fills_by_order: dict) -> Fill | None:
         state = self._order_state(entry)
         oid = str(pos.exit_order_id) if pos.exit_order_id else None
@@ -338,14 +618,19 @@ class LiveBroker:
         price = self._fill_price(entry, order_fills)
         if state != "closed" or not price or price <= 0:
             if state in _DEAD_ORDER_STATES:
-                pos.state = UNKNOWN
-                pos.updated_at = _iso()
+                # Refused without a confirmable fill: the position is still
+                # held, so park it as unresolved instead of looping
+                # submissions or inventing a close.
+                self._mark_unknown(pos, f"exit order {state} without a confirmable fill")
             return None
-        exit_fee = self._fill_fee(entry, order_fills)
+        filled = self._filled_size(entry, order_fills)
+        if filled is not None and filled < pos.qty - 1e-9:
+            return self._settle_partial(pos, price, filled, entry, order_fills)
+        exit_fee = (pos.exit_fee or 0.0) + self._fill_fee(entry, order_fills)
         funding = self._exit_funding.pop(pos.client_id, 0.0) or 0.0
         direction = 1.0 if pos.side == "long" else -1.0
         contracts = pos.qty * pos.contract_value
-        gross = (price - pos.entry_price) * direction * contracts
+        gross = (price - pos.entry_price) * direction * contracts + (pos.partial_exit_pnl or 0.0)
         net = gross - pos.entry_fee - exit_fee - funding
         now = _iso()
         pos.state = CLOSED
@@ -374,23 +659,46 @@ class LiveBroker:
 
     def sync_account(self, balance: float | None, live_positions: list[dict]) -> None:
         """Mirror the real account. Lizard-originated positions are kept in the
-        journal; anything else is shown but never managed or closed by us."""
-        if balance is not None:
+        journal; anything else is shown but never managed or closed by us.
+
+        Broker truth is only ever adopted when it agrees with what we believe we
+        own. A contradiction is recorded as a conflict and parks the position as
+        UNKNOWN: never overwritten, never auto-closed, because liquidating
+        somebody else's exposure from a reconciliation loop is exactly the
+        failure mode to avoid."""
+        if balance is not None and math.isfinite(balance):
             self.equity = balance
+        elif balance is not None:
+            self.last_error = f"non-finite account balance {balance} ignored"
+            log.error("LIVE reconcile ignored non-finite balance %r", balance)
         by_sym = {lp["symbol"]: lp for lp in live_positions}
+        self._book = by_sym
+        conflicts: dict[str, str] = {}
         for sym, pos in list(self.positions.items()):
             lp = by_sym.get(sym)
             if is_live(pos.state):
                 if lp is None:
                     # Gone from the exchange without a confirmed fill: do not
-                    # fabricate a close, flag it for reconciliation. Setting
-                    # exit_ref marks it as past the entry phase so poll_fills can
-                    # never resurrect the entry.
-                    pos.state = UNKNOWN
+                    # fabricate a close, flag it for reconciliation. exit_ref
+                    # marks it as past the entry phase so poll_fills can never
+                    # resurrect the entry.
                     pos.exit_ref = pos.exit_ref or pos.entry_price
-                    pos.updated_at = _iso()
+                    self._mark_unknown(pos, "position vanished from Delta without a confirmed fill")
                 else:
-                    pos.qty = int(lp["size"])
-                    pos.notional = pos.qty * pos.contract_value * pos.entry_price
+                    conflict = _contradiction(pos, lp)
+                    if conflict:
+                        conflicts[sym] = conflict
+                        if pos.state != UNKNOWN:
+                            log.error("RECONCILIATION CONFLICT %s: %s", sym, conflict)
+                            pos.exit_ref = pos.exit_ref or pos.entry_price
+                            self._mark_unknown(pos, f"reconciliation conflict: {conflict}")
+                    else:
+                        pos.qty = int(abs(lp["size"]))
+                        pos.notional = pos.qty * pos.contract_value * pos.entry_price
+            elif pos.state == UNKNOWN and lp is not None:
+                conflict = _contradiction(pos, lp)
+                if conflict:
+                    conflicts[sym] = conflict
+        self.conflicts = conflicts
         managed = set(self.positions)
         self.external = [lp for sym, lp in by_sym.items() if sym not in managed]

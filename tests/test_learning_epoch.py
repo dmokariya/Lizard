@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from lizard.config import load_settings
 from lizard.engine import Engine
 from lizard.paper import Fill, Position
-from lizard.store import Store
+from lizard.store import Store, verify_fill
 
 
 def fill(closed_at, strategy="MomentumRider", pnl=1.0, opened_at=None):
@@ -176,6 +176,66 @@ class LearningEpochEngineTests(unittest.TestCase):
         self.assertEqual(len(e.store.load_positions()), 1)
         self.assertEqual(e.store.learning_epoch(), out["epoch"])
         e.close()
+
+
+class MalformedTimestampTests(unittest.TestCase):
+    """A malformed timestamp must never enter the learning sample: text
+    comparison alone would rank 'xyz' above any epoch string."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "t.db")
+        self.store = Store(self.path)
+        self.store.reset_learning()
+
+    def tearDown(self):
+        try:
+            self.store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _insert(self, opened_at, closed_at, pnl=1.0):
+        with self.store._lock:
+            self.store.conn.execute(
+                "INSERT INTO trades (strategy, symbol, side, qty, entry_price,"
+                " exit_price, pnl, reason, opened_at, closed_at, verified,"
+                " learning_eligible, kind)"
+                " VALUES ('MomentumRider','BTCUSD','long',1,100,101,?,'target',?,?,1,1,'EDGE')",
+                (pnl, opened_at, closed_at),
+            )
+            self.store.conn.commit()
+
+    def test_malformed_timestamps_are_excluded(self):
+        good = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        self._insert("xyz", good)          # unparseable opened_at
+        self._insert(good, "not-a-date")   # unparseable closed_at
+        self._insert(good, good, pnl=3.0)  # the only usable row
+        stats = self.store.strategy_stats()
+        self.assertEqual(stats["MomentumRider"]["trades"], 1)
+        self.assertAlmostEqual(stats["MomentumRider"]["gross_pnl"], 3.0)
+
+    def test_reversed_timestamps_are_excluded(self):
+        early = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        late = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+        self._insert(late, early)  # opened after closed: corrupt
+        self.assertEqual(self.store.strategy_stats(), {})
+
+    def test_learning_sample_counts_only_usable_post_epoch_rows(self):
+        good = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        self._insert("xyz", good)
+        self._insert(good, good)
+        sample = self.store.learning_sample()
+        self.assertEqual(sample["trades"], 1)
+        self.assertGreaterEqual(sample["days"], 1)
+
+    def test_verify_fill_rejects_malformed_timestamps(self):
+        f = fill((datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
+        self.assertTrue(verify_fill(f))
+        f.opened_at = "xyz"
+        self.assertFalse(verify_fill(f))
+        f.opened_at = f.closed_at
+        f.closed_at = ""
+        self.assertFalse(verify_fill(f))
 
 
 if __name__ == "__main__":

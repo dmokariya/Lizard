@@ -45,6 +45,9 @@ class Position:
     pnl: float | None = None
     closed_at: str | None = None
     updated_at: str = ""
+    # Gross PnL banked by partial exit fills; rolled into the trade when the
+    # last contract closes so a partial fill is never recorded as a full close.
+    partial_exit_pnl: float = 0.0
     # EDGE / LEARNING / EXPLORATION and whether the fill is simulated or real.
     kind: str = "EDGE"
     execution_model: str | None = None
