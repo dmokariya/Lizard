@@ -58,19 +58,40 @@ def assess(stats: dict | None, settings: Settings) -> dict:
     return {**base, "state": "probation", "weight": settings.explore_weight, "reason": reason}
 
 
-def plan(strategy_names: list[str], regime_stats: dict[tuple[str, str], dict],
-         settings: Settings, regime: str) -> dict[str, dict]:
-    """Per-strategy allocation using the current regime's evidence.
+def has_sample(stats: dict | None, settings: Settings) -> bool:
+    """True when a stats bucket meets the full promotion sample gate."""
+    s = stats or {}
+    return (s.get("trades", 0) >= settings.min_sample_size
+            and s.get("active_days", 0) >= settings.promotion_days
+            and s.get("span_days", 0.0) >= settings.promotion_days - 1)
 
-    Each (strategy, regime) pair is assessed independently so a strategy can
-    be active in one regime and still learning in another. If no data exists
-    for a strategy in the current regime it samples at the exploration weight.
+
+def plan(strategy_names: list[str], regime_stats: dict[tuple[str, str], dict],
+         overall_stats: dict[str, dict], settings: Settings, regime: str) -> dict[str, dict]:
+    """Per-strategy allocation from the current regime's evidence.
+
+    A (strategy, regime) pair is assessed on its own evidence when that pair has
+    a full sample, so a strategy can be active in one regime and still learning
+    in another. When the current regime's sample is thin, fall back to the
+    strategy's overall evidence instead of calling it "learning" forever — a
+    strategy with a clearly negative overall record gets demoted, and a positive
+    one is judged on the evidence that exists. Only when neither bucket has a
+    full sample does it stay in `learning`.
     """
     out: dict[str, dict] = {}
     for name in strategy_names:
         pair = regime_stats.get((name, regime))
-        if pair:
+        if has_sample(pair, settings):
             out[name] = assess(pair, settings)
+            continue
+        overall = overall_stats.get(name)
+        if has_sample(overall, settings):
+            alloc = assess(overall, settings)
+            alloc["reason"] += f" · overall evidence (thin {regime} sample)"
+            out[name] = alloc
+            continue
+        if pair:
+            out[name] = assess(pair, settings)   # partial regime sample -> learning
         else:
             out[name] = {
                 "trades": 0, "required_trades": settings.min_sample_size,

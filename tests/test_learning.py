@@ -1,7 +1,12 @@
 import unittest
 
 from lizard.config import Settings
-from lizard.learning import assess, tuned_exits
+from lizard.learning import assess, has_sample, plan, tuned_exits
+
+
+def bucket(trades, days, span, exp, pf, cap):
+    return {"trades": trades, "active_days": days, "span_days": span,
+            "expectancy": exp, "profit_factor": pf, "avg_capture": cap}
 
 
 class TuningGateTests(unittest.TestCase):
@@ -35,6 +40,39 @@ class TuningGateTests(unittest.TestCase):
                           profit_factor=1.5, settings=self.s)
         self.assertLessEqual(out["atr_stop_mult"], self.s.tune_max_mult)
         self.assertGreaterEqual(out["atr_stop_mult"], self.s.tune_min_mult)
+
+
+class PlanTests(unittest.TestCase):
+    def setUp(self):
+        self.s = Settings(min_sample_size=10, promotion_days=10,
+                          learning_weight=0.25, explore_weight=0.05,
+                          promote_profit_factor=1.2)
+
+    def test_regime_sample_used_when_full(self):
+        stats = bucket(20, 12, 12.0, 1.0, 1.5, 0.5)
+        out = plan(["A"], {("A", "trend"): stats}, {"A": stats}, self.s, "trend")
+        self.assertEqual(out["A"]["state"], "active")
+
+    def test_falls_back_to_overall_when_regime_thin(self):
+        thin = bucket(3, 3, 2.0, -5.0, 0.5, 0.1)
+        overall = bucket(40, 12, 12.0, -5.0, 0.5, 0.1)
+        out = plan(["A"], {("A", "trend"): thin}, {"A": overall}, self.s, "trend")
+        self.assertEqual(out["A"]["state"], "probation")     # demoted on overall record
+        self.assertIn("overall evidence", out["A"]["reason"])
+
+    def test_promotes_from_overall_when_regime_thin(self):
+        overall = bucket(40, 12, 12.0, 2.0, 1.6, 0.5)
+        out = plan(["A"], {}, {"A": overall}, self.s, "trend")
+        self.assertEqual(out["A"]["state"], "active")
+
+    def test_learning_when_neither_has_sample(self):
+        out = plan(["A"], {}, {"A": bucket(2, 1, 0.5, 1.0, 2.0, 0.9)}, self.s, "trend")
+        self.assertEqual(out["A"]["state"], "learning")
+
+    def test_has_sample_gate(self):
+        self.assertTrue(has_sample(bucket(20, 12, 12.0, 0, 0, 0), self.s))
+        self.assertFalse(has_sample(bucket(9, 12, 12.0, 0, 0, 0), self.s))
+        self.assertFalse(has_sample(None, self.s))
 
 
 class AssessTests(unittest.TestCase):

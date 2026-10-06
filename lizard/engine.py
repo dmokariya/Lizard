@@ -241,8 +241,8 @@ class Engine:
         finally:
             self._backtest_running = False
 
-    def _allocations(self, regime_stats: dict) -> dict:
-        allocs = plan(list(STRATEGIES.keys()), regime_stats, self.s, self._regime)
+    def _allocations(self, regime_stats: dict, overall_stats: dict) -> dict:
+        allocs = plan(list(STRATEGIES.keys()), regime_stats, overall_stats, self.s, self._regime)
         return apply_backtest_prior(allocs, self._backtest_latest, self.s)
 
     def _archive_book(self, tickers: dict[str, dict]) -> None:
@@ -574,7 +574,8 @@ class Engine:
         self._regime, self._regime_confidence = self._detect_regime(bars_by_tf)
         regime_stats = self.store.regime_stats()
         self._regime_stats = regime_stats
-        allocations = self._allocations(regime_stats)
+        aggregate_stats = self.store.strategy_stats()
+        allocations = self._allocations(regime_stats, aggregate_stats)
 
         open_positions = self.broker.positions
 
@@ -600,7 +601,6 @@ class Engine:
             # conflicts are counted and recorded as missed opportunities.
             strategy_names = [n for n in STRATEGIES
                               if not STRATEGIES[n].baseline and n not in self.s.bench_strategies]
-            aggregate_stats = self.store.strategy_stats()
             self._recompute_tuning(aggregate_stats)
             per_strategy: dict[str, int] = {n: 0 for n in strategy_names}
             lifetime: dict[str, int] = {n: int(aggregate_stats.get(n, {}).get("trades", 0) or 0) for n in STRATEGIES}
@@ -647,7 +647,9 @@ class Engine:
                     if sig is None:
                         self._bump(reason)
                         continue
-                    kind = "LEARNING" if allocations[name]["state"] == "learning" else "EDGE"
+                    # A trade is only an "edge" trade for a proven strategy;
+                    # learning and probation (demoted) are tagged LEARNING.
+                    kind = "EDGE" if allocations[name]["state"] == "active" else "LEARNING"
                     if allocations[name]["state"] == "learning" and random.random() < s.explore_epsilon:
                         esig = self._explore_signal(name, sym, bars_by_tf, ticker, funding)
                         if esig is not None:
@@ -1101,7 +1103,7 @@ class Engine:
         aggregate_stats = self.store.strategy_stats()
         self._recompute_tuning(aggregate_stats)
         regime_stats = self.store.regime_stats()
-        allocations = self._allocations(regime_stats)
+        allocations = self._allocations(regime_stats, aggregate_stats)
         open_by_strategy: dict[str, int] = {}
         for p in self.broker.positions.values():
             open_by_strategy[p.strategy] = open_by_strategy.get(p.strategy, 0) + 1

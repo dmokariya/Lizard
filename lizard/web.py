@@ -137,7 +137,9 @@ class Dashboard:
         }
 
     def _decisions_payload(self) -> dict:
-        return {"strategies": self.engine.strategy_view()}
+        return {"regime": self.engine._regime,
+                "learning_epoch": self.engine.store.learning_epoch(),
+                "strategies": self.engine.strategy_view()}
 
     def _delta_payload(self, qs: dict | None = None) -> dict:
         force = bool((qs or {}).get("refresh", ["0"])[0] not in ("0", "", "false"))
@@ -1318,7 +1320,7 @@ async function loadDecisions(){
     <td class="num neg">${fmt(s.total_cost)}</td>
     <td class="reason">${esc(s.reason)}</td></tr>`).join('');
   document.getElementById('dcBody').innerHTML=rows||'<tr><td colspan="14" class="empty">No strategies</td></tr>';
-  document.getElementById('dcCount').textContent=list.length+' decisions';
+  document.getElementById('dcCount').textContent=list.length+' decisions · state for current regime: '+esc(d.regime||'—');
 }
 
 const FUNNEL_MEANING={
