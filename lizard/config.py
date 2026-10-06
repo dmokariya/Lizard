@@ -152,6 +152,33 @@ class Settings:
     funding_stop_mult: float = 6.0   # carry trades hold with a wide stop to collect funding
     funding_holding_hours: float = 72.0  # FundingFarmer holds through multiple settlements
 
+    # Edge research / dislocation hunter. Every evaluated signal (taken and
+    # rejected) is persisted with its decision-time context, then forward
+    # outcomes are measured at fixed horizons independent of whether the trade
+    # was taken. An evidence state machine classifies each strategy and a
+    # bounded cap scales allocation inside the existing hard risk limits.
+    edge_research_enabled: bool = True
+    edge_min_sample: int = 30          # resolved forward samples before any state
+    edge_min_days: int = 5             # active calendar days before any state
+    edge_min_bucket: int = 8           # min n for a conditional-expectancy bucket
+    edge_pf_promising: float = 1.1
+    edge_pf_validating: float = 1.2
+    edge_pf_edge: float = 1.3
+    edge_slippage_stress_bps: float = 3.0  # extra cost the edge must survive
+    edge_resolve_seconds: int = 300        # throttle forward-outcome resolution
+    edge_resolve_horizon_hours: float = 4.0
+    edge_resolve_lookup_hours: float = 72.0
+    edge_resolve_limit: int = 200
+    candidate_dedupe_min: int = 30     # one candidate per strategy/symbol/side per window
+    candidate_log_limit: int = 20000
+    # Allocation caps per evidence state (fraction of the normal max weight).
+    edge_weight_unproven: float = 0.25
+    edge_weight_promising: float = 0.5
+    edge_weight_validating: float = 0.75
+    edge_weight_edge: float = 1.0
+    edge_weight_degraded: float = 0.25
+    edge_weight_rejected: float = 0.05
+
     # Indicators.
     atr_period: int = 14
     rsi_period: int = 14

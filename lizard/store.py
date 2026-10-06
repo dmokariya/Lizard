@@ -131,7 +131,83 @@ CREATE TABLE IF NOT EXISTS rejected_signals (
 );
 CREATE INDEX IF NOT EXISTS idx_rejected_reason ON rejected_signals(reason);
 CREATE INDEX IF NOT EXISTS idx_rejected_at ON rejected_signals(at);
+CREATE TABLE IF NOT EXISTS candidates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    regime TEXT,
+    entry_ref REAL NOT NULL DEFAULT 0,
+    stop_price REAL NOT NULL DEFAULT 0,
+    target_price REAL NOT NULL DEFAULT 0,
+    qty INTEGER NOT NULL DEFAULT 0,
+    notional REAL NOT NULL DEFAULT 0,
+    kind TEXT NOT NULL DEFAULT 'EDGE',
+    accepted INTEGER NOT NULL DEFAULT 0,
+    reject_reason TEXT,
+    reward_risk REAL NOT NULL DEFAULT 0,
+    risk_frac REAL NOT NULL DEFAULT 0,
+    cost_frac REAL NOT NULL DEFAULT 0,
+    funding_rate REAL NOT NULL DEFAULT 0,
+    funding_z REAL,
+    rel_ret REAL,
+    rel_rank REAL,
+    mkt_rel_ret REAL,
+    abs_mom REAL,
+    trend_sign REAL,
+    btc_dir REAL,
+    ob_imbalance REAL,
+    spread_bps REAL,
+    turnover_usd REAL,
+    atr_pct REAL,
+    vol_dir REAL,
+    sweep_state REAL,
+    families_aligned INTEGER NOT NULL DEFAULT 0,
+    families_present INTEGER NOT NULL DEFAULT 0,
+    families TEXT,
+    mr_dislocation INTEGER NOT NULL DEFAULT 0,
+    cont_dislocation INTEGER NOT NULL DEFAULT 0,
+    resolved INTEGER NOT NULL DEFAULT 0,
+    fwd_15m REAL,
+    fwd_30m REAL,
+    fwd_1h REAL,
+    fwd_4h REAL,
+    mfe_pct REAL,
+    mae_pct REAL,
+    hyp_net REAL,
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_candidates_resolved ON candidates(resolved, at);
+CREATE INDEX IF NOT EXISTS idx_candidates_strategy ON candidates(strategy);
+CREATE TABLE IF NOT EXISTS edge_states (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    state TEXT NOT NULL,
+    prior_state TEXT,
+    multiplier REAL NOT NULL DEFAULT 1,
+    samples INTEGER NOT NULL DEFAULT 0,
+    active_days INTEGER NOT NULL DEFAULT 0,
+    expectancy REAL NOT NULL DEFAULT 0,
+    profit_factor REAL,
+    drawdown REAL NOT NULL DEFAULT 0,
+    oos_expectancy REAL NOT NULL DEFAULT 0,
+    reason TEXT,
+    evidence TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_edge_states_strategy ON edge_states(strategy, id);
 """
+
+_CANDIDATE_FIELDS: tuple[str, ...] = (
+    "at", "strategy", "symbol", "side", "regime", "entry_ref", "stop_price",
+    "target_price", "qty", "notional", "kind", "accepted", "reject_reason",
+    "reward_risk", "risk_frac", "cost_frac", "funding_rate", "funding_z",
+    "rel_ret", "rel_rank", "mkt_rel_ret", "abs_mom", "trend_sign", "btc_dir",
+    "ob_imbalance", "spread_bps", "turnover_usd", "atr_pct", "vol_dir",
+    "sweep_state", "families_aligned", "families_present", "families",
+    "mr_dislocation", "cont_dislocation",
+)
 
 # Columns added after the initial schema; existing databases are migrated in
 # place so old trades keep working (missing values default to 0).
@@ -385,6 +461,8 @@ class Store:
             self.conn.execute("DELETE FROM backtest")
             self.conn.execute("DELETE FROM funnel")
             self.conn.execute("DELETE FROM rejected_signals")
+            self.conn.execute("DELETE FROM candidates")
+            self.conn.execute("DELETE FROM edge_states")
             self.conn.execute("DELETE FROM meta WHERE key='funnel_lifetime'")
             # Do the flag updates atomically under the same lock as the epoch:
             # a position opened at/after the new epoch stays eligible, anything
@@ -935,6 +1013,8 @@ class Store:
             self.conn.execute("DELETE FROM meta")
             self.conn.execute("DELETE FROM funnel")
             self.conn.execute("DELETE FROM rejected_signals")
+            self.conn.execute("DELETE FROM candidates")
+            self.conn.execute("DELETE FROM edge_states")
             self.conn.commit()
             self._epoch = None
 
@@ -1111,6 +1191,144 @@ class Store:
                 "SELECT reason, COUNT(*) AS n FROM rejected_signals GROUP BY reason ORDER BY n DESC"
             ).fetchall()
         return {r["reason"]: r["n"] for r in rows}
+
+    # ---- contextual edge dataset + evidence state machine ----
+
+    def record_candidates(self, rows: list[dict], limit: int = 20000) -> None:
+        """Persist decision-time context for evaluated candidates (taken and
+        rejected). Forward outcomes stay null until resolved."""
+        if not rows:
+            return
+        cols = "(" + ",".join(_CANDIDATE_FIELDS) + ")"
+        placeholders = ",".join("?" for _ in _CANDIDATE_FIELDS)
+        int_fields = {"qty", "accepted", "families_aligned", "families_present",
+                      "mr_dislocation", "cont_dislocation"}
+        text_fields = {"at", "strategy", "symbol", "side", "kind", "reject_reason", "families"}
+
+        def value(field: str, row: dict):
+            v = row.get(field)
+            if field == "accepted":
+                return 1 if v else 0
+            if v is None:
+                return "" if field in text_fields else (0 if field in int_fields else 0.0)
+            return v
+
+        values = [tuple(value(f, r) for f in _CANDIDATE_FIELDS) for r in rows]
+        with self._lock:
+            self.conn.executemany(f"INSERT INTO candidates {cols} VALUES ({placeholders})", values)
+            self.conn.execute(
+                "DELETE FROM candidates WHERE id NOT IN"
+                " (SELECT id FROM candidates ORDER BY id DESC LIMIT ?)",
+                (limit,),
+            )
+            self.conn.commit()
+
+    def pending_candidates(self, horizon_seconds: float, lookup_seconds: float,
+                           limit: int = 200) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM candidates WHERE resolved = 0"
+                " AND julianday(at) IS NOT NULL AND julianday(at) <= julianday(?)"
+                " AND julianday(at) >= julianday(?) ORDER BY at LIMIT ?",
+                (self._iso(-horizon_seconds), self._iso(-lookup_seconds), limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def resolve_candidates(self, rows: list[dict]) -> int:
+        if not rows:
+            return 0
+        with self._lock:
+            self.conn.executemany(
+                "UPDATE candidates SET resolved = 1, fwd_15m = ?, fwd_30m = ?, fwd_1h = ?,"
+                " fwd_4h = ?, mfe_pct = ?, mae_pct = ?, hyp_net = ?, resolved_at = ?"
+                " WHERE id = ?",
+                [(r.get("fwd_15m"), r.get("fwd_30m"), r.get("fwd_1h"), r.get("fwd_4h"),
+                  r.get("mfe_pct"), r.get("mae_pct"), r.get("hyp_net"),
+                  self._iso(0), r["id"]) for r in rows],
+            )
+            self.conn.commit()
+        return len(rows)
+
+    def candidate_rows(self, resolved: bool = True, strategy: str | None = None,
+                       limit: int = 5000) -> list[dict]:
+        clauses = ["resolved = 1"] if resolved else ["resolved = 0"]
+        params: list = []
+        if strategy:
+            clauses.append("strategy = ?")
+            params.append(strategy)
+        where = " WHERE " + " AND ".join(clauses)
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT * FROM candidates{where} ORDER BY id DESC LIMIT ?", (*params, limit)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def candidate_summary(self) -> dict:
+        with self._lock:
+            total = self.conn.execute("SELECT COUNT(*) AS n FROM candidates").fetchone()["n"]
+            resolved = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM candidates WHERE resolved = 1").fetchone()["n"]
+            accepted = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM candidates WHERE accepted = 1").fetchone()["n"]
+        return {"candidates": total, "resolved": resolved, "accepted": accepted}
+
+    def save_edge_state(self, strategy: str, result: dict, multiplier: float) -> None:
+        import json
+
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT state FROM edge_states WHERE strategy = ? ORDER BY id DESC LIMIT 1",
+                (strategy,),
+            ).fetchone()
+            prior = row["state"] if row else None
+            self.conn.execute(
+                "INSERT INTO edge_states (at, strategy, state, prior_state, multiplier, samples,"
+                " active_days, expectancy, profit_factor, drawdown, oos_expectancy, reason, evidence)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (self._iso(0), strategy, result.get("state"), prior, multiplier,
+                 int(result.get("samples") or 0), int(result.get("active_days") or 0),
+                 float(result.get("expectancy") or 0.0), result.get("profit_factor"),
+                 float(result.get("max_drawdown") or 0.0), float(result.get("oos_expectancy") or 0.0),
+                 result.get("reason"), json.dumps(result)),
+            )
+            self.conn.commit()
+
+    def edge_states(self) -> dict[str, dict]:
+        import json
+
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM edge_states WHERE id IN"
+                " (SELECT MAX(id) FROM edge_states GROUP BY strategy)"
+            ).fetchall()
+        out: dict[str, dict] = {}
+        for r in rows:
+            try:
+                evidence = json.loads(r["evidence"]) if r["evidence"] else {}
+            except (TypeError, ValueError):
+                evidence = {}
+            evidence.update({
+                "state": r["state"], "prior_state": r["prior_state"],
+                "multiplier": r["multiplier"], "at": r["at"], "reason": r["reason"],
+            })
+            out[r["strategy"]] = evidence
+        return out
+
+    def edge_state_history(self, strategy: str | None = None, limit: int = 200) -> list[dict]:
+        with self._lock:
+            if strategy:
+                rows = self.conn.execute(
+                    "SELECT * FROM edge_states WHERE strategy = ? ORDER BY id DESC LIMIT ?",
+                    (strategy, limit),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM edge_states ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _iso(self, offset_seconds: float) -> str:
+        return (datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)).isoformat()
 
     def db_health(self) -> dict:
         """Cheap SQLite health probe for the dashboard/health endpoint."""

@@ -361,6 +361,24 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
 
     all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer")
     strategy_out = {n: _stats(per_strategy.get(n, [])) for n in all_names}
+    # Walk-forward split per strategy: the earlier half (in-sample) discovers
+    # the effect, the later half (out-of-sample) evaluates it without changing
+    # any parameter. A positive in-sample number alone is never evidence.
+    for n in all_names:
+        rows = sorted(per_strategy.get(n, []), key=lambda r: r.get("opened_at", 0))
+        if len(rows) >= 8:
+            cut = len(rows) // 2
+            test = _stats(rows[cut:])
+            strategy_out[n]["is_expectancy"] = round(_stats(rows[:cut])["expectancy"], 4)
+            strategy_out[n]["oos_trades"] = test["trades"]
+            strategy_out[n]["oos_expectancy"] = round(test["expectancy"], 4)
+            strategy_out[n]["oos_profit_factor"] = (
+                None if test["profit_factor"] == float("inf") else round(test["profit_factor"], 3))
+        else:
+            strategy_out[n]["is_expectancy"] = None
+            strategy_out[n]["oos_trades"] = 0
+            strategy_out[n]["oos_expectancy"] = None
+            strategy_out[n]["oos_profit_factor"] = None
     regime_out: dict[str, dict] = {}
     for reg in ("trend", "mean_reversion", "neutral"):
         regime_out[reg] = {n: _stats(per_regime.get((n, reg), [])) for n in all_names}

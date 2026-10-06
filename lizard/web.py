@@ -186,6 +186,10 @@ class Dashboard:
     def _maker_payload(self) -> dict:
         return self.engine.maker_evidence()
 
+    def _edges_payload(self) -> dict:
+        view = self.engine.edge_view()
+        return {**view, "history": self.engine.store.edge_state_history(limit=100)}
+
     def _delta_call(self, payload: dict) -> dict:
         key = str(payload.get("key") or "").strip()
         if not key:
@@ -264,6 +268,8 @@ class Dashboard:
                     self._json(dashboard._rejections_payload(qs))
                 elif parsed.path == "/api/maker":
                     self._json(dashboard._maker_payload())
+                elif parsed.path == "/api/edges":
+                    self._json(dashboard._edges_payload())
                 elif parsed.path == "/api/logs":
                     self._json(dashboard._logs_payload(qs))
                 else:
@@ -476,6 +482,7 @@ td.num{font-variant-numeric:tabular-nums}
   <button class="tab" data-view="exits">Exits</button>
   <button class="tab" data-view="learning">Learning</button>
   <button class="tab" data-view="decisions">Decisions</button>
+  <button class="tab" data-view="edges">Edge Scorecard</button>
   <button class="tab" data-view="notrade">Why No Trade?</button>
   <button class="tab" data-view="backtest">Backtest</button>
   <button class="tab" data-view="delta">Delta API</button>
@@ -685,6 +692,42 @@ td.num{font-variant-numeric:tabular-nums}
     </div>
   </section>
 
+  <section id="view-edges" class="view">
+    <div class="section">
+      <div class="section-head">Edge Scorecard — dislocation evidence <span class="count" id="egCount"></span></div>
+      <div class="controls"><span class="logpath" id="egMeta"></span></div>
+      <div class="cards" id="egCards"></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Strategy</th><th>Family</th><th>State</th><th class="num">Cap</th><th class="num">Samples</th><th class="num">Days</th><th class="num">Expectancy</th><th class="num">PF</th><th class="num">Win %</th><th class="num">Max DD</th><th class="num">OOS Exp</th><th class="num">Stability</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Avg Cost</th><th>Evidence</th></tr></thead>
+        <tbody id="egBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Conditional expectancy by context <span class="count" id="egCondCount"></span></div>
+      <div class="controls"><span class="logpath">Dimension collapsed (never crossed). Only buckets with an adequate sample are shown; forward outcomes after realistic costs, independent of whether the trade was taken.</span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Dimension</th><th>Bucket</th><th class="num">n</th><th class="num">Expectancy</th><th class="num">PF</th><th class="num">Win %</th><th class="num">Days</th><th class="num">Max DD</th><th class="num">Avg Cost</th></tr></thead>
+        <tbody id="egCondBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Independent-family lift <span class="count" id="egFamCount"></span></div>
+      <div class="controls"><span class="logpath">Does adding an independent evidence family improve forward expectancy? Aligned vs unaligned candidates; price-derived indicators are one family, not many.</span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Family</th><th class="num">Aligned n</th><th class="num">Aligned Exp</th><th class="num">Unaligned n</th><th class="num">Unaligned Exp</th><th class="num">Lift</th></tr></thead>
+        <tbody id="egFamBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Evidence state transitions <span class="count" id="egHistCount"></span></div>
+      <div class="controls"><span class="logpath">Every automatic promotion, demotion, suspension and allocation change is persisted with the evidence that caused it.</span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>At</th><th>Strategy</th><th>Prior</th><th>State</th><th class="num">Cap</th><th class="num">n</th><th class="num">Exp</th><th class="num">PF</th><th class="num">DD</th><th class="num">OOS</th><th>Reason</th></tr></thead>
+        <tbody id="egHistBody"></tbody>
+      </table></div>
+    </div>
+  </section>
+
   <section id="view-notrade" class="view">
     <div class="section">
       <div class="section-head">Why No Trade? — opportunity funnel <span class="count" id="fnCount"></span></div>
@@ -730,7 +773,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Per-strategy (whole window) <span class="count" id="btCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Avg Capture</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th>Exit mix</th><th class="num">W/L</th><th class="num">Gross</th><th class="num">Net (maker)</th><th class="num">Net (taker)</th></tr></thead>
+        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">OOS Exp</th><th class="num">OOS PF</th><th class="num">Avg Capture</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th>Exit mix</th><th class="num">W/L</th><th class="num">Gross</th><th class="num">Net (maker)</th><th class="num">Net (taker)</th></tr></thead>
         <tbody id="btBody"></tbody>
       </table></div>
     </div>
@@ -904,6 +947,7 @@ function showView(name){
   else if(name==='exits') loadExits();
   else if(name==='learning') loadLearning();
   else if(name==='decisions') loadDecisions();
+  else if(name==='edges') loadEdges();
   else if(name==='notrade'){ loadFunnel(); loadRejections(); }
   else if(name==='backtest') loadBacktest();
   else if(name==='delta') loadDelta();
@@ -1164,7 +1208,7 @@ function renderOverview(d){
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
     <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
     <td class="num neg">${fmt(s.total_cost)}</td>
-    <td class="reason">${esc(s.reason)}</td></tr>`).join('');
+    <td class="reason">${esc(s.reason)}${s.edge_state&&s.edge_state!=='UNPROVEN'?' · edge '+esc(s.edge_state):''}</td></tr>`).join('');
   document.getElementById('stratBody').innerHTML=ss;
   document.getElementById('stratCount').textContent=(d.strategies||[]).length+' strategies';
 
@@ -1343,9 +1387,84 @@ async function loadDecisions(){
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
     <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
     <td class="num neg">${fmt(s.total_cost)}</td>
-    <td class="reason">${esc(s.reason)}</td></tr>`).join('');
+    <td class="reason">${esc(s.reason)}${s.edge_state?' · edge '+esc(s.edge_state):''}</td></tr>`).join('');
   document.getElementById('dcBody').innerHTML=rows||'<tr><td colspan="14" class="empty">No strategies</td></tr>';
   document.getElementById('dcCount').textContent=list.length+' decisions · state for current regime: '+esc(d.regime||'—');
+}
+
+const EDGE_BADGE={EDGE:'active',VALIDATING:'learning',PROMISING:'probation',UNPROVEN:'learning',DEGRADED:'benched',REJECTED:'disabled'};
+function edgeBadge(s){return '<span class="badge '+(EDGE_BADGE[s]||'learning')+'">'+esc(s||'—')+'</span>';}
+async function loadEdges(){
+  let d={};
+  try{ d=await (await fetch('/api/edges')).json(); }catch(e){ return; }
+  const list=d.strategies||[];
+  const sm=d.summary||{};
+  const counts={};
+  list.forEach(s=>{counts[s.state]=(counts[s.state]||0)+1;});
+  document.getElementById('egMeta').textContent='min sample '+fmtInt(d.min_sample||0)+' resolutions over '+fmtInt(d.min_days||0)+' active days · regime '+esc(d.regime||'—')+' · forward outcomes at 15m/30m/1h/4h after costs, independent of acceptance';
+  const cards=[
+    ['Candidates recorded',fmtInt(sm.candidates||0),'taken + rejected', ''],
+    ['Forward resolved',fmtInt(sm.resolved||0),'horizon outcomes measured', (sm.resolved?'pos':'')],
+    ['Accepted',fmtInt(sm.accepted||0),'became trades',''],
+    ['Validated edge',fmtInt(counts.EDGE||0),'survives OOS + costs',(counts.EDGE?'pos':'')],
+    ['Promising',fmtInt(counts.PROMISING||0),'forward-positive, unconfirmed',''],
+    ['Rejected',fmtInt(counts.REJECTED||0),'adequate sample, no edge',''],
+  ].map(([l,v,sub,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(sub)}</div></div>`).join('');
+  document.getElementById('egCards').innerHTML=cards;
+  document.getElementById('egCount').textContent=list.length+' strategies · '+(counts.EDGE||0)+' edge';
+  document.getElementById('egBody').innerHTML=list.map(s=>`<tr>
+    <td>${esc(s.strategy)}</td>
+    <td class="reason">${esc(s.family||'')}</td>
+    <td>${edgeBadge(s.state)}</td>
+    <td class="num">${s.multiplier==null?'—':s.multiplier}</td>
+    <td class="num">${fmtInt(s.samples||0)}</td>
+    <td class="num">${fmtInt(s.active_days||0)}</td>
+    <td class="num ${cls(s.expectancy)}">${pnl((s.expectancy||0)*100)}%</td>
+    <td class="num ${s.profit_factor>1?'pos':(s.profit_factor<1?'neg':'')}">${s.profit_factor==null?'∞':s.profit_factor}</td>
+    <td class="num">${((s.win_rate||0)*100).toFixed(1)}%</td>
+    <td class="num neg">${((s.max_drawdown||0)*100).toFixed(1)}%</td>
+    <td class="num ${cls(s.oos_expectancy)}">${pnl((s.oos_expectancy||0)*100)}%</td>
+    <td class="num">${s.stability==null?'—':((s.stability||0)*100).toFixed(0)+'%'}</td>
+    <td class="num pos">${fmt((s.avg_mfe||0)*100)}%</td>
+    <td class="num neg">${fmt((s.avg_mae||0)*100)}%</td>
+    <td class="num neg">${fmt((s.avg_cost||0)*100)}%</td>
+    <td class="reason">${esc(s.reason||'')}</td></tr>`).join('')
+    ||'<tr><td colspan="16" class="empty">No strategies</td></tr>';
+  const cond=d.conditional||[];
+  document.getElementById('egCondBody').innerHTML=cond.map(c=>`<tr>
+    <td>${esc(c.dimension)}</td><td>${esc(c.bucket)}</td>
+    <td class="num">${fmtInt(c.n)}</td>
+    <td class="num ${cls(c.expectancy)}">${pnl((c.expectancy||0)*100)}%</td>
+    <td class="num ${c.profit_factor>1?'pos':(c.profit_factor<1?'neg':'')}">${c.profit_factor==null?'∞':c.profit_factor}</td>
+    <td class="num">${((c.win_rate||0)*100).toFixed(1)}%</td>
+    <td class="num">${fmtInt(c.active_days||0)}</td>
+    <td class="num neg">${((c.max_drawdown||0)*100).toFixed(1)}%</td>
+    <td class="num neg">${fmt((c.avg_cost||0)*100)}%</td></tr>`).join('')
+    ||'<tr><td colspan="9" class="empty">No context bucket has an adequate sample yet</td></tr>';
+  document.getElementById('egCondCount').textContent=cond.length+' buckets';
+  const fam=d.family_lift||[];
+  document.getElementById('egFamBody').innerHTML=fam.map(f=>`<tr>
+    <td>${esc(f.label||f.family)}</td>
+    <td class="num">${fmtInt(f.aligned_n)}</td>
+    <td class="num ${cls(f.aligned_expectancy)}">${pnl((f.aligned_expectancy||0)*100)}%</td>
+    <td class="num">${fmtInt(f.unaligned_n)}</td>
+    <td class="num ${cls(f.unaligned_expectancy)}">${pnl((f.unaligned_expectancy||0)*100)}%</td>
+    <td class="num ${cls(f.lift)}">${pnl((f.lift||0)*100)}%</td></tr>`).join('')
+    ||'<tr><td colspan="6" class="empty">Not enough aligned/unaligned samples per family yet</td></tr>';
+  document.getElementById('egFamCount').textContent=fam.length+' families with evidence';
+  const hist=d.history||[];
+  document.getElementById('egHistBody').innerHTML=hist.map(h=>`<tr>
+    <td class="reason">${dt(h.at)}</td><td>${esc(h.strategy)}</td>
+    <td>${edgeBadge(h.prior_state||'—')}</td><td>${edgeBadge(h.state)}</td>
+    <td class="num">${h.multiplier==null?'—':Number(h.multiplier).toFixed(2)}</td>
+    <td class="num">${fmtInt(h.samples||0)}</td>
+    <td class="num ${cls(h.expectancy)}">${pnl((h.expectancy||0)*100)}%</td>
+    <td class="num">${h.profit_factor==null?'—':h.profit_factor}</td>
+    <td class="num neg">${((h.drawdown||0)*100).toFixed(1)}%</td>
+    <td class="num ${cls(h.oos_expectancy)}">${pnl((h.oos_expectancy||0)*100)}%</td>
+    <td class="reason">${esc(h.reason||'')}</td></tr>`).join('')
+    ||'<tr><td colspan="11" class="empty">No state transitions recorded yet</td></tr>';
+  document.getElementById('egHistCount').textContent=hist.length+' transitions';
 }
 
 const FUNNEL_MEANING={
@@ -1419,6 +1538,7 @@ async function loadMaker(){
 let btPoll=null;
 function btRow(s,takerNet){
   const pf=s.profit_factor==null||s.profit_factor===Infinity?'∞':Number(s.profit_factor).toFixed(2);
+  const oosPf=s.oos_profit_factor==null?'—':Number(s.oos_profit_factor).toFixed(2);
   const r=s.reasons||{};
   const mix=`stop ${r.stop||0} · trail ${r.trail||0} · target ${r.target||0} · time ${r.time||0}`;
   const wl=s.win_loss_ratio==null?'—':Number(s.win_loss_ratio).toFixed(2);
@@ -1426,6 +1546,8 @@ function btRow(s,takerNet){
     `<td class="num">${(s.win_rate*100).toFixed(1)}%</td>`+
     `<td class="num ${cls(s.expectancy)}">${fmt(s.expectancy)}</td>`+
     `<td class="num ${s.profit_factor>1?'pos':(s.profit_factor<1?'neg':'')}">${pf}</td>`+
+    `<td class="num ${s.oos_expectancy==null?'':cls(s.oos_expectancy)}">${s.oos_expectancy==null?'—':fmt(s.oos_expectancy)}</td>`+
+    `<td class="num ${s.oos_profit_factor==null?'':(s.oos_profit_factor>1?'pos':(s.oos_profit_factor<1?'neg':''))}">${oosPf}</td>`+
     `<td class="num ${cls(s.avg_capture)}">${(s.avg_capture*100).toFixed(1)}%</td>`+
     `<td class="num pos">${fmt(s.avg_mfe)}</td><td class="num neg">${fmt(s.avg_mae)}</td>`+
     `<td class="reason">${mix}</td>`+
@@ -1448,7 +1570,7 @@ function renderBacktest(d){
   if(!bt){
     document.getElementById('btMeta').textContent='No backtest run yet — click "Run Backtest" to replay recent history.';
     document.getElementById('btCards').innerHTML='';
-    document.getElementById('btBody').innerHTML='<tr><td colspan="13" class="empty">No backtest yet</td></tr>';
+    document.getElementById('btBody').innerHTML='<tr><td colspan="15" class="empty">No backtest yet</td></tr>';
     document.getElementById('btCount').textContent='';
     document.getElementById('btRegimeBody').innerHTML='<tr><td colspan="5" class="empty">No backtest yet</td></tr>';
     document.getElementById('btRegimeNote').textContent='';
@@ -1469,7 +1591,7 @@ function renderBacktest(d){
      cc.maker_net==null?'realistic fills':'maker $'+fmt(cc.maker_net)+' is optimistic', cls(cc.taker_net)],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
   document.getElementById('btCards').innerHTML=cards;
-  document.getElementById('btBody').innerHTML=order.map(([name,s])=>btRow({name,...s}, taker[name]?taker[name].net_pnl:null)).join('')||'<tr><td colspan="13" class="empty">No trades</td></tr>';
+  document.getElementById('btBody').innerHTML=order.map(([name,s])=>btRow({name,...s}, taker[name]?taker[name].net_pnl:null)).join('')||'<tr><td colspan="15" class="empty">No trades</td></tr>';
   document.getElementById('btCount').textContent=Object.keys(strats).length+' strategies';
   const regs=bt.regimes||{};
   const regRows=[];

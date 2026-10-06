@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
+import json
 import logging
 import math
 import random
@@ -33,6 +34,7 @@ from .lifecycle import (
 from .market import Market, settlement_rate_sum
 from .paper import PaperBroker, Position
 from .reconcile import parse_positions, total_balance
+from . import research
 from .regime import detect_market as detect_market_regime
 from .risk import drawdown_breach, pretrade_check
 from .store import Store
@@ -81,6 +83,16 @@ class Engine:
         self._peak_equity: float = 0.0
         self._funnel: dict[str, int] = funnel.empty()
         self._funnel_lifetime: dict[str, int] = self._load_funnel_lifetime()
+        # Dislocation research: per-symbol decision-time features, a bounded
+        # per-pass candidate buffer, forward-outcome resolution and the durable
+        # evidence state per strategy.
+        self._features: dict[str, dict] = {}
+        self._pass_candidates: list[dict] = []
+        self._last_candidate: dict[tuple[str, str, str], datetime] = {}
+        self._last_edge_resolve: float = 0.0
+        self._edge_states: dict[str, dict] = self.store.edge_states()
+        self._edge_view: dict = {"enabled": False, "strategies": [], "conditional": [],
+                                 "family_lift": [], "summary": {}}
         self.recover_state()
         self._peak_equity = self._load_peak_equity()
 
@@ -245,7 +257,32 @@ class Engine:
 
     def _allocations(self, regime_stats: dict, overall_stats: dict) -> dict:
         allocs = plan(list(STRATEGIES.keys()), regime_stats, overall_stats, self.s, self._regime)
-        return apply_backtest_prior(allocs, self._backtest_latest, self.s)
+        allocs = apply_backtest_prior(allocs, self._backtest_latest, self.s)
+        # Dislocation-research allocation cap. It is derived only from an
+        # adequate forward sample; otherwise the existing learning weight is
+        # left untouched so the live plan is never overwritten by a thin sample.
+        # The result never exceeds 1.0, so it cannot raise the hard risk ceilings.
+        # Almost every state only reduces or holds risk. A learning strategy may
+        # rise toward its cap only once forward evidence is VALIDATING or EDGE,
+        # i.e. after an out-of-sample confirmation, never on a thin sample.
+        if self.s.edge_research_enabled:
+            for name, alloc in allocs.items():
+                edge = self._edge_states.get(name) or {}
+                state = edge.get("state") or "UNPROVEN"
+                cap = float(edge.get("multiplier", 1.0) or 1.0)
+                base = float(alloc.get("weight", 0.0) or 0.0)
+                if not edge.get("data_adequate"):
+                    weight = base
+                elif state in ("VALIDATING", "EDGE") and alloc.get("state") == "learning":
+                    weight = min(max(base, cap), 1.0)
+                else:
+                    weight = min(base, cap)
+                alloc["edge_state"] = state
+                alloc["edge_cap"] = round(cap, 3)
+                alloc["weight"] = round(weight, 3)
+                if abs(weight - base) > 1e-9:
+                    alloc["reason"] += f" · edge {state} cap {cap:.2f}"
+        return allocs
 
     def _archive_book(self, tickers: dict[str, dict]) -> None:
         """Throttled archive of top-of-book quotes for future microstructure backtests."""
@@ -301,6 +338,9 @@ class Engine:
         self._tuning = {}
         self._funnel = funnel.empty()
         self._funnel_lifetime = funnel.empty()
+        self._edge_states = {}
+        self._edge_view = {"enabled": False, "strategies": [], "conditional": [],
+                           "family_lift": [], "summary": {}}
         log.warning("LEARNING RESET -> epoch %s (preserved: %s)", info["epoch"], before)
         return {"ok": True, **info, "preserved": before}
 
@@ -376,6 +416,9 @@ class Engine:
             self._peak_equity = self.broker.equity
             self.market._universe = []
             self.market._universe_at = None
+            self._edge_states = {}
+            self._edge_view = {"enabled": False, "strategies": [], "conditional": [],
+                               "family_lift": [], "summary": {}}
             log.info("reset: learning history and paper account cleared")
 
     def _context(self, cls, sym: str, ticker: dict | None, funding: dict[str, list[float]]) -> dict:
@@ -502,6 +545,292 @@ class Engine:
         s = self.s
         return 2.0 * s.taker_fee + 2.0 * (s.slippage_bps / 10_000.0) + s.spread_bps / 10_000.0
 
+    # ---- dislocation research / contextual edge dataset ----
+
+    def _feature_from_bars(self, bars: list[dict], s: Settings) -> dict:
+        import numpy as np
+        from . import indicators as ind
+
+        out: dict = {"trend_sign": None, "atr_pct": None, "vol_dir": None, "sweep_state": None}
+        if not bars:
+            return out
+        high = np.array([float(b["high"]) for b in bars], dtype=float)
+        low = np.array([float(b["low"]) for b in bars], dtype=float)
+        close = np.array([float(b["close"]) for b in bars], dtype=float)
+        open_ = np.array([float(b["open"]) for b in bars], dtype=float)
+        volume = np.array([float(b.get("volume", 0.0) or 0.0) for b in bars], dtype=float)
+        px = float(close[-1])
+        if px <= 0:
+            return out
+        atr_ = ind.atr(high, low, close, s.atr_period)
+        if not np.isnan(atr_[-1]):
+            out["atr_pct"] = float(atr_[-1] / px)
+        if len(close) >= s.trend_ma:
+            ma = float(np.mean(close[-s.trend_ma:]))
+            out["trend_sign"] = 1.0 if px > ma else (-1.0 if px < ma else 0.0)
+        if len(volume) >= 21:
+            avg = float(np.mean(volume[-21:-1]))
+            if avg > 0 and volume[-1] >= 2.0 * avg:
+                out["vol_dir"] = 1.0 if close[-1] >= open_[-1] else -1.0
+        lb = s.sweep_lookback
+        if len(bars) >= lb + 1:
+            prior_high = float(np.max(high[-lb - 1:-1]))
+            prior_low = float(np.min(low[-lb - 1:-1]))
+            if low[-1] < prior_low and close[-1] > prior_low:
+                out["sweep_state"] = 1.0
+            elif high[-1] > prior_high and close[-1] < prior_high:
+                out["sweep_state"] = -1.0
+        return out
+
+    def _build_features(self, symbols: list[str], bars_by_tf: dict, tickers: dict,
+                        funding: dict[str, list[float]]) -> None:
+        """Per-symbol decision-time context: cross-sectional relative rank, market
+        direction, funding z-score, order-book imbalance, spread, liquidity,
+        volatility and microstructure state."""
+        import numpy as np
+
+        s = self.s
+        bars_map = bars_by_tf.get(s.timeframes[-1], {}) or {}
+        lb = max(2, s.cross_sectional_lookback)
+        rets: dict[str, float] = {}
+        for sym in symbols:
+            bars = bars_map.get(sym) or []
+            if len(bars) < lb + 1:
+                continue
+            try:
+                cur, past = float(bars[-1]["close"]), float(bars[-lb - 1]["close"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if past > 0:
+                rets[sym] = cur / past - 1.0
+        ranked = sorted(rets.items(), key=lambda kv: kv[1])
+        n = len(ranked)
+        rank = {sym: (i / (n - 1) if n > 1 else 0.5) for i, (sym, _) in enumerate(ranked)}
+        mkt = (sum(rets.values()) / n) if n else 0.0
+        btc = rets.get("BTCUSD")
+        btc_dir = 1.0 if (btc or 0) > 0 else (-1.0 if (btc or 0) < 0 else 0.0)
+
+        out: dict[str, dict] = {}
+        for sym in symbols:
+            bars = bars_map.get(sym) or []
+            feat = {
+                "rel_ret": rets.get(sym), "rel_rank": rank.get(sym), "abs_mom": rets.get(sym),
+                "mkt_rel_ret": (rets[sym] - mkt) if sym in rets else None, "btc_dir": btc_dir,
+                "trend_sign": None, "atr_pct": None, "vol_dir": None, "sweep_state": None,
+                "funding_z": None, "funding_rate": 0.0, "ob_imbalance": None,
+                "spread_bps": None, "turnover_usd": None,
+            }
+            feat.update(self._feature_from_bars(bars, s))
+            t = tickers.get(sym) or {}
+            bid = t.get("best_bid") or 0.0
+            ask = t.get("best_ask") or 0.0
+            bs = t.get("bid_size") or 0.0
+            as_ = t.get("ask_size") or 0.0
+            if bid > 0 and ask > 0:
+                mid = (bid + ask) / 2.0
+                if mid > 0:
+                    feat["spread_bps"] = (ask - bid) / mid * 10_000.0
+                if bs + as_ > 0:
+                    feat["ob_imbalance"] = (bs - as_) / (bs + as_)
+            feat["turnover_usd"] = t.get("turnover_usd")
+            feat["funding_rate"] = t.get("funding_rate") or 0.0
+            series = [float(x) for x in (funding.get(sym) or [])]
+            if len(series) >= s.funding_zscore_period:
+                window = np.asarray(series[-s.funding_zscore_period:], dtype=float)
+                sd = float(np.std(window))
+                if sd > 0:
+                    feat["funding_z"] = (window[-1] - float(np.mean(window))) / sd
+            out[sym] = feat
+        self._features = out
+
+    def _note_candidate(self, name: str, sig, ticker: dict | None, kind: str,
+                        accepted: bool, reason: str = "", qty: int = 0,
+                        notional: float = 0.0, regime: str | None = None) -> None:
+        """Persist the information known at decision time for one candidate.
+        Bounded by a per (strategy, symbol, side) dedupe window so a standing
+        signal does not flood the dataset."""
+        if not self.s.edge_research_enabled or name == "RandomScout":
+            return
+        sym = getattr(sig, "symbol", "")
+        side = getattr(sig, "side", "")
+        key = (name, sym, side)
+        now = datetime.now(timezone.utc)
+        last = self._last_candidate.get(key)
+        if last is not None and (now - last).total_seconds() < self.s.candidate_dedupe_min * 60:
+            return
+        self._last_candidate[key] = now
+        feat = self._features.get(sym, {})
+        ctx = research.candidate_context(feat, side, name)
+        ref = self._mid(ticker, float(getattr(sig, "entry_price", 0.0) or 0.0))
+        stop = float(getattr(sig, "stop_price", 0.0) or 0.0)
+        risk_frac = abs(ref - stop) / ref if ref > 0 else 0.0
+        self._pass_candidates.append({
+            "at": now.isoformat(), "strategy": name, "symbol": sym, "side": side,
+            "regime": regime or self._regime, "entry_ref": ref, "stop_price": stop,
+            "target_price": float(getattr(sig, "target_price", 0.0) or 0.0),
+            "qty": int(qty), "notional": float(notional), "kind": kind,
+            "accepted": 1 if accepted else 0,
+            "reject_reason": reason or ("accepted" if accepted else ""),
+            "reward_risk": self.s.reward_risk, "risk_frac": risk_frac,
+            "cost_frac": self._round_trip_cost_frac(),
+            "funding_rate": feat.get("funding_rate", 0.0), "funding_z": feat.get("funding_z"),
+            "rel_ret": feat.get("rel_ret"), "rel_rank": feat.get("rel_rank"),
+            "mkt_rel_ret": feat.get("mkt_rel_ret"), "abs_mom": feat.get("abs_mom"),
+            "trend_sign": feat.get("trend_sign"), "btc_dir": feat.get("btc_dir"),
+            "ob_imbalance": feat.get("ob_imbalance"), "spread_bps": feat.get("spread_bps"),
+            "turnover_usd": feat.get("turnover_usd"), "atr_pct": feat.get("atr_pct"),
+            "vol_dir": feat.get("vol_dir"), "sweep_state": feat.get("sweep_state"),
+            "families_aligned": ctx["families_aligned"], "families_present": ctx["families_present"],
+            "families": json.dumps(ctx["families"]),
+            "mr_dislocation": ctx["mr_dislocation"], "cont_dislocation": ctx["cont_dislocation"],
+        })
+
+    def _flush_candidates(self) -> None:
+        if not self._pass_candidates:
+            return
+        try:
+            self.store.record_candidates(self._pass_candidates, self.s.candidate_log_limit)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("candidate persist failed: %s", exc)
+        self._pass_candidates = []
+
+    def _forward_outcome(self, row: dict, bars: list[dict]) -> dict | None:
+        """Direction-adjusted forward returns and excursions after `row.at`.
+        Independent of whether the candidate was traded; costs are applied to
+        produce the hypothetical net outcome at the 1h horizon."""
+        try:
+            at = datetime.fromisoformat(row["at"]).timestamp()
+        except (TypeError, ValueError):
+            return None
+        entry = float(row.get("entry_ref") or 0.0)
+        if entry <= 0 or not bars:
+            return None
+        direction = 1.0 if row.get("side") == "long" else -1.0
+        future = [b for b in bars if float(b.get("time", 0)) > at]
+        if not future:
+            return None
+
+        def price_at(seconds: float):
+            target = at + seconds
+            chosen = None
+            for b in future:
+                if float(b.get("time", 0)) >= target:
+                    chosen = b
+                    break
+            return float(chosen["close"]) if chosen else None
+
+        fwd = {}
+        for label, seconds in (("fwd_15m", 900.0), ("fwd_30m", 1800.0),
+                               ("fwd_1h", 3600.0), ("fwd_4h", 14400.0)):
+            price = price_at(seconds)
+            fwd[label] = (direction * (price / entry - 1.0)) if price else None
+        if fwd["fwd_1h"] is None:
+            return None
+        window = [b for b in future if float(b.get("time", 0)) <= at + 14400.0]
+        if not window:
+            window = future
+        highs = [float(b["high"]) for b in window]
+        lows = [float(b["low"]) for b in window]
+        if direction > 0:
+            best, worst = max(highs), min(lows)
+        else:
+            best, worst = min(lows), max(highs)
+        cost = float(row.get("cost_frac") or 0.0)
+        return {
+            "fwd_15m": fwd["fwd_15m"], "fwd_30m": fwd["fwd_30m"],
+            "fwd_1h": fwd["fwd_1h"], "fwd_4h": fwd["fwd_4h"],
+            "mfe_pct": direction * (best / entry - 1.0),
+            "mae_pct": direction * (worst / entry - 1.0),
+            "hyp_net": fwd["fwd_1h"] - cost,
+        }
+
+    def _resolve_candidates(self) -> None:
+        if not self.s.edge_research_enabled:
+            return
+        now = time.monotonic()
+        if now - self._last_edge_resolve < self.s.edge_resolve_seconds:
+            return
+        self._last_edge_resolve = now
+        horizon = self.s.edge_resolve_horizon_hours * 3600.0
+        lookup = self.s.edge_resolve_lookup_hours * 3600.0
+        try:
+            pending = self.store.pending_candidates(horizon, lookup, self.s.edge_resolve_limit)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("pending candidates read failed: %s", exc)
+            return
+        if not pending:
+            return
+        symbols = sorted({c["symbol"] for c in pending})
+        epochs = []
+        for c in pending:
+            try:
+                epochs.append(datetime.fromisoformat(c["at"]).timestamp())
+            except (TypeError, ValueError):
+                continue
+        if not epochs:
+            return
+        try:
+            bars_by_sym = self.market.candles_since(
+                symbols, self.s.exit_resolution,
+                int(min(epochs)) - 60, int(datetime.now(timezone.utc).timestamp()) + 60)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("candidate resolution candles failed: %s", exc)
+            return
+        resolved = []
+        for c in pending:
+            outcome = self._forward_outcome(c, bars_by_sym.get(c["symbol"]) or [])
+            if outcome is None:
+                continue
+            resolved.append({**outcome, "id": c["id"]})
+        if resolved:
+            try:
+                self.store.resolve_candidates(resolved)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("candidate resolution write failed: %s", exc)
+
+    def _recompute_edges(self) -> None:
+        if not self.s.edge_research_enabled:
+            return
+        rows = self.store.candidate_rows(resolved=True, limit=self.s.candidate_log_limit)
+        by_strategy: dict[str, list[dict]] = {}
+        for r in rows:
+            by_strategy.setdefault(r["strategy"], []).append(r)
+        for series in by_strategy.values():
+            series.reverse()
+        realized = self.store.strategy_stats()
+        states: dict[str, dict] = {}
+        for name in STRATEGIES:
+            prior = self._edge_states.get(name, {}).get("state")
+            result = research.classify(name, by_strategy.get(name, []), realized.get(name),
+                                       self.s, prior)
+            cap = 1.0 if not result.get("data_adequate") else research.edge_cap(result["state"], self.s)
+            result["multiplier"] = cap
+            states[name] = result
+            if prior != result["state"]:
+                try:
+                    self.store.save_edge_state(name, result, cap)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("edge state persist failed: %s", exc)
+        self._edge_states = states
+        self._edge_view = {
+            "enabled": True,
+            "regime": self._regime,
+            "min_sample": self.s.edge_min_sample,
+            "min_days": self.s.edge_min_days,
+            "summary": self.store.candidate_summary(),
+            "strategies": [states[n] for n in STRATEGIES],
+            "conditional": research.conditional_tables(rows, self.s),
+            "family_lift": research.family_lift(rows),
+        }
+
+    def edge_view(self) -> dict:
+        if not self._edge_view.get("enabled"):
+            try:
+                self._recompute_edges()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("edge view build failed: %s", exc)
+        return self._edge_view
+
     def _cooling(self, name: str, sym: str) -> bool:
         if self.s.reentry_cooldown_min <= 0 or name == "RandomScout":
             return False
@@ -545,6 +874,7 @@ class Engine:
     def run_pass(self) -> None:
         s = self.s
         self._funnel = funnel.empty()
+        self._pass_candidates = []
         self.market.refresh_universe()
         symbols = self.market.symbols()
         stats = getattr(self.market, "last_universe_stats", {}) or {}
@@ -610,6 +940,7 @@ class Engine:
             for p in open_positions.values():
                 open_by_strategy[p.strategy] = open_by_strategy.get(p.strategy, 0) + 1
             funding = self._funding_data(strategy_names, symbols)
+            self._build_features(symbols, bars_by_tf, tickers, funding)
 
             # Give the RandomScout control a guaranteed foothold before the
             # signal strategies fill the (leverage-capped) book; otherwise it
@@ -643,6 +974,8 @@ class Engine:
                         if sig is not None:
                             self._bump("cooldown_rejected")
                             self._record_rejection("cooldown_rejected", name, sig)
+                            self._note_candidate(name, sig, ticker, "LEARNING", False,
+                                                 "cooldown_rejected", regime=self._regime)
                         self._skips["cooldown"] += 1
                         continue
                     sig, reason = self._evaluate(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding)
@@ -662,13 +995,19 @@ class Engine:
                     continue
                 if held:
                     # Deliberate one-position-per-symbol: record what we missed.
-                    for name, sig, _kind in candidates[:5]:
+                    for cname, csig, ckind in candidates[:5]:
                         self._bump("symbol_conflict")
-                        self._record_rejection("symbol_conflict", name, sig,
+                        self._record_rejection("symbol_conflict", cname, csig,
                                                detail="symbol already held")
+                        self._note_candidate(cname, csig, ticker, ckind, False,
+                                             "symbol_conflict", regime=self._regime)
                     self._bump("symbol_conflict", max(0, len(candidates) - 5))
                     continue
                 name, sig, kind = min(candidates, key=lambda c: (open_by_strategy.get(c[0], 0), lifetime.get(c[0], 0)))
+                for cname, csig, ckind in candidates:
+                    if csig is not sig:
+                        self._note_candidate(cname, csig, ticker, ckind, False,
+                                             "not_selected", regime=self._regime)
                 if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"],
                               regime=self._regime, kind=kind):
                     per_strategy[name] += 1
@@ -707,6 +1046,8 @@ class Engine:
                         self._bump("symbol_conflict")
                         self._record_rejection("symbol_conflict", name, sig,
                                                detail="symbol already held")
+                        self._note_candidate(name, sig, tickers.get(sym), "EDGE", False,
+                                             "symbol_conflict", regime=self._regime)
                         continue
                     cv = specs.get(sym, {}).get("contract_value", 1.0)
                     ticker = tickers.get(sym)
@@ -722,6 +1063,10 @@ class Engine:
         self.reconcile()
         self._check_drawdown()
         self.refresh_desk()
+        if self.s.edge_research_enabled:
+            self._flush_candidates()
+            self._resolve_candidates()
+            self._recompute_edges()
         self._finish_funnel()
         self.last_pass_at = datetime.now(timezone.utc)
 
@@ -913,35 +1258,47 @@ class Engine:
                 "at": datetime.now(timezone.utc).isoformat(), "symbol": symbol}
 
     def _open(self, sym: str, name: str, sig, ticker: dict | None, cv: float,
-              weight: float, regime: str | None = None, kind: str = "EDGE") -> bool:
+              weight: float, regime: str | None = None, kind: str = "EDGE",
+              record: bool = True) -> bool:
         s = self.s
+
+        def note(accepted: bool, reason: str, qty: int = 0, notional: float = 0.0) -> None:
+            if record:
+                self._note_candidate(name, sig, ticker, kind, accepted, reason,
+                                     qty=qty, notional=notional, regime=regime)
+
         if s.live_trading:
             preflight = self.live_preflight(sym, name)
             if not preflight["ready"]:
                 detail = "; ".join(preflight["reasons"])
                 self._bump("preflight_rejected")
                 self._record_rejection("preflight_rejected", name, sig, detail=detail)
+                note(False, "preflight_rejected")
                 log.warning("LIVE preflight blocked %s %s: %s", name, sym, detail)
                 return False
         exposed = getattr(self.broker, "exposed_symbols", None)
         if exposed is not None and sym in exposed():
             self._bump("symbol_conflict")
             self._record_rejection("symbol_conflict", name, sig, detail="external exchange position")
+            note(False, "symbol_conflict")
             return False
         if kind == "EXPLORATION" and self.s.live_trading and not self.s.exploration_live_enabled:
             # Random exploration never receives meaningful live capital by default.
             self._bump("exploration_rejected")
             self._record_rejection("exploration_rejected", name, sig)
+            note(False, "exploration_rejected")
             return False
         ref = self._mid(ticker, sig.entry_price)
         if ref <= 0:
             self._bump("cost_rejected")
             self._record_rejection("cost_rejected", name, sig, detail="no reference price")
+            note(False, "cost_rejected")
             return False
         dist = abs(sig.entry_price - sig.stop_price)
         if dist <= 0:
             self._bump("cost_rejected")
             self._record_rejection("cost_rejected", name, sig, detail="zero stop distance")
+            note(False, "cost_rejected")
             return False
         if name != "RandomScout" and self.s.min_risk_cost_mult > 0 and \
                 dist / ref < self.s.min_risk_cost_mult * self._round_trip_cost_frac():
@@ -950,6 +1307,7 @@ class Engine:
             self._record_rejection("cost_rejected", name, sig,
                                    detail=f"stop {dist / ref * 100:.2f}% below "
                                           f"{self.s.min_risk_cost_mult}x round-trip cost")
+            note(False, "cost_rejected")
             return False
         stop = ref - dist if sig.side == "long" else ref + dist
         target = ref + s.reward_risk * dist if sig.side == "long" else ref - s.reward_risk * dist
@@ -961,6 +1319,7 @@ class Engine:
         if qty <= 0:
             self._bump("capacity_rejected")
             self._record_rejection("capacity_rejected", name, sig, detail="no notional room")
+            note(False, "capacity_rejected")
             return False
         # Catastrophic exposure gate, shared by paper and live, applied against
         # the current book and mandatory even if strategy sizing was sane.
@@ -973,6 +1332,7 @@ class Engine:
             self._bump(key)
             self._record_rejection(key, name, sig, detail=why,
                                    qty=qty, notional=qty * cv * ref)
+            note(False, key, qty=qty, notional=qty * cv * ref)
             log.debug("%s skip %s %s: %s", key, name, sym, why)
             return False
         self._bump("eligible")
@@ -1002,12 +1362,14 @@ class Engine:
             self._bump("rejected")
             self.store.log_event(client_id, REJECTED, "adapter returned no position")
             self.store.delete_position(client_id)
+            note(False, "rejected", qty=qty, notional=qty * cv * ref)
             return False
         if pos.state == REJECTED:
             self._bump("rejected")
             self._journal(pos, "rejected")
             self.store.delete_position(client_id)
             self.broker.positions.pop(sym, None)
+            note(False, "rejected", qty=qty, notional=qty * cv * ref)
             return False
         if pos.state == UNKNOWN:
             # The submission outcome is unknown: Delta may hold the order. Keep
@@ -1016,6 +1378,7 @@ class Engine:
             # existed, and never retry it blindly.
             self._bump("submission_uncertain")
             self._journal(pos, "submission uncertain — reconciling by client id")
+            note(False, "submission_uncertain", qty=qty, notional=qty * cv * ref)
             log.warning("LIVE entry unresolved %s %s client=%s: %s",
                         name, sym, client_id, pos.reason)
             return False
@@ -1033,6 +1396,7 @@ class Engine:
         elif pos.state == SUBMITTED:
             self._bump("submitted")
         self._journal(pos, "submitted")
+        note(True, "accepted", qty=qty, notional=qty * cv * ref)
         log.info(
             "OPEN %s %s %s qty=%d @ %.4f stop=%.4f tp=%.4f [%s] kind=%s",
             name, sig.side, sym, qty, pos.entry_price, stop, target, sig.reason, kind,
@@ -1234,6 +1598,8 @@ class Engine:
                 "profit_factor": None if pf == float("inf") else round(pf, 2),
                 "state": alloc["state"],
                 "weight": alloc["weight"],
+                "edge_state": self._edge_states.get(name, {}).get("state", "UNPROVEN"),
+                "edge_cap": alloc.get("edge_cap", 1.0),
                 "benched": benched,
                 "reason": alloc["reason"] + (" · benched: worse than random-entry null" if benched else ""),
                 "atr_stop_mult": round(self._tuning.get(name, {}).get("atr_stop_mult", self.s.atr_stop_mult), 3),
@@ -1521,6 +1887,7 @@ class Engine:
             "excursions": excursions,
             "pnl_day": self.store.today_summary(self.s.pnl_day_offset_hours),
             "strategies": strategies,
+            "edges": self._edge_view,
             "regime": self._regime,
             "regime_confidence": round(self._regime_confidence, 3),
             "regime_stats": {f"{k[0]}||{k[1]}": v for k, v in self._regime_stats.items()},
