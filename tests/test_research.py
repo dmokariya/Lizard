@@ -65,6 +65,23 @@ class ClassifyTests(unittest.TestCase):
                  "families": json.dumps(["price"])}
                 for i in range(n)]
 
+    def test_active_days_derived_from_timestamp_when_active_day_absent(self):
+        rows = [{"strategy": "MomentumRider", "hyp_net": 0.001,
+                 "at": f"2026-01-0{d}T12:00:00+00:00"} for d in (1, 2, 3, 4, 5)]
+        self.assertEqual(research.summarize(rows)["active_days"], 5)
+
+    def test_adequate_sample_can_leave_unproven(self):
+        rows = []
+        for d in range(1, 7):
+            for _ in range(8):
+                rows.append({"strategy": "MomentumRider", "hyp_net": 0.004,
+                             "at": f"2026-01-{d:02d}T12:00:00+00:00",
+                             "families": json.dumps(["price"])})
+        res = research.classify("MomentumRider", rows, {"expectancy": 1.0}, self.s)
+        self.assertTrue(res["data_adequate"])
+        self.assertGreaterEqual(res["active_days"], 5)
+        self.assertNotEqual(res["state"], "UNPROVEN")
+
     def test_tiny_sample_is_unproven_and_not_adequate(self):
         res = research.classify("MomentumRider", self.rows(5, 0.01), None, self.s)
         self.assertEqual(res["state"], "UNPROVEN")

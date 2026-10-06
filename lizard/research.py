@@ -177,7 +177,11 @@ def summarize(rows: list[dict], value_key: str = "hyp_net") -> dict:
         peak = max(peak, equity)
         if peak > 0:
             max_dd = max(max_dd, 1.0 - equity / peak)
-    days = {str(r.get("active_day") or "") for r in rows if r.get("active_day")}
+    days = set()
+    for r in rows:
+        day = r.get("active_day") or (str(r.get("at") or "")[:10])
+        if day:
+            days.add(str(day))
     mfe = [_finite(r.get("mfe_pct")) for r in rows]
     mae = [_finite(r.get("mae_pct")) for r in rows]
     cost = [_finite(r.get("cost_frac")) for r in rows]
