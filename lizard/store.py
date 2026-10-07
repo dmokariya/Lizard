@@ -918,6 +918,30 @@ class Store:
             "win_rate": (wins / trades) if trades else 0.0,
         }
 
+    def day_summary(self, day: str) -> dict:
+        """Realized, learning-eligible aggregate for one UTC date (YYYY-MM-DD),
+        used for the close-of-day evidence line."""
+        where, base = self._learning_clause("date(closed_at) = ?")
+        params = [day, *base]
+        with self._lock:
+            r = self.conn.execute(
+                f"""
+                SELECT COUNT(*) AS trades,
+                       COALESCE(SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                       COALESCE(SUM(gross_pnl), 0.0) AS gross_pnl,
+                       COALESCE(SUM(pnl), 0.0) AS net_pnl,
+                       COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0)
+                           AS total_cost
+                FROM trades WHERE {where}
+                """, params
+            ).fetchone()
+        trades = r["trades"] or 0
+        wins = r["wins"] or 0
+        return {"day": day, "trades": trades, "wins": wins,
+                "gross_pnl": r["gross_pnl"] or 0.0, "net_pnl": r["net_pnl"] or 0.0,
+                "total_cost": r["total_cost"] or 0.0,
+                "win_rate": (wins / trades) if trades else 0.0}
+
     def excursion_summary(self) -> dict:
         """Aggregate MFE/MAE and return-on-invested-capital across closed trades."""
         where, params = self._learning_clause()

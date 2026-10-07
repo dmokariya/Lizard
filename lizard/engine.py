@@ -900,22 +900,27 @@ class Engine:
         read of the forward evidence and current states to the log, so progress
         can be seen without opening the dashboard. Durable across restart via
         meta, so a restart does not spam it."""
-        today = datetime.now(timezone.utc).date().isoformat()
+        now = datetime.now(timezone.utc)
+        today = now.date().isoformat()
         if self.store.get_meta("evidence_daily_at") == today:
             return
+        # Close-of-day record: on the first pass of a new day, report the day that
+        # just completed (realized PnL for that date) plus the cumulative forward
+        # evidence as it stands now.
+        report = (now.date() - timedelta(days=1)).isoformat()
         try:
             summary = self.store.candidate_summary()
+            day = self.store.day_summary(report)
             strategies = [s for s in self._edge_view.get("strategies", []) if s.get("samples")]
             strategies.sort(key=lambda s: s.get("expectancy", 0.0), reverse=True)
             states: dict[str, int] = {}
             for s in self._edge_view.get("strategies", []):
                 states[s["state"]] = states.get(s["state"], 0) + 1
-            trades = self.store.today_summary(self.s.pnl_day_offset_hours)
             log.info(
-                "EVIDENCE %s candidates=%d resolved=%d accepted=%d | today trades=%d net=$%.2f "
-                "| states=%s",
-                today, summary["candidates"], summary["resolved"], summary["accepted"],
-                trades["trades"], trades["net_pnl"],
+                "EVIDENCE EOD %s | day trades=%d net=$%.2f costs=$%.2f win=%.0f%% "
+                "| candidates=%d resolved=%d accepted=%d | states=%s",
+                report, day["trades"], day["net_pnl"], day["total_cost"], day["win_rate"] * 100,
+                summary["candidates"], summary["resolved"], summary["accepted"],
                 ",".join(f"{k}:{v}" for k, v in sorted(states.items())))
             for st in strategies:
                 pf = "inf" if st.get("profit_factor") is None else f"{st['profit_factor']:.2f}"
