@@ -116,7 +116,8 @@ def _stats(rows: list[dict]) -> dict:
 
 def _walk_strategy(name: str, cls, sym: str, bars: list[dict], settings: Settings, specs: dict,
                    regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker,
-                   spread_bps_by_sym: dict[str, float] | None = None) -> None:
+                   spread_bps_by_sym: dict[str, float] | None = None,
+                   signal_fn=None) -> None:
     if not bars:
         return
     cv = (specs.get(sym) or {}).get("contract_value", 1.0) or 1.0
@@ -132,7 +133,10 @@ def _walk_strategy(name: str, cls, sym: str, bars: list[dict], settings: Setting
             continue
         window = bars[max(0, i + 1 - bl):i + 1]
         try:
-            sigs = cls().generate(sym, window, settings, context=None)
+            if signal_fn is not None:
+                sigs = signal_fn(name, sym, window, settings)
+            else:
+                sigs = cls().generate(sym, window, settings, context=None)
         except Exception:  # noqa: BLE001
             continue
         if not sigs:
@@ -253,7 +257,8 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
 def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: list[float],
                   funding_rates: list[float], settings: Settings, specs: dict, regime_at,
                   per_strategy: dict, per_regime: dict, broker: PaperBroker,
-                  spread_bps_by_sym: dict[str, float] | None = None) -> None:
+                  spread_bps_by_sym: dict[str, float] | None = None,
+                  signal_fn=None) -> None:
     """Backtest FundingFarmer against historical funding rates (carry)."""
     if not bars or not funding_rates:
         return
@@ -274,7 +279,10 @@ def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: lis
         window = bars[max(0, i + 1 - bl):i + 1]
         context = {"funding_series": funding_rates[:j][-100:], "funding_rate": funding_rates[j - 1]}
         try:
-            sigs = cls().generate(sym, window, settings, context=context)
+            if signal_fn is not None:
+                sigs = signal_fn(name, sym, window, settings)
+            else:
+                sigs = cls().generate(sym, window, settings, context=context)
         except Exception:  # noqa: BLE001
             continue
         if not sigs:
@@ -320,6 +328,10 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
     strategy's signal is replaced by a coin-flip direction with the same
     stop/target geometry and regime gates (`sweep._null_signal`), so the result
     is the random-entry baseline that a real strategy must beat.
+
+    Thread-safe: the null override is threaded through as a callable and never
+    mutates the strategy classes, so a background replay can run beside the live
+    engine without changing what the engine calls.
     """
     ref = regime_ref or (symbols[0] if symbols else "BTCUSD")
     ref_bars = bars_by_sym.get(ref) or []
@@ -341,42 +353,31 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
     broker = PaperBroker(broker_settings, starting_equity=1_000_000_000.0)
     globals()["_LAST_BROKER"] = broker  # exported for sweep harness
 
-    saved: dict = {}
-    saved_xs = None
-    global _walk_cross_section
+    signal_fn = None
+    cross_fn = _walk_cross_section
     if null:
         from . import sweep
 
         random.seed(seed if seed is not None else 12345)
-        for name in (*_BACKTEST_STRATEGIES, "FundingFarmer"):
-            cls = STRATEGIES[name]
-            saved[name] = cls.generate
-            cls.generate = (lambda nm: (
-                lambda self, symbol, b, s, context=None: sweep._null_signal(nm, symbol, b, s)
-            ))(name)
-        saved_xs = _walk_cross_section
-        _walk_cross_section = sweep._null_walk_cross_section
-    try:
-        for name in _BACKTEST_STRATEGIES:
-            cls = STRATEGIES[name]
-            for sym in symbols:
-                _walk_strategy(name, cls, sym, bars_by_sym.get(sym) or [], settings, specs,
-                               regime_at, per_strategy, per_regime, broker, spread_bps_by_sym)
-        _walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at, per_strategy,
-                            per_regime, broker, spread_bps_by_sym)
-        if funding_by_sym:
-            cls = STRATEGIES["FundingFarmer"]
-            for sym in symbols:
-                series = funding_by_sym.get(sym) or []
-                _walk_funding("FundingFarmer", cls, sym, bars_by_sym.get(sym) or [],
-                              [x[0] for x in series], [x[1] for x in series],
-                              settings, specs, regime_at, per_strategy, per_regime, broker,
-                              spread_bps_by_sym)
-    finally:
-        if null:
-            for name, gen in saved.items():
-                STRATEGIES[name].generate = gen
-            _walk_cross_section = saved_xs
+        signal_fn = sweep._null_signal
+        cross_fn = sweep._null_walk_cross_section
+
+    for name in _BACKTEST_STRATEGIES:
+        cls = STRATEGIES[name]
+        for sym in symbols:
+            _walk_strategy(name, cls, sym, bars_by_sym.get(sym) or [], settings, specs,
+                           regime_at, per_strategy, per_regime, broker, spread_bps_by_sym,
+                           signal_fn=signal_fn)
+    cross_fn(symbols, bars_by_sym, settings, specs, regime_at, per_strategy,
+             per_regime, broker, spread_bps_by_sym)
+    if funding_by_sym:
+        cls = STRATEGIES["FundingFarmer"]
+        for sym in symbols:
+            series = funding_by_sym.get(sym) or []
+            _walk_funding("FundingFarmer", cls, sym, bars_by_sym.get(sym) or [],
+                          [x[0] for x in series], [x[1] for x in series],
+                          settings, specs, regime_at, per_strategy, per_regime, broker,
+                          spread_bps_by_sym, signal_fn=signal_fn)
     return per_strategy, per_regime, ref_times, regimes
 
 
