@@ -239,7 +239,9 @@ class PaperBroker:
         else:
             slippage_cost = (pos.entry_slippage + exit_slip) * contracts
             spread_cost = (pos.half_spread + hs_exit) * contracts
-        exit_fee = pos.notional * fee_rate
+        # Commission is charged on each fill's own turnover, so the exit leg is
+        # charged on the exit price (not the entry notional).
+        exit_fee = pos.qty * pos.contract_value * exit_price * fee_rate
         # Realized funding over the hold when the engine supplies it (observed
         # rate at each settlement); otherwise fall back to the entry-time rate.
         # Delta quotes funding_rate as a PERCENT (0.01 == 0.01% per settlement).

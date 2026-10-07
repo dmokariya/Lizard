@@ -82,6 +82,16 @@ class PaperBrokerLifecycleTests(unittest.TestCase):
         self.assertGreater(fill_wide.spread_cost, fill_tight.spread_cost)
         self.assertLess(fill_wide.pnl, fill_tight.pnl)
 
+    def test_exit_fee_is_charged_on_exit_turnover(self):
+        b = PaperBroker(Settings(fill_mode="taker"), starting_equity=10_000.0)
+        pos = b.open("BTCUSD", "MomentumRider", "long", 1, 100.0, 95.0, 200.0, 1.0,
+                     "t", half_spread=0.0, client_id="c1")
+        fill = b.close("BTCUSD", 200.0, "target")
+        self.assertAlmostEqual(
+            fill.exit_fee, pos.qty * pos.contract_value * fill.exit_price * b.s.taker_fee, places=6)
+        # Exit turnover is larger than entry, so the exit commission is too.
+        self.assertGreater(fill.exit_fee, fill.entry_fee)
+
     def test_settlement_rate_sum(self):
         # t=0 is a settlement boundary; rates observed at boundaries.
         series = [(0.0, 0.01), (8 * 3600.0, 0.02), (16 * 3600.0, 0.03)]
