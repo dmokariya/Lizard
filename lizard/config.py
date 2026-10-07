@@ -247,6 +247,16 @@ class Settings:
     funnel_history_limit: int = 500
     rejection_log_limit: int = 5000
 
+    # Local disaster-recovery backup of the non-secret SQLite state. Snapshots
+    # are written to `backup_dir` (never the live DB path) once per day at/after
+    # `backup_hour` local time, with bounded tiered retention.
+    backup_enabled: bool = True
+    backup_dir: str = str(Path.home() / "TradingBackups" / "Lizard")
+    backup_hour: int = 3
+    backup_daily_keep: int = 7
+    backup_weekly_keep: int = 4
+    backup_monthly_keep: int = 6
+
     loop_seconds: int = 30
     universe_refresh_seconds: int = 1800
     account_refresh_seconds: int = 300

@@ -41,6 +41,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="start a fresh learning epoch (keep positions/orders/wallet/audit trades) and exit")
     parser.add_argument("--rebase-baseline", action="store_true",
                         help="reset the catastrophic-drawdown peak to current equity and exit")
+    parser.add_argument("--backup", action="store_true",
+                        help="create a consistent disaster-recovery backup now and exit")
+    parser.add_argument("--backup-dir", default=None,
+                        help="override backup destination (default ~/TradingBackups/Lizard)")
+    parser.add_argument("--restore", metavar="ARCHIVE", default=None,
+                        help="restore a backup archive (daemon must be stopped) and exit")
     parser.add_argument("--interval", type=int, default=None, help="loop interval in seconds")
     parser.add_argument("--port", type=int, default=None, help="dashboard port (default 4002)")
     parser.add_argument("--no-web", action="store_true", help="disable the local dashboard")
@@ -53,6 +59,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.live and not settings.live_trading:
         settings = dataclasses.replace(settings, live_trading=True)
     setup_logging(args.debug, settings.log_path)
+
+    # Backup/restore do not construct the engine: they must never touch live
+    # trading state, and the engine's recover_state() writes to the journal.
+    if args.backup:
+        from . import backup
+        result = backup.create_backup(settings.db_path, args.backup_dir or settings.backup_dir)
+        if result.get("ok"):
+            backup.apply_retention(args.backup_dir or settings.backup_dir,
+                                   settings.backup_daily_keep, settings.backup_weekly_keep,
+                                   settings.backup_monthly_keep)
+        print(result)
+        return 0 if result.get("ok") else 1
+
+    if args.restore:
+        from . import backup
+        result = backup.restore_backup(args.restore, settings.db_path)
+        print(result)
+        return 0 if result.get("ok") else 1
 
     engine = Engine(settings)
 

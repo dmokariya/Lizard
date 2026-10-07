@@ -9,6 +9,7 @@ import random
 import time
 from datetime import datetime, timedelta, timezone
 
+from . import backup
 from .backtest import run_backtest, run_walk_forward
 from .config import Settings
 from .delta_client import DeltaClient
@@ -93,6 +94,7 @@ class Engine:
         self._last_candidate: dict[tuple[str, str, str], datetime] = {}
         self._last_edge_resolve: float = 0.0
         self._last_edge_recompute: float = 0.0
+        self._last_backup_attempt: float = 0.0
         self._edge_dirty: bool = True
         self._edge_states: dict[str, dict] = self.store.edge_states()
         self._edge_view: dict = {"enabled": False, "strategies": [], "conditional": [],
@@ -956,6 +958,38 @@ class Engine:
         except Exception as exc:  # noqa: BLE001
             log.debug("daily evidence log failed: %s", exc)
 
+    def _maybe_backup(self) -> None:
+        """Once per day at/after `backup_hour` local time, write a validated
+        disaster-recovery snapshot of the non-secret SQLite state. Runs beside
+        the live daemon (SQLite's backup API is consistent under WAL) and never
+        raises: a failure is logged and retried hourly, but cannot stop trading."""
+        if not self.s.backup_enabled:
+            return
+        now = datetime.now()
+        if now.hour < self.s.backup_hour:
+            return
+        today = now.date().isoformat()
+        if self.store.get_meta("backup_daily_at") == today:
+            return
+        mono = time.monotonic()
+        if mono - self._last_backup_attempt < 3600:  # retry at most hourly on failure
+            return
+        self._last_backup_attempt = mono
+        try:
+            result = backup.create_backup(self.s.db_path, self.s.backup_dir)
+            if not result.get("ok"):
+                log.warning("BACKUP failed: %s", result.get("error"))
+                return
+            try:
+                backup.apply_retention(self.s.backup_dir, self.s.backup_daily_keep,
+                                       self.s.backup_weekly_keep, self.s.backup_monthly_keep)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("backup retention failed: %s", exc)
+            self.store.set_meta("backup_daily_at", today)
+            log.info("BACKUP ok %s (%d bytes)", result.get("archive"), result.get("bytes", 0))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("BACKUP error: %s", exc)
+
     def _cooling(self, name: str, sym: str) -> bool:
         if self.s.reentry_cooldown_min <= 0 or name == "RandomScout":
             return False
@@ -1000,6 +1034,7 @@ class Engine:
         s = self.s
         self._funnel = funnel.empty()
         self._pass_candidates = []
+        self._maybe_backup()
         self.market.refresh_universe()
         symbols = self.market.symbols()
         stats = getattr(self.market, "last_universe_stats", {}) or {}
