@@ -190,6 +190,10 @@ class Dashboard:
         view = self.engine.edge_view()
         return {**view, "history": self.engine.store.edge_state_history(limit=100)}
 
+    def _walk_forward_payload(self) -> dict:
+        return {"running": self.engine._wfo_running,
+                "walk_forward": self.engine.walk_forward_latest()}
+
     def _delta_call(self, payload: dict) -> dict:
         key = str(payload.get("key") or "").strip()
         if not key:
@@ -270,6 +274,8 @@ class Dashboard:
                     self._json(dashboard._maker_payload())
                 elif parsed.path == "/api/edges":
                     self._json(dashboard._edges_payload())
+                elif parsed.path == "/api/walk_forward":
+                    self._json(dashboard._walk_forward_payload())
                 elif parsed.path == "/api/logs":
                     self._json(dashboard._logs_payload(qs))
                 else:
@@ -321,6 +327,12 @@ class Dashboard:
                         self._json({"ok": False, "error": "backtest already running"})
                     else:
                         threading.Thread(target=dashboard.engine.run_backtest, daemon=True).start()
+                        self._json({"ok": True, "started": True})
+                elif self.path == "/api/walk_forward":
+                    if dashboard.engine._wfo_running:
+                        self._json({"ok": False, "error": "walk-forward already running"})
+                    else:
+                        threading.Thread(target=dashboard.engine.run_walk_forward, daemon=True).start()
                         self._json({"ok": True, "started": True})
                 elif self.path in ("/api/wallet/deposit", "/api/wallet/withdraw"):
                     body = self._body()
@@ -485,6 +497,7 @@ td.num{font-variant-numeric:tabular-nums}
   <button class="tab" data-view="edges">Edge Scorecard</button>
   <button class="tab" data-view="notrade">Why No Trade?</button>
   <button class="tab" data-view="backtest">Backtest</button>
+  <button class="tab" data-view="walkforward">Walk-Forward</button>
   <button class="tab" data-view="delta">Delta API</button>
   <button class="tab" data-view="feed">Live Feed</button>
   <button class="tab" data-view="logs">Logs</button>
@@ -804,6 +817,39 @@ td.num{font-variant-numeric:tabular-nums}
     </div>
   </section>
 
+  <section id="view-walkforward" class="view">
+    <div class="section">
+      <div class="section-head">Walk-Forward Dashboard — real history, chronological folds <span class="count" id="wfStatus"></span></div>
+      <div class="controls">
+        <button class="btn" id="btnWfo" onclick="runWalkForward()">Run Walk-Forward</button>
+        <span class="logpath" id="wfMeta">Splits fetched history into contiguous folds scored independently and compared against a random-entry null. Parameters are never fitted, so no train/test leakage. OrderFlow is excluded (needs a live order book).</span>
+      </div>
+      <div class="cards" id="wfCards"></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Strategy ranking (pooled over folds) <span class="count" id="wfRankCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead id="wfRankHead"></thead>
+        <tbody id="wfRankBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Per-fold net expectancy (fold = time segment, does the edge persist?) <span class="count" id="wfFoldCount"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead id="wfFoldHead"></thead>
+        <tbody id="wfFoldBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Random-entry null control <span class="count" id="wfNullCount"></span></div>
+      <div class="controls"><span class="logpath">A strategy is only interesting if its pooled expectancy exceeds the best random-entry draw with the same stops, targets and regime gates.</span></div>
+      <div style="overflow-x:auto"><table>
+        <thead id="wfNullHead"></thead>
+        <tbody id="wfNullBody"></tbody>
+      </table></div>
+    </div>
+  </section>
+
   <section id="view-delta" class="view">
     <div class="cards" id="dlCards"></div>
     <div class="section">
@@ -958,6 +1004,7 @@ function showView(name){
   else if(name==='edges') loadEdges();
   else if(name==='notrade'){ loadFunnel(); loadRejections(); }
   else if(name==='backtest') loadBacktest();
+  else if(name==='walkforward') loadWalkForward();
   else if(name==='delta') loadDelta();
   else if(name==='feed') loadFeed();
   else if(name==='logs') loadLogs('all');
@@ -1654,6 +1701,92 @@ function renderWalkForward(w){
       '<td>'+badge+'</td></tr>';
   }).join('')||'<tr><td colspan="99" class="empty">No strategies</td></tr>';
   document.getElementById('wfoCount').textContent=folds+' folds · '+(w.days||'?')+'d '+esc(w.resolution||'')+' · '+esc(w.fill_mode||'')+' fills · '+fmtInt(w.null_seeds||0)+' null seed(s)';
+}
+
+let wfPoll=null;
+function renderWalkForwardTab(d){
+  const w=d.walk_forward;
+  const st=document.getElementById('wfStatus');
+  const btn=document.getElementById('btnWfo');
+  if(d.running){ st.textContent='running…'; btn.disabled=true; }
+  else { st.textContent=w?('as of '+dt(w.at)):'no run yet'; btn.disabled=false; }
+  if(!w){
+    document.getElementById('wfMeta').textContent='No walk-forward run yet — click "Run Walk-Forward" (real history, folds + null control).';
+    document.getElementById('wfCards').innerHTML='';
+    for(const id of ['wfRankBody','wfFoldBody','wfNullBody']) document.getElementById(id).innerHTML='<tr><td class="empty">No walk-forward yet</td></tr>';
+    for(const id of ['wfRankHead','wfFoldHead','wfNullHead']) document.getElementById(id).innerHTML='';
+    document.getElementById('wfRankCount').textContent='';
+    document.getElementById('wfFoldCount').textContent='';
+    document.getElementById('wfNullCount').textContent='';
+    return;
+  }
+  document.getElementById('wfMeta').textContent=fmtInt(w.symbols)+' symbols · '+w.days+'d window · '+w.resolution+' bars · '+w.folds+' folds · '+esc(w.fill_mode||'')+' fills · '+fmtInt(w.null_seeds||0)+' null seed(s)';
+  const strats=w.strategies||{};
+  const names=Object.keys(strats);
+  const ranked=names.slice().sort((a,b)=>strats[b].expectancy-strats[a].expectancy);
+  const beat=names.filter(n=>strats[n].beats_null).length;
+  const positive=names.filter(n=>strats[n].expectancy>0).length;
+  const best=ranked.length?ranked[0]:null;
+  document.getElementById('wfCards').innerHTML=[
+    ['Symbols', fmtInt(w.symbols), 'universe in this run', ''],
+    ['Window', w.days+'d', w.resolution+' bars · '+w.folds+' folds', ''],
+    ['Positive strategies', fmtInt(positive)+'/'+fmtInt(names.length), 'pooled expectancy > 0', positive?'pos':'neg'],
+    ['Beat random null', fmtInt(beat)+'/'+fmtInt(names.length), 'pooled > best coin-flip draw', beat?'pos':'neg'],
+    ['Best', best?esc(best):'—', best?('exp '+fmt(strats[best].expectancy)):'', 'pos'],
+  ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
+  document.getElementById('wfRankCount').textContent=names.length+' strategies';
+  document.getElementById('wfRankHead').innerHTML='<tr><th>Strategy</th><th class="num">Trades</th><th class="num">Exp</th><th class="num">PF</th><th class="num">Win %</th><th class="num">Consistency</th><th class="num">Null exp</th><th class="num">Null best</th><th>Beats null?</th></tr>';
+  document.getElementById('wfRankBody').innerHTML=ranked.map(n=>{
+    const s=strats[n];
+    const bn=s.beats_null;
+    const badge=bn==null?'—':('<span class="badge '+(bn?'active':'benched')+'">'+(bn?'YES':'no')+'</span>');
+    return '<tr><td>'+esc(n)+'</td><td class="num">'+fmtInt(s.trades)+'</td>'+
+      '<td class="num '+cls(s.expectancy)+'">'+fmt(s.expectancy)+'</td>'+
+      '<td class="num '+(s.profit_factor>1?'pos':(s.profit_factor<1?'neg':''))+'">'+(s.profit_factor==null?'∞':Number(s.profit_factor).toFixed(2))+'</td>'+
+      '<td class="num">'+((s.win_rate||0)*100).toFixed(1)+'%</td>'+
+      '<td class="num">'+((s.fold_consistency||0)*100).toFixed(0)+'% ('+(s.active_folds||0)+'/'+(w.folds||0)+')</td>'+
+      '<td class="num">'+(s.null_expectancy==null?'—':fmt(s.null_expectancy))+'</td>'+
+      '<td class="num">'+(s.null_best==null?'—':fmt(s.null_best))+'</td><td>'+badge+'</td></tr>';
+  }).join('')||'<tr><td colspan="9" class="empty">No strategies</td></tr>';
+  document.getElementById('wfFoldCount').textContent=(w.folds||0)+' folds';
+  let fh='<tr><th>Strategy</th>';
+  for(let i=0;i<(w.folds||0);i++) fh+='<th class="num">Fold '+(i+1)+'</th>';
+  fh+='<th class="num">All</th></tr>';
+  document.getElementById('wfFoldHead').innerHTML=fh;
+  document.getElementById('wfFoldBody').innerHTML=ranked.map(n=>{
+    const s=strats[n];
+    let cells='';
+    for(let i=0;i<(w.folds||0);i++){
+      const f=(s.per_fold||[])[i]||{};
+      cells+='<td class="num '+cls(f.expectancy)+'" title="'+fmtInt(f.trades)+' trades">'+(f.trades?fmt(f.expectancy):'—')+'</td>';
+    }
+    return '<tr><td>'+esc(n)+'</td>'+cells+'<td class="num '+cls(s.expectancy)+'">'+fmt(s.expectancy)+'</td></tr>';
+  }).join('')||'<tr><td colspan="99" class="empty">No strategies</td></tr>';
+  document.getElementById('wfNullCount').textContent=fmtInt(names.length)+' strategies';
+  document.getElementById('wfNullHead').innerHTML='<tr><th>Strategy</th><th class="num">Real exp</th><th class="num">Null mean</th><th class="num">Null best</th><th class="num">Lift vs null</th><th>Verdict</th></tr>';
+  document.getElementById('wfNullBody').innerHTML=ranked.map(n=>{
+    const s=strats[n];
+    const lift=(s.null_best==null)?null:(s.expectancy-s.null_best);
+    const bn=s.beats_null;
+    const badge=bn==null?'—':('<span class="badge '+(bn?'active':'benched')+'">'+(bn?'beats null':'no edge')+'</span>');
+    return '<tr><td>'+esc(n)+'</td><td class="num '+cls(s.expectancy)+'">'+fmt(s.expectancy)+'</td>'+
+      '<td class="num">'+(s.null_expectancy==null?'—':fmt(s.null_expectancy))+'</td>'+
+      '<td class="num">'+(s.null_best==null?'—':fmt(s.null_best))+'</td>'+
+      '<td class="num '+cls(lift)+'">'+(lift==null?'—':fmt(lift))+'</td><td>'+badge+'</td></tr>';
+  }).join('')||'<tr><td colspan="6" class="empty">No strategies</td></tr>';
+}
+async function loadWalkForward(){
+  let d={};
+  try{ d=await (await fetch('/api/walk_forward')).json(); }catch(e){ return; }
+  renderWalkForwardTab(d);
+  if(d.running && !wfPoll){ wfPoll=setInterval(loadWalkForward,3000); }
+  else if(!d.running && wfPoll){ clearInterval(wfPoll); wfPoll=null; }
+}
+async function runWalkForward(){
+  document.getElementById('btnWfo').disabled=true;
+  document.getElementById('wfStatus').textContent='starting…';
+  try{ await fetch('/api/walk_forward',{method:'POST'}); }catch(e){}
+  loadWalkForward();
 }
 async function loadBacktest(){
   let d={};

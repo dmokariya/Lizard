@@ -1,9 +1,12 @@
 import dataclasses
 import math
+import os
+import tempfile
 import unittest
 
 from lizard import backtest
 from lizard.config import load_settings
+from lizard.engine import Engine
 from lizard.strategies import STRATEGIES
 
 
@@ -64,6 +67,34 @@ class WalkForwardTests(unittest.TestCase):
         for key in ("trades", "expectancy", "profit_factor", "oos_expectancy", "is_expectancy"):
             self.assertIn(key, mr)
         self.assertNotIn("per_fold", mr)
+
+
+class EngineWalkForwardTests(unittest.TestCase):
+    def test_run_walk_forward_persists_and_survives_restart(self):
+        tmp = tempfile.mkdtemp()
+        s = dataclasses.replace(load_settings(), db_path=os.path.join(tmp, "w.db"),
+                                feed_enabled=False, backtest_resolution="1h", backtest_days=45,
+                                wfo_folds=3, wfo_null_seeds=1)
+        bars = {"BTCUSD": synth_bars(phase=0.0), "ETHUSD": synth_bars(base=50.0, phase=0.7)}
+        e = Engine(s)
+        e.market.refresh_universe = lambda force=False: []
+        e.market.symbols = lambda: list(bars)
+        e.market.product_specs = lambda: {k: {"contract_value": 1.0} for k in bars}
+        e.market.history_candles = lambda symbols, res, days: bars
+        e.market.funding_history_deep = lambda symbols, days: {}
+        try:
+            res = e.run_walk_forward()
+            self.assertTrue(res["ok"])
+            self.assertIsNotNone(e.walk_forward_latest())
+            self.assertEqual(e.walk_forward_latest()["folds"], 3)
+        finally:
+            e.close()
+        e2 = Engine(s)
+        try:
+            self.assertIsNotNone(e2.walk_forward_latest())
+            self.assertEqual(e2.walk_forward_latest()["folds"], 3)
+        finally:
+            e2.close()
 
 
 if __name__ == "__main__":

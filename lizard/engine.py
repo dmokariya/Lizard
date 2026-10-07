@@ -79,6 +79,8 @@ class Engine:
                                         "paper_balance": None, "drift": None, "error": None}
         self._backtest_latest: dict | None = self.store.backtest_latest()
         self._backtest_running: bool = False
+        self._wfo_latest: dict | None = self._load_wfo_latest()
+        self._wfo_running: bool = False
         self._last_book_archive: float = 0.0
         self._peak_equity: float = 0.0
         self._funnel: dict[str, int] = funnel.empty()
@@ -215,6 +217,51 @@ class Engine:
 
     def backtest_latest(self) -> dict | None:
         return self._backtest_latest
+
+    def _load_wfo_latest(self) -> dict | None:
+        raw = self.store.get_meta("walk_forward_latest")
+        if not raw:
+            return None
+        try:
+            import json
+            return json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def walk_forward_latest(self) -> dict | None:
+        """Standalone walk-forward result, falling back to the one embedded in
+        the latest full backtest so the dashboard always has something to show."""
+        if self._wfo_latest:
+            return self._wfo_latest
+        bt = self._backtest_latest or {}
+        return bt.get("walk_forward")
+
+    def run_walk_forward(self) -> dict:
+        """Real-data multi-fold walk-forward on its own (no maker/taker replay);
+        blocks while it runs and persists the result for the dashboard."""
+        if self._wfo_running:
+            return {"ok": False, "error": "walk-forward already running"}
+        self._wfo_running = True
+        try:
+            symbols = self.market.symbols()
+            if not symbols:
+                return {"ok": False, "error": "empty universe"}
+            specs = self.market.product_specs()
+            bars = self.market.history_candles(symbols, self.s.backtest_resolution, self.s.backtest_days)
+            funding = self.market.funding_history_deep(symbols, self.s.backtest_days)
+            wfo = run_walk_forward(self.s, symbols, bars, specs, funding_by_sym=funding,
+                                   folds=self.s.wfo_folds, fill_mode="taker",
+                                   null_seeds=self.s.wfo_null_seeds)
+            self._wfo_latest = wfo
+            try:
+                import json
+                self.store.set_meta("walk_forward_latest", json.dumps(wfo))
+            except Exception as exc:  # noqa: BLE001
+                log.debug("walk-forward persist failed: %s", exc)
+            log.info("walk-forward complete: %d symbols, %d folds", len(symbols), self.s.wfo_folds)
+            return {"ok": True, "walk_forward": wfo}
+        finally:
+            self._wfo_running = False
 
     def run_backtest(self) -> dict:
         """Walk-forward replay over `backtest_days` of history; blocks while it runs."""
