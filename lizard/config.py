@@ -74,18 +74,25 @@ class Settings:
     max_random_positions: int = 3      # cap on baseline (RandomScout) positions
     random_reserve: int = 1            # slots held back so the baseline can sample
     # Target notional per position as a fraction of equity (0.25).
-    # With max_total_leverage=10 the book can hold up to 40 positions
+    # With max_total_leverage=5 the book can hold up to 20 positions
     # at this size; the leverage bound, not a position count, limits it.
     notional_frac: float = 0.25
-    max_total_leverage: float = 10.0
-    max_drawdown_pct: float = 0.50  # halt trading if realized equity falls this far
+    max_total_leverage: float = 5.0
+    # Soft drawdown guard: when mark-to-market equity is this far below its peak,
+    # stop opening new positions (existing ones are still managed and exited).
+    # It is a graduated, self-clearing de-risk step, distinct from the hard
+    # flatten in `max_drawdown_from_peak_pct`.
+    max_drawdown_pct: float = 0.25
     # Catastrophic limits, enforced before every open against current marks and
     # peak equity. They are deliberately generous so normal sizing never trips
-    # them, but a bug, a bad fill or a gap cannot take the whole account.
+    # them, but a bug, a bad fill or a gap cannot take the whole account. At the
+    # default 5x gross leverage the soft pause is a ~5% adverse book move and
+    # the hard flatten a ~9% move; lower `max_total_leverage` to make them safer,
+    # not these floors.
     max_position_notional_frac: float = 0.35   # hard cap on one position vs equity
     max_symbol_notional_frac: float = 0.50     # all strategies' exposure to one symbol
     max_risk_per_trade_pct: float = 0.02       # hard cap on stop-distance loss
-    max_drawdown_from_peak_pct: float = 0.30   # flatten + halt from equity high-water mark
+    max_drawdown_from_peak_pct: float = 0.45   # flatten + halt from equity high-water mark
     min_equity_frac: float = 0.25              # absolute floor as a fraction of starting equity
 
     # Exits.
@@ -143,8 +150,10 @@ class Settings:
     # than random coin-flip entries with the same exits/sizing/regime gates
     # (5-seed random-entry null, see .sweep_cache/sweep_results.json). They take
     # no new positions but still manage and exit whatever they hold. Empty =
-    # nothing benched; add names to hard-gate them again.
-    bench_strategies: tuple[str, ...] = ()
+    # nothing benched; add names to hard-gate them again. Re-derived from the
+    # null study: TrendTrail -6.6sigma, GoldenCross -2.2sigma, ReversionReaper
+    # -1.2sigma (SWEEP_HANDOFF.md addendum).
+    bench_strategies: tuple[str, ...] = ("TrendTrail", "GoldenCross", "ReversionReaper")
     funding_refresh_seconds: int = 3600  # funding-rate history cache TTL
     funding_zscore_period: int = 20  # lookback for "extreme" funding detection
     funding_zscore: float = 1.5      # fade funding only beyond this many std devs

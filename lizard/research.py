@@ -185,6 +185,11 @@ def summarize(rows: list[dict], value_key: str = "hyp_net") -> dict:
     mfe = [_finite(r.get("mfe_pct")) for r in rows]
     mae = [_finite(r.get("mae_pct")) for r in rows]
     cost = [_finite(r.get("cost_frac")) for r in rows]
+
+    def _avg(values: list[float | None]) -> float:
+        xs = [v for v in values if v is not None]
+        return sum(xs) / len(xs) if xs else 0.0
+
     return {
         "n": n,
         "expectancy": (gross_win + gross_loss) / n,
@@ -195,9 +200,9 @@ def summarize(rows: list[dict], value_key: str = "hyp_net") -> dict:
         "gross_win": gross_win,
         "gross_loss": gross_loss,
         "max_drawdown": max_dd,
-        "avg_cost": sum(c for c in cost if c is not None) / n,
-        "avg_mfe": sum(m for m in mfe if m is not None) / n,
-        "avg_mae": sum(m for m in mae if m is not None) / n,
+        "avg_cost": _avg(cost),
+        "avg_mfe": _avg(mfe),
+        "avg_mae": _avg(mae),
         "active_days": len(days),
     }
 

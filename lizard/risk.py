@@ -99,3 +99,17 @@ def drawdown_breach(equity: float, peak_equity: float, starting_equity: float,
         drop = (1.0 - equity / peak_equity) * 100.0
         return True, f"drawdown {drop:.0f}% from peak ${peak_equity:,.0f}"
     return False, ""
+
+
+def drawdown_pause(equity: float, peak_equity: float,
+                   settings: Settings) -> tuple[bool, str]:
+    """Soft drawdown guard: pause *new* entries (existing positions keep being
+    managed and exited) when mark-to-market equity falls `max_drawdown_pct`
+    below its peak. It is self-clearing — if equity recovers above the line,
+    entries resume — and strictly quieter than the catastrophic flatten."""
+    if not _finite(equity, peak_equity):
+        return True, "equity or peak is not a finite number"
+    if peak_equity > 0 and equity <= peak_equity * (1.0 - settings.max_drawdown_pct):
+        drop = (1.0 - equity / peak_equity) * 100.0
+        return True, f"soft drawdown {drop:.0f}% from peak ${peak_equity:,.0f}"
+    return False, ""

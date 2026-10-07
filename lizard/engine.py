@@ -37,9 +37,10 @@ from .paper import PaperBroker, Position
 from .reconcile import parse_positions, total_balance
 from . import research
 from .regime import detect_market as detect_market_regime
-from .risk import drawdown_breach, pretrade_check
+from .risk import drawdown_breach, drawdown_pause, pretrade_check
 from .store import Store
 from .strategies import STRATEGIES
+from .strategies import BaseStrategy
 from .live import LiveBroker
 
 log = logging.getLogger(__name__)
@@ -51,7 +52,7 @@ _RECOVERABLE = (INTENT, SUBMITTED, ACKNOWLEDGED, FILLED, OPEN, EXIT_SUBMITTED, U
 
 
 class Engine:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, recover: bool = True) -> None:
         self.s = settings
         self.client = DeltaClient(
             settings.delta_base_url,
@@ -66,6 +67,7 @@ class Engine:
         self.broker: PaperBroker | LiveBroker = self._make_broker(settings)
         self.last_pass_at: datetime | None = None
         self.trading_enabled = True
+        self._derisked = False
         self._reset_pending = False
         self._last_tickers: dict[str, dict] = {}
         self._cooldown_until: dict[tuple[str, str], datetime] = {}
@@ -99,11 +101,11 @@ class Engine:
         self._edge_states: dict[str, dict] = self.store.edge_states()
         self._edge_view: dict = {"enabled": False, "strategies": [], "conditional": [],
                                  "family_lift": [], "summary": {}}
-        self.recover_state()
+        if recover:
+            self.recover_state()
         self._peak_equity = self._load_peak_equity()
 
     def _load_funnel_lifetime(self) -> dict[str, int]:
-        import json
         raw = self.store.get_meta("funnel_lifetime")
         counts = funnel.empty()
         if raw:
@@ -119,7 +121,6 @@ class Engine:
         funnel.bump(self._funnel, key, n)
 
     def _finish_funnel(self) -> None:
-        import json
         pending = sum(1 for p in self.broker.positions.values()
                       if not is_live(p.state) and p.state != REJECTED)
         self._funnel["unknown_pending"] = pending
@@ -227,7 +228,6 @@ class Engine:
         if not raw:
             return None
         try:
-            import json
             return json.loads(raw)
         except (TypeError, ValueError):
             return None
@@ -258,7 +258,6 @@ class Engine:
                                    null_seeds=self.s.wfo_null_seeds)
             self._wfo_latest = wfo
             try:
-                import json
                 self.store.set_meta("walk_forward_latest", json.dumps(wfo))
             except Exception as exc:  # noqa: BLE001
                 log.debug("walk-forward persist failed: %s", exc)
@@ -399,6 +398,7 @@ class Engine:
         self._tuning = {}
         self._funnel = funnel.empty()
         self._funnel_lifetime = funnel.empty()
+        self._last_candidate = {}
         self._edge_states = {}
         self._edge_view = {"enabled": False, "strategies": [], "conditional": [],
                            "family_lift": [], "summary": {}}
@@ -484,6 +484,17 @@ class Engine:
                                "family_lift": [], "summary": {}}
             self._edge_dirty = True
             self._last_edge_recompute = 0.0
+            # Derived in-memory state must not survive the wipe: otherwise the
+            # lifetime funnel, cooldowns, dedupe windows and cached backtest are
+            # re-merged/persisted and resurrect pre-reset activity.
+            self._funnel = funnel.empty()
+            self._funnel_lifetime = funnel.empty()
+            self._skips = {"cooldown": 0, "width": 0, "risk": 0}
+            self._cooldown_until = {}
+            self._last_candidate = {}
+            self._tuning = {}
+            self._backtest_latest = None
+            self._wfo_latest = None
             log.info("reset: learning history and paper account cleared")
 
     def _context(self, cls, sym: str, ticker: dict | None, funding: dict[str, list[float]]) -> dict:
@@ -631,8 +642,9 @@ class Engine:
         if not np.isnan(atr_[-1]):
             out["atr_pct"] = float(atr_[-1] / px)
         if len(close) >= s.trend_ma:
-            ma = float(np.mean(close[-s.trend_ma:]))
-            out["trend_sign"] = 1.0 if px > ma else (-1.0 if px < ma else 0.0)
+            ema_trend = ind.ema(close, s.trend_ma)
+            trend_ma_val = float(ema_trend[-1]) if not np.isnan(ema_trend[-1]) else float(np.mean(close[-s.trend_ma:]))
+            out["trend_sign"] = 1.0 if px > trend_ma_val else (-1.0 if px < trend_ma_val else 0.0)
         if len(volume) >= 21:
             avg = float(np.mean(volume[-21:-1]))
             if avg > 0 and volume[-1] >= 2.0 * avg:
@@ -673,7 +685,10 @@ class Engine:
         rank = {sym: (i / (n - 1) if n > 1 else 0.5) for i, (sym, _) in enumerate(ranked)}
         mkt = (sum(rets.values()) / n) if n else 0.0
         btc = rets.get("BTCUSD")
-        btc_dir = 1.0 if (btc or 0) > 0 else (-1.0 if (btc or 0) < 0 else 0.0)
+        # When BTC is not in the trimmed universe fall back to the market's own
+        # direction rather than silently reporting a flat 0.
+        ref_dir = btc if btc is not None else mkt
+        btc_dir = 1.0 if ref_dir > 0 else (-1.0 if ref_dir < 0 else 0.0)
 
         out: dict[str, dict] = {}
         for sym in symbols:
@@ -760,14 +775,18 @@ class Engine:
         self._pass_candidates = []
 
     def _forward_outcome(self, row: dict, bars: list[dict]) -> dict | None:
-        """Direction-adjusted forward returns and excursions after `row.at`.
-        Independent of whether the candidate was traded; costs are applied to
-        produce the hypothetical net outcome at the 1h horizon.
+        """Direction-adjusted forward returns and excursions after `row.at`,
+        independent of whether the candidate was traded.
 
+        The hypothetical net (`hyp_net`) walks the forward path to the
+        configured `edge_resolve_horizon_hours` and books the same exit the
+        engine would have: the stop first on an ambiguous bar, else the target,
+        else the horizon close. Scoring the real exit geometry (rather than a
+        fixed 1h return) is what lets carry/24h strategies be judged fairly.
         A candidate is only finalised once every horizon (through 4h) has a
-        measurable price. If the 4h bar is not yet available (the exchange has
-        not closed it), return None so the row stays unresolved and is retried
-        on a later pass rather than being given a fabricated/NULL 4h outcome."""
+        measurable price; if the 4h bar is not yet available, return None so the
+        row stays unresolved and is retried later rather than given a fabricated
+        outcome."""
         try:
             at = datetime.fromisoformat(row["at"]).timestamp()
         except (TypeError, ValueError):
@@ -806,12 +825,53 @@ class Engine:
         else:
             best, worst = min(lows), max(highs)
         cost = float(row.get("cost_frac") or 0.0)
+
+        # Hypothetical exit along the real stop/target geometry, up to the
+        # resolution horizon. Bars are oldest-first, so the first level touched
+        # is the exit; a bar spanning both is booked as the stop (pessimistic).
+        stop = float(row.get("stop_price") or 0.0)
+        target = float(row.get("target_price") or 0.0)
+        horizon = at + self.s.edge_resolve_horizon_hours * 3600.0
+        hyp_net = None
+        if stop > 0 and target > 0:
+            exit_price = None
+            for b in future:
+                if float(b.get("time", 0)) > horizon:
+                    break
+                try:
+                    h, low = float(b["high"]), float(b["low"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if direction > 0:
+                    if low <= stop:
+                        exit_price = stop
+                        break
+                    if h >= target:
+                        exit_price = target
+                        break
+                else:
+                    if h >= stop:
+                        exit_price = stop
+                        break
+                    if low <= target:
+                        exit_price = target
+                        break
+            if exit_price is None:
+                # Horizon time-exit at the last measurable price (fwd_4h close).
+                horizon_close = next(
+                    (float(b["close"]) for b in reversed(window)
+                     if float(b.get("time", 0)) <= horizon), None)
+                exit_price = horizon_close if horizon_close is not None else entry
+            hyp_net = direction * (exit_price / entry - 1.0) - cost
+        else:
+            hyp_net = fwd["fwd_1h"] - cost
+
         return {
             "fwd_15m": fwd["fwd_15m"], "fwd_30m": fwd["fwd_30m"],
             "fwd_1h": fwd["fwd_1h"], "fwd_4h": fwd["fwd_4h"],
             "mfe_pct": direction * (best / entry - 1.0),
             "mae_pct": direction * (worst / entry - 1.0),
-            "hyp_net": fwd["fwd_1h"] - cost,
+            "hyp_net": hyp_net,
         }
 
     def _resolve_candidates(self) -> int:
@@ -879,7 +939,8 @@ class Engine:
         if (not force and not self._edge_dirty
                 and now - self._last_edge_recompute < self.s.edge_recompute_seconds):
             return
-        rows = self.store.candidate_rows(resolved=True, limit=self.s.candidate_log_limit)
+        rows = self.store.candidate_rows(resolved=True, limit=self.s.candidate_log_limit,
+                                         exclude_exploration=True)
         by_strategy: dict[str, list[dict]] = {}
         for r in rows:
             by_strategy.setdefault(r["strategy"], []).append(r)
@@ -1081,7 +1142,15 @@ class Engine:
                 self.set_trading(False)
                 log.error("CATASTROPHIC stop before entries: %s", why)
 
-        if self.trading_enabled:
+        soft_breach, soft_why = self._soft_drawdown_state()
+        if soft_breach and not self._derisked:
+            self._derisked = True
+            log.warning("DERISK: %s — new entries paused", soft_why)
+        elif not soft_breach and self._derisked:
+            self._derisked = False
+            log.info("DERISK cleared: new entries resumed")
+
+        if self.trading_enabled and not soft_breach:
             # Every strategy is allowed to take trades. Learning state only scales
             # risk (`weight`); the one hard gate is the null-prior bench for
             # strategies whose backtest expectancy is reliably worse than random
@@ -1093,6 +1162,11 @@ class Engine:
             # conflicts are counted and recorded as missed opportunities.
             strategy_names = [n for n in STRATEGIES
                               if not STRATEGIES[n].baseline and n not in self.s.bench_strategies]
+            # Strategies that rank the whole universe at once (generate_universe)
+            # are handled in their own loop, never per-symbol.
+            universe_names = [n for n in strategy_names
+                              if STRATEGIES[n].generate_universe is not BaseStrategy.generate_universe]
+            symbol_names = [n for n in strategy_names if n not in universe_names]
             self._recompute_tuning(aggregate_stats)
             per_strategy: dict[str, int] = {n: 0 for n in strategy_names}
             lifetime: dict[str, int] = {n: int(aggregate_stats.get(n, {}).get("trades", 0) or 0) for n in STRATEGIES}
@@ -1122,7 +1196,7 @@ class Engine:
                 cv = specs.get(sym, {}).get("contract_value", 1.0)
                 ticker = tickers.get(sym)
                 candidates: list[tuple[str, object, str]] = []
-                for name in strategy_names:
+                for name in symbol_names:
                     if per_strategy[name] >= s.max_per_strategy:
                         self._bump("capacity_rejected")
                         continue
@@ -1176,7 +1250,7 @@ class Engine:
 
             # Cross-sectional strategies rank the whole universe once per pass
             # instead of acting per symbol.
-            for name in strategy_names:
+            for name in universe_names:
                 cls = STRATEGIES[name]
                 gen = getattr(cls, "generate_universe", None)
                 if gen is None:
@@ -1202,17 +1276,22 @@ class Engine:
                         self._bump("capacity_rejected")
                         break
                     sym = sig.symbol
+                    ticker = tickers.get(sym)
+                    kind = "EDGE" if allocations[name]["state"] == "active" else "LEARNING"
+                    if allocations[name]["state"] == "learning" and random.random() < s.explore_epsilon:
+                        esig = self._explore_signal(name, sym, bars_by_tf, ticker, funding)
+                        if esig is not None:
+                            sig, kind = esig, "EXPLORATION"
                     if sym in open_positions:
                         self._bump("symbol_conflict")
                         self._record_rejection("symbol_conflict", name, sig,
                                                detail="symbol already held")
-                        self._note_candidate(name, sig, tickers.get(sym), "EDGE", False,
+                        self._note_candidate(name, sig, ticker, kind, False,
                                              "symbol_conflict", regime=self._regime)
                         continue
                     cv = specs.get(sym, {}).get("contract_value", 1.0)
-                    ticker = tickers.get(sym)
                     if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"],
-                                  regime=self._regime, kind="EDGE"):
+                                  regime=self._regime, kind=kind):
                         per_strategy[name] = per_strategy.get(name, 0) + 1
                         open_by_strategy[name] = open_by_strategy.get(name, 0) + 1
                         lifetime[name] = lifetime.get(name, 0) + 1
@@ -1673,6 +1752,11 @@ class Engine:
                 # confirm it rather than resubmit or lose it.
                 self._journal(pos, f"exit {reason}")
 
+    def _soft_drawdown_state(self) -> tuple[bool, str]:
+        """Soft guard on mark-to-market equity vs peak: pauses new entries only."""
+        equity = self.broker.equity + self._unrealized()
+        return drawdown_pause(equity, self._peak_equity, self.s)
+
     def _catastrophic_state(self) -> tuple[bool, str]:
         """Evaluate the catastrophic guard on mark-to-market equity, updating and
         persisting the peak. Shared by the pre-entry gate and the end-of-pass
@@ -1885,6 +1969,8 @@ class Engine:
             "peak_equity": round(self._peak_equity, 2),
             "drawdown_headroom": round(equity - self._peak_equity *
                                        (1.0 - self.s.max_drawdown_from_peak_pct), 2),
+            "derisked": self._derisked,
+            "soft_drawdown_reason": self._soft_drawdown_state()[1] or None,
             "catastrophic_breach": breached,
             "catastrophic_reason": breach_reason,
         }

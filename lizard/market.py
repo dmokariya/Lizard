@@ -53,10 +53,24 @@ class Market:
         self._funding_series: dict[str, list[tuple[float, float]]] = {}
         self._funding_at: float = 0.0
         self._candles_cache: dict[tuple[str, str], tuple[float, list[dict]]] = {}
+        self._tickers_raw: list[dict] = []
+        self._tickers_at: float = 0.0
+        self._tickers_ttl: float = 10.0
 
     _RES_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800,
                     "1h": 3600, "2h": 7200, "4h": 14400, "6h": 21600,
                     "12h": 43200, "1d": 86400, "1w": 604800}
+
+    def _raw_tickers(self, force: bool = False) -> list[dict]:
+        """One tickers fetch shared by universe refresh and the per-pass ticker
+        map within a short TTL, so a refresh pass does not download twice."""
+        now = time.monotonic()
+        if not force and self._tickers_raw and (now - self._tickers_at) < self._tickers_ttl:
+            return self._tickers_raw
+        data = self.client.tickers() or []
+        self._tickers_raw = data
+        self._tickers_at = now
+        return data
 
     def _candle_ttl(self, resolution: str) -> float:
         if self.settings.candle_cache_seconds > 0:
@@ -73,7 +87,7 @@ class Market:
         ):
             return self._universe
 
-        tickers = self.client.tickers()
+        tickers = self._raw_tickers(force=True)
         perps = [t for t in tickers if t.get("contract_type") in self.settings.contract_types]
         operational = [t for t in perps if t.get("product_trading_status") == "operational"]
         rows: list[dict] = []
@@ -113,7 +127,7 @@ class Market:
         return {u["symbol"]: u for u in self._universe}
 
     def tickers_map(self, symbols: list[str] | None = None) -> dict[str, dict]:
-        tickers = self.client.tickers()
+        tickers = self._raw_tickers()
         out: dict[str, dict] = {}
         want = set(symbols) if symbols else None
         for t in tickers:
@@ -184,22 +198,11 @@ class Market:
         series = self._funding_timed(symbols, resolution, limit)
         return {s: [r for _, r in series.get(s, [])] for s in symbols}
 
-    def funding_series(self, symbols: list[str], resolution: str = "1h",
-                       limit: int = 100) -> dict[str, list[tuple[float, float]]]:
-        """Timestamped (time, rate%) funding history for realized-funding math."""
-        return self._funding_timed(symbols, resolution, limit)
-
     def funding_series_cached(self, symbols: list[str]) -> dict[str, list[tuple[float, float]]]:
         """Cached-only funding series (no fetch). Used on the close path, where
         the universe was already fetched this pass — avoids network calls while
         closing positions."""
         return {s: self._funding_series.get(s, []) for s in symbols}
-        return series
-
-    def funding_rates(self, symbols: list[str]) -> dict[str, float]:
-        """Latest funding rate per symbol (from the funding-rate history)."""
-        series = self.funding_history(symbols)
-        return {s: (series.get(s) or [0.0])[-1] for s in symbols}
 
     def funding_history_deep(self, symbols: list[str], days: int = 30) -> dict[str, list[tuple[float, float]]]:
         """Funding-rate history per symbol over `days`, as (time, rate) oldest-first.

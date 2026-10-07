@@ -40,11 +40,15 @@ the in-memory broker. In live mode the broker balance is overwritten by reconcil
 each cycle, so these buttons are meaningless — real deposits/withdrawals happen on the
 exchange. Decide whether to hide/disable them when live.
 
-## 4. Drawdown guard uses `starting_equity`
+## 4. Drawdown guard now tracks peak equity
 
-`Engine._check_drawdown()` halts at `starting_equity * (1 - max_drawdown_pct)` (a fixed
-$10k floor). Reconsider this for live: the floor should probably track the live balance
-or peak equity, not the initial paper deposit.
+`Engine._soft_drawdown_state()` pauses new entries when mark-to-market equity falls
+`max_drawdown_pct` (25%) below the persisted peak, and `_check_drawdown()` flattens + halts
+at `max_drawdown_from_peak_pct` (45%) or the absolute floor `starting_equity * min_equity_frac`.
+The soft pause is self-clearing; only the hard flatten requires a manual restart/rebase. In
+live mode the peak tracks the live balance (`--rebase-baseline` resets it). At the default 5x
+gross leverage the soft pause is a ~5% adverse book move and the hard flatten a ~9% move;
+lower `max_total_leverage` further if that is still too tight.
 
 ## 5. Other data quirks already observed
 

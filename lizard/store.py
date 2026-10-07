@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import math
 import sqlite3
@@ -433,8 +434,13 @@ class Store:
         Pre-epoch positions are marked ineligible at reset, but the timestamp
         guard is what keeps a malformed value such as 'xyz' from sorting above
         the epoch textually and silently entering the sample.
+
+        Epsilon exploration (random coin-flip entries attributed to the owning
+        strategy) is isolated here so every epoch-summary view matches what the
+        strategy/regime learners see; the RandomScout baseline stays visible.
         """
-        clauses = ["verified = 1", "learning_eligible = 1"]
+        clauses = ["verified = 1", "learning_eligible = 1",
+                   "(kind != 'EXPLORATION' OR strategy = 'RandomScout')"]
         params: list = []
         if extra:
             clauses.append(extra)
@@ -1094,7 +1100,6 @@ class Store:
         }
 
     def save_backtest(self, result: dict, params: dict) -> None:
-        import json
 
         with self._lock:
             self.conn.execute(
@@ -1105,7 +1110,6 @@ class Store:
             self.conn.commit()
 
     def backtest_latest(self) -> dict | None:
-        import json
 
         with self._lock:
             row = self.conn.execute("SELECT * FROM backtest ORDER BY id DESC LIMIT 1").fetchone()
@@ -1155,7 +1159,6 @@ class Store:
     # ---- opportunity funnel + rejected-signal evidence ----
 
     def record_funnel(self, counts: dict, limit: int = 500) -> None:
-        import json
 
         with self._lock:
             self.conn.execute(
@@ -1169,7 +1172,6 @@ class Store:
             self.conn.commit()
 
     def funnel_history(self, limit: int = 50) -> list[dict]:
-        import json
 
         with self._lock:
             rows = self.conn.execute(
@@ -1291,12 +1293,17 @@ class Store:
         return len(rows)
 
     def candidate_rows(self, resolved: bool = True, strategy: str | None = None,
-                       limit: int = 5000) -> list[dict]:
+                       limit: int = 5000, exclude_exploration: bool = False) -> list[dict]:
         clauses = ["resolved = 1"] if resolved else ["resolved = 0"]
         params: list = []
         if strategy:
             clauses.append("strategy = ?")
             params.append(strategy)
+        if exclude_exploration:
+            # Epsilon exploration is random coin-flip entries attributed to the
+            # owning strategy; it must not enter the strategy's edge evidence,
+            # exactly as it is isolated from `strategy_stats`/`regime_stats`.
+            clauses.append("(kind != 'EXPLORATION' OR strategy = 'RandomScout')")
         where = " WHERE " + " AND ".join(clauses)
         with self._lock:
             rows = self.conn.execute(
@@ -1314,7 +1321,6 @@ class Store:
         return {"candidates": total, "resolved": resolved, "accepted": accepted}
 
     def save_edge_state(self, strategy: str, result: dict, multiplier: float) -> None:
-        import json
 
         with self._lock:
             row = self.conn.execute(
@@ -1335,7 +1341,6 @@ class Store:
             self.conn.commit()
 
     def edge_states(self) -> dict[str, dict]:
-        import json
 
         with self._lock:
             rows = self.conn.execute(

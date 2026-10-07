@@ -11,11 +11,40 @@ from . import indicators as ind
 from .config import Settings
 from .exits import excursions, scan_bars
 from .paper import PaperBroker
-from .regime import detect as _detect_regime
+from .regime import detect as _detect_regime, detect_series, vote_labels
 from .strategies import STRATEGIES
 
 # Re-exported so sweep harness can monkeypatch without importing regime directly
 detect_regime = _detect_regime
+
+
+def _breadth_regimes(symbols: list[str], bars_by_sym: dict, settings: Settings,
+                     ref: str, max_symbols: int = 30) -> list[str]:
+    """Time-varying market regime for the replay, using the same breadth vote as
+    the live engine (`regime.detect_market`) instead of a single reference
+    symbol. Per-symbol labels are computed once (`detect_series`), then voted at
+    each reference bar, so live and backtest gate strategies identically.
+    """
+    ref_bars = bars_by_sym.get(ref) or []
+    ref_times = [float(b["time"]) for b in ref_bars]
+    series: list[tuple[list[float], list[str | None]]] = []
+    for sym in symbols[:max_symbols]:
+        bars = bars_by_sym.get(sym) or []
+        if len(bars) <= settings.trend_ma:
+            continue
+        series.append(([float(b["time"]) for b in bars], detect_series(bars, settings)))
+    out: list[str] = []
+    for t in ref_times:
+        labels: list[str] = []
+        for times, labels_for_sym in series:
+            j = bisect.bisect_right(times, t) - 1
+            if j < 0:
+                continue
+            label = labels_for_sym[j]
+            if label:
+                labels.append(label)
+        out.append(vote_labels(labels) if labels else "neutral")
+    return out
 
 log = logging.getLogger(__name__)
 
@@ -339,7 +368,7 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
     if _regimes is not None:
         regimes = _regimes
     else:
-        regimes = [detect_regime(ref_bars[:i + 1], settings)[0] for i in range(len(ref_bars))]
+        regimes = _breadth_regimes(symbols, bars_by_sym, settings, ref)
 
     def regime_at(t: float) -> str:
         j = bisect.bisect_right(ref_times, t) - 1

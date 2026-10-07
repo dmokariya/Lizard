@@ -133,6 +133,9 @@ class Dashboard:
         return {
             "min_sample_size": self.engine.s.min_sample_size,
             "promotion_days": self.engine.s.promotion_days,
+            "regime": self.engine._regime,
+            "bench_strategies": list(self.engine.s.bench_strategies),
+            "regime_stats": {f"{k[0]}||{k[1]}": v for k, v in self.engine._regime_stats.items()},
             "strategies": strategies,
         }
 
@@ -425,6 +428,7 @@ a{color:var(--accent)}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
 .card .label{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.5px;margin-bottom:7px}
 .card .val{font-size:22px;font-weight:700}
+.card .val.warn{color:var(--amber)}
 .card .sub{color:var(--muted);font-size:11px;margin-top:4px}
 .card.clickable{cursor:pointer}
 .card.clickable:hover{border-color:var(--accent)}
@@ -509,7 +513,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="cards">
       <div class="card"><div class="label">Total Equity</div><div class="val" id="c_equity">—</div><div class="sub" id="c_equitySub">—</div></div>
       <div class="card"><div class="label">Day 0 Realized (net)</div><div class="val" id="c_realized">—</div><div class="sub" id="c_realizedSub">since learning epoch · gross — − costs —</div></div>
-      <div class="card"><div class="label">Unrealized PnL</div><div class="val" id="c_unrealized">—</div><div class="sub">mark-to-market</div></div>
+      <div class="card"><div class="label">Unrealized PnL</div><div class="val" id="c_unrealized">—</div><div class="sub" title="Unrealized is mark vs the actual fill price; realized gross uses the signal reference price">mark vs fill</div></div>
       <div class="card"><div class="label">Today PnL (net)</div><div class="val" id="c_today">—</div><div class="sub" id="c_todaySub">since UTC midnight (epoch)</div></div>
       <div class="card"><div class="label">Open Positions</div><div class="val" id="c_open">—</div><div class="sub" id="c_openSub">—</div></div>
       <div class="card"><div class="label">Day 0 Trades</div><div class="val" id="c_trades">—</div><div class="sub" id="c_winrate">—</div></div>
@@ -693,6 +697,14 @@ td.num{font-variant-numeric:tabular-nums}
         <tbody id="lnBody"></tbody>
       </table></div>
     </div>
+    <div class="section">
+      <div class="section-head">Per-regime evidence — allocation for <span id="lnRegime" class="count"></span></div>
+      <div class="controls"><span class="logpath" id="lnBench"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Strategy</th><th>Regime</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Capture</th></tr></thead>
+        <tbody id="lnRegimeBody"></tbody>
+      </table></div>
+    </div>
   </section>
 
   <section id="view-decisions" class="view">
@@ -777,11 +789,12 @@ td.num{font-variant-numeric:tabular-nums}
   <section id="view-backtest" class="view">
     <div class="section">
       <div class="section-head">Backtest — walk-forward replay <span class="count" id="btStatus"></span></div>
-      <div class="controls">
-        <button class="btn" id="btnBacktest" onclick="runBacktest()">Run Backtest</button>
-        <span class="logpath" id="btMeta">Replays every candle strategy over recent history using the same signal + exit + cost logic as live.</span>
-      </div>
+        <div class="controls">
+          <button class="btn" id="btnBacktest" onclick="runBacktest()">Run Backtest</button>
+          <span class="logpath" id="btMeta">Replays every candle strategy over recent history using the same signal + exit + cost logic as live. FundingFarmer replays funding history; OrderFlow is excluded (needs a live order book) and is validated only by the live Edge Scorecard.</span>
+        </div>
       <div class="cards" id="btCards"></div>
+      <div class="controls"><span class="logpath">Fixed notional per synthetic trade; ignores live sizing, leverage caps, learning weights and epsilon — a raw signal-quality probe, not a P&amp;L forecast.</span></div>
     </div>
     <div class="section">
       <div class="section-head">Per-strategy (whole window) <span class="count" id="btCount"></span></div>
@@ -879,6 +892,7 @@ td.num{font-variant-numeric:tabular-nums}
 
   <section id="view-feed" class="view">
     <div class="cards" id="fdCards"></div>
+    <div class="controls"><span class="logpath">Observability only — the engine trades off REST candles/tickers; these WebSocket streams are shown for inspection and are not consumed by any strategy.</span></div>
     <div class="section">
       <div class="section-head">WebSocket channels <span class="count" id="fdChanCount"></span></div>
       <div style="overflow-x:auto"><table>
@@ -1133,11 +1147,22 @@ function renderHealth(h, fn, d){
       (h.learning_epoch?'trades before this are audit only':'all history feeds learning')+
       ' · '+(sample.trades||0)+' trade(s)/'+(sample.days||0)+' day(s) in sample', ''],
     ['Equity', '$'+fmt(h.total_equity), 'cash $'+fmt(h.equity)+' · peak $'+fmt(h.peak_equity), ''],
-    ['Risk headroom', '$'+fmt(h.drawdown_headroom), h.catastrophic_breach?('BREACH: '+esc(h.catastrophic_reason||'')):'before catastrophic halt', h.catastrophic_breach?'neg':'pos'],
-    ['Execution model', esc((d.execution_model||'')+' (paper)'),
-      (d.execution_model==='taker')
-        ? 'crosses the spread like live market orders — the truthful book'
-        : 'theoretical maker: upper bound only, not edge', d.execution_model==='taker'?'pos':'warn'],
+    ['Risk headroom', '$'+fmt(h.drawdown_headroom),
+      h.catastrophic_breach?('BREACH: '+esc(h.catastrophic_reason||''))
+        :(h.derisked?('new entries paused — '+esc(h.soft_drawdown_reason||'soft drawdown'))
+          :'before catastrophic halt'),
+      h.catastrophic_breach?'neg':(h.derisked?'warn':'pos')],
+    ['Execution model', (d.venue==='LIVE'?'live market orders':esc((d.execution_model||'')+' (paper)')),
+      (d.venue==='LIVE')
+        ? 'exchange market orders'
+        : (d.execution_model==='taker')
+          ? 'crosses the spread like live market orders — the truthful book'
+          : 'theoretical maker: fill p='+fmt(d.maker_fill_prob)+' · adverse '+fmt(d.maker_adverse_selection_bps)+'bps — upper bound, not edge',
+      d.venue==='LIVE'?'pos':(d.execution_model==='taker'?'pos':'warn')],
+    ['Exploration (live)', d.exploration_live_enabled?'ENABLED':'disabled',
+      d.exploration_live_enabled?'random entries would receive live capital'
+        :'live random entries blocked; paper exploration still runs',
+      d.exploration_live_enabled?'warn':''],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div>`+
     `<div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
   box.innerHTML=cards;
@@ -1177,7 +1202,7 @@ function renderOverview(d){
   document.getElementById('c_winrate').textContent='learning-eligible · win rate '+(d.total_win_rate*100).toFixed(1)+'%';
   const rg=(d.regime||'neutral');
   document.getElementById('c_regime').textContent=rg.charAt(0).toUpperCase()+rg.slice(1);
-  document.getElementById('c_regime').className='val '+(rg==='bull'?'pos':rg==='bear'?'neg':'');
+  document.getElementById('c_regime').className='val '+(rg==='trend'?'pos':rg==='mean_reversion'?'warn':'');
   document.getElementById('c_regimeSub').textContent='confidence '+((d.regime_confidence||0)*100).toFixed(0)+'% · drives allocation';
   document.getElementById('c_lev').textContent=(d.book_leverage||0).toFixed(2)+'x / '+(d.max_total_leverage||0)+'x';
   const rl=d.risk_limits||{};
@@ -1427,6 +1452,21 @@ async function loadLearning(){
   }).join('');
   document.getElementById('lnBody').innerHTML=rows||'<tr><td colspan="10" class="empty">No strategies are learning right now</td></tr>';
   document.getElementById('lnCount').textContent=list.length+' learning';
+  document.getElementById('lnRegime').textContent=esc(d.regime||'—');
+  const bench=d.bench_strategies||[];
+  document.getElementById('lnBench').textContent='Null-prior bench: '+(bench.length?bench.join(', '):'none — every non-baseline strategy may open new positions');
+  const rs=d.regime_stats||{};
+  const rrows=Object.keys(rs).sort().map(k=>{
+    const [name,reg]=k.split('||');
+    const v=rs[k];
+    return `<tr><td>${esc(name)}</td><td><span class="badge learning">${esc(reg)}</span></td>`+
+      `<td class="num">${v.trades||0}</td><td class="num">${v.active_days||0}</td><td class="num">${v.wins||0}</td>`+
+      `<td class="num">${((v.win_rate||0)*100).toFixed(1)}%</td>`+
+      `<td class="num ${cls(v.expectancy)}">${pnl(v.expectancy)}</td>`+
+      `<td class="num ${v.profit_factor>1?'pos':(v.profit_factor<1?'neg':'')}">${v.profit_factor==null?'∞':Number(v.profit_factor).toFixed(2)}</td>`+
+      `<td class="num ${cls(v.avg_capture)}">${((v.avg_capture||0)*100).toFixed(1)}%</td></tr>`;
+  }).join('');
+  document.getElementById('lnRegimeBody').innerHTML=rrows||'<tr><td colspan="9" class="empty">No regime-specific evidence yet</td></tr>';
 }
 
 async function loadDecisions(){
@@ -1586,7 +1626,6 @@ async function loadMaker(){
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('')
    +`<div class="card" style="grid-column:1/-1"><div class="label">Note</div><div class="sub">${esc(d.note||'')}</div></div>`;
   mkLoaded=true;
-  document.getElementById('mkCount').textContent=(d.snapshot||0)+'';
   document.getElementById('mkCount').textContent=fmtInt(d.snapshots||0)+' snapshots · '+(Object.keys(d.symbols||{}).length)+' symbols';
 }
 

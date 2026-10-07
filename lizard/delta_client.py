@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -254,15 +255,20 @@ class DeltaClient:
         self._client = httpx.Client(proxy=proxy, timeout=timeout)
         self._min_interval = 0.12
         self._last_at = 0.0
+        # Market data is fetched from a thread pool; the throttle must be atomic
+        # or concurrent workers can all read the same stale timestamp and burst
+        # past Delta's rate limit.
+        self._throttle_lock = threading.Lock()
 
     def close(self) -> None:
         self._client.close()
 
     def _throttle(self) -> None:
-        wait = self._min_interval - (time.monotonic() - self._last_at)
-        if wait > 0:
-            time.sleep(wait)
-        self._last_at = time.monotonic()
+        with self._throttle_lock:
+            wait = self._min_interval - (time.monotonic() - self._last_at)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_at = time.monotonic()
 
     def _sign(self, method: str, timestamp: str, path: str, query_string: str, body: str) -> str:
         prehash = f"{method}{timestamp}{path}{query_string}{body}"

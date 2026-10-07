@@ -40,8 +40,8 @@ orders; Delta's write endpoints are locked unless you explicitly enable live tra
 - **Fair allocation**: when several strategies signal on the same symbol, it goes to the least
   represented one (fewest open positions, then fewest lifetime trades) rather than a random
   first-wins race.
-- **No position cap**: the book is bounded only by `max_total_leverage` (10x), not a position
-  count — so 20/30/40 concurrent positions are allowed and each (strategy, regime) pair can gather
+- **No position cap**: the book is bounded only by `max_total_leverage` (5x), not a position
+  count — so up to ~20 concurrent positions are allowed and each (strategy, regime) pair can gather
   enough samples to graduate from learning.
 - RandomScout is a control group: it runs at reduced risk, is capped to `max_random_positions`
   concurrent positions, and `random_reserve` slots are filled with it *before* signal strategies so
@@ -166,9 +166,10 @@ falls back to `DELTA_PROXY_URL`.
 Edit `lizard/config.py` for strategy tuning: `starting_equity` (10,000 — initial wallet),
 `risk_pct` (default 2%), `reward_risk` (2.0),
 `max_open_positions` (100 soft cap — the leverage bound is what limits the book),
-`max_total_leverage` (10x), `max_drawdown_pct` (50% halt),
+`max_total_leverage` (5x), `max_drawdown_pct` (25% soft pause on new entries),
+`max_drawdown_from_peak_pct` (45% hard flatten + halt),
 `universe_size`, `min_sample_size` (10), `promotion_days` (10), `promote_profit_factor` (1.2),
-`max_open_per_strategy` (20), `random_reserve` (5), `notional_frac` (0.25 — 40 positions at 10x),
+`max_open_per_strategy` (20), `random_reserve` (5), `notional_frac` (0.25 — 20 positions at 5x),
 the exit knobs `trail_trigger_r` (1.0) / `trail_distance_r` (0.75) and `max_holding_hours` (6h
 time-exit), the cost-aware entry knobs `reentry_cooldown_min` (15) / `min_risk_cost_mult` (3),
 the learning knobs `learning_weight` (0.25) / `explore_epsilon` (0.2), the self-tuning knobs
@@ -201,8 +202,9 @@ Paper P&L is deliberately pessimistic so the learner is not fed optimistic evide
 - **Capture ratio**: the share of the favourable move actually kept (`net PnL / MFE`) is tracked
   globally, per strategy and per exit reason, so it is visible whether stops/targets/trailing are
   leaving profit on the table.
-- **Risk caps**: total notional is capped at `max_total_leverage`, and trading halts and
-  flattens the book if realized equity breaches `max_drawdown_pct`.
+- **Risk caps**: total notional is capped at `max_total_leverage`; new entries pause when
+  mark-to-market equity falls `max_drawdown_pct` below its peak (existing positions keep being
+  managed), and the book is flattened and trading halted at `max_drawdown_from_peak_pct`.
 - **Candles are sorted oldest-first** before slicing, so signals always use the most recent
   bars (Delta returns candles newest-first).
 
