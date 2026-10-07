@@ -227,6 +227,11 @@ class Settings:
     backtest_days: int = 30
     backtest_notional: float = 1000.0
     backtest_resolution: str = "15m"  # override to "4h"/"1d" for longer-horizon replays
+    # Multi-fold walk-forward over the same real history: the window is split
+    # into contiguous time segments scored independently (consistency across
+    # periods), each compared against a random-entry null baseline.
+    wfo_folds: int = 3
+    wfo_null_seeds: int = 1
     # Archive top-of-book snapshots for future microstructure backtests.
     book_archive_seconds: int = 300
     # Opportunity funnel / rejected-signal evidence: bounded history so the

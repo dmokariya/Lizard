@@ -9,7 +9,7 @@ import random
 import time
 from datetime import datetime, timedelta, timezone
 
-from .backtest import run_backtest
+from .backtest import run_backtest, run_walk_forward
 from .config import Settings
 from .delta_client import DeltaClient
 from .delta_desk import DeltaDesk
@@ -245,6 +245,15 @@ class Engine:
                 "maker_cost": round(sum(s["total_cost"] for s in result["strategies"].values()), 2),
                 "taker_cost": round(sum(s["total_cost"] for s in taker["strategies"].values()), 2),
             }
+            # Multi-fold walk-forward on the same real bars, with a random-entry
+            # null control. Purely evaluative; never changes parameters.
+            try:
+                result["walk_forward"] = run_walk_forward(
+                    self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
+                    folds=self.s.wfo_folds, fill_mode="taker",
+                    null_seeds=self.s.wfo_null_seeds)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("walk-forward failed: %s", exc)
             self.store.save_backtest(
                 result, {"days": self.s.backtest_days, "resolution": self.s.backtest_resolution,
                          "symbols": len(symbols), "notional": self.s.backtest_notional}

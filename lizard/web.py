@@ -778,6 +778,14 @@ td.num{font-variant-numeric:tabular-nums}
       </table></div>
     </div>
     <div class="section">
+      <div class="section-head">Walk-forward (real data, chronological folds) <span class="count" id="wfoCount"></span></div>
+      <div class="controls"><span class="logpath" id="wfoMeta">Each fold is a separate time segment scored independently; a real edge must persist across folds and beat the random-entry null. Strategies carry no fitted parameters, so no train/test leakage.</span></div>
+      <div style="overflow-x:auto"><table>
+        <thead id="wfoHead"></thead>
+        <tbody id="wfoBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
       <div class="section-head">Per-regime <span class="count" id="btRegimeNote"></span></div>
       <div style="overflow-x:auto"><table>
         <thead><tr><th>Regime</th><th>Strategy</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Profit Factor</th><th class="num">Expectancy</th></tr></thead>
@@ -1574,6 +1582,7 @@ function renderBacktest(d){
     document.getElementById('btCount').textContent='';
     document.getElementById('btRegimeBody').innerHTML='<tr><td colspan="5" class="empty">No backtest yet</td></tr>';
     document.getElementById('btRegimeNote').textContent='';
+    renderWalkForward(null);
     return;
   }
   document.getElementById('btMeta').textContent=fmtInt(bt.symbols)+' symbols · '+bt.days+'d window · '+bt.resolution+' bars · ref '+esc(bt.regime_ref);
@@ -1607,6 +1616,44 @@ function renderBacktest(d){
   }
   document.getElementById('btRegimeBody').innerHTML=regRows.join('')||'<tr><td colspan="5" class="empty">No per-regime trades</td></tr>';
   document.getElementById('btRegimeNote').textContent='trend · mean_reversion · neutral';
+  renderWalkForward(bt.walk_forward);
+}
+function renderWalkForward(w){
+  const head=document.getElementById('wfoHead');
+  const body=document.getElementById('wfoBody');
+  if(!w){
+    head.innerHTML='';
+    body.innerHTML='<tr><td class="empty">No walk-forward run yet</td></tr>';
+    document.getElementById('wfoCount').textContent='';
+    return;
+  }
+  const folds=w.folds||0;
+  let h='<tr><th>Strategy</th><th class="num">Trades</th><th class="num">Exp</th><th class="num">PF</th>';
+  for(let i=0;i<folds;i++) h+='<th class="num">F'+(i+1)+' exp</th>';
+  h+='<th class="num">Consistency</th><th class="num">Null exp</th><th class="num">Null best</th><th>Beats null?</th></tr>';
+  head.innerHTML=h;
+  const strats=w.strategies||{};
+  const names=Object.keys(strats).sort((a,b)=>strats[b].expectancy-strats[a].expectancy);
+  body.innerHTML=names.map(n=>{
+    const s=strats[n];
+    const pf=s.profit_factor==null?'∞':Number(s.profit_factor).toFixed(2);
+    let cells='';
+    for(let i=0;i<folds;i++){
+      const f=(s.per_fold||[])[i]||{};
+      cells+='<td class="num '+cls(f.expectancy)+'" title="'+fmtInt(f.trades)+' trades">'+(f.trades?fmt(f.expectancy):'—')+'</td>';
+    }
+    const bn=s.beats_null;
+    const badge=bn==null?'—':('<span class="badge '+(bn?'active':'benched')+'">'+(bn?'YES':'no')+'</span>');
+    return '<tr><td>'+esc(n)+'</td><td class="num">'+fmtInt(s.trades)+'</td>'+
+      '<td class="num '+cls(s.expectancy)+'">'+fmt(s.expectancy)+'</td>'+
+      '<td class="num '+(s.profit_factor>1?'pos':(s.profit_factor<1?'neg':''))+'">'+pf+'</td>'+
+      cells+
+      '<td class="num">'+((s.fold_consistency||0)*100).toFixed(0)+'% ('+(s.active_folds||0)+'/'+folds+')</td>'+
+      '<td class="num">'+(s.null_expectancy==null?'—':fmt(s.null_expectancy))+'</td>'+
+      '<td class="num">'+(s.null_best==null?'—':fmt(s.null_best))+'</td>'+
+      '<td>'+badge+'</td></tr>';
+  }).join('')||'<tr><td colspan="99" class="empty">No strategies</td></tr>';
+  document.getElementById('wfoCount').textContent=folds+' folds · '+(w.days||'?')+'d '+esc(w.resolution||'')+' · '+esc(w.fill_mode||'')+' fills · '+fmtInt(w.null_seeds||0)+' null seed(s)';
 }
 async function loadBacktest(){
   let d={};

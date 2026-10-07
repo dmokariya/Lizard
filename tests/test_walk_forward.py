@@ -1,0 +1,70 @@
+import dataclasses
+import math
+import unittest
+
+from lizard import backtest
+from lizard.config import load_settings
+from lizard.strategies import STRATEGIES
+
+
+def settings_for(**over):
+    s = load_settings()
+    kwargs = dict(backtest_days=30, backtest_resolution="1h", bar_limit=300)
+    kwargs.update(over)
+    return dataclasses.replace(s, **kwargs)
+
+
+def synth_bars(n=320, base=100.0, phase=0.0):
+    bars = []
+    for i in range(n):
+        px = base + 20.0 * math.sin(i / 25.0 + phase) + i * 0.05
+        bars.append({"time": 1_700_000_000 + i * 3600, "open": px, "high": px * 1.004,
+                     "low": px * 0.996, "close": px, "volume": 100.0 + (i % 7) * 15})
+    return bars
+
+
+class WalkForwardTests(unittest.TestCase):
+    def setUp(self):
+        self.s = settings_for()
+        self.symbols = ["BTCUSD", "ETHUSD"]
+        self.bars = {"BTCUSD": synth_bars(phase=0.0), "ETHUSD": synth_bars(base=50.0, phase=0.7)}
+        self.specs = {s: {"contract_value": 1.0} for s in self.symbols}
+        self.regimes = ["trend"] * len(self.bars["BTCUSD"])
+
+    def test_walk_forward_structure_and_folds(self):
+        wfo = backtest.run_walk_forward(
+            self.s, self.symbols, self.bars, self.specs, folds=3,
+            fill_mode="taker", null_seeds=1, _regimes=self.regimes)
+        self.assertEqual(wfo["folds"], 3)
+        self.assertEqual(wfo["null_seeds"], 1)
+        self.assertTrue(set(("MomentumRider", "FundingFarmer", "CrossSection")).issubset(wfo["strategies"]))
+        for name, st in wfo["strategies"].items():
+            self.assertEqual(len(st["per_fold"]), 3, name)
+            self.assertGreaterEqual(st["fold_consistency"], 0.0)
+            self.assertLessEqual(st["fold_consistency"], 1.0)
+            self.assertIn(st["beats_null"], (True, False, None))
+            folded = sum(f["trades"] for f in st["per_fold"])
+            self.assertEqual(folded, st["trades"], name)
+
+    def test_null_replay_restores_strategy_generators(self):
+        original = {n: STRATEGIES[n].generate for n in
+                    ("MomentumRider", "FundingFarmer", "CrossSection", "RSISwing")}
+        backtest.run_walk_forward(
+            self.s, self.symbols, self.bars, self.specs, folds=2,
+            fill_mode="taker", null_seeds=1, _regimes=self.regimes)
+        for name, gen in original.items():
+            self.assertIs(STRATEGIES[name].generate, gen, name)
+
+    def test_run_backtest_still_aggregates_after_refactor(self):
+        res = backtest.run_backtest(self.s, self.symbols, self.bars, self.specs,
+                                    _regimes=self.regimes, fill_mode="taker")
+        self.assertIn("strategies", res)
+        self.assertIn("regimes", res)
+        mr = res["strategies"]["MomentumRider"]
+        for key in ("trades", "expectancy", "profit_factor", "oos_expectancy", "is_expectancy"):
+            self.assertIn(key, mr)
+        self.assertNotIn("per_fold", mr)
+
+
+if __name__ == "__main__":
+    unittest.main()

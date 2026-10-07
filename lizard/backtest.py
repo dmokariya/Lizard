@@ -1,6 +1,7 @@
 import bisect
 import dataclasses
 import logging
+import random
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -307,17 +308,18 @@ def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: lis
         per_regime.setdefault((name, reg), []).append(row)
 
 
-def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
-                  specs: dict, regime_ref: str | None = None,
-                  funding_by_sym: dict[str, list[tuple[float, float]]] | None = None,
-                  _regimes: list[str] | None = None,
-                  fill_mode: str | None = None,
-                  spread_bps_by_sym: dict[str, float] | None = None) -> dict:
-    """Walk-forward replay of the candle + funding strategies over historical bars.
+def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: dict,
+            regime_ref: str | None = None,
+            funding_by_sym: dict[str, list[tuple[float, float]]] | None = None,
+            _regimes: list[str] | None = None, fill_mode: str | None = None,
+            spread_bps_by_sym: dict[str, float] | None = None,
+            null: bool = False, seed: int | None = None):
+    """One full candle+funding replay returning raw per-strategy/per-regime rows.
 
-    Reuses the same signal, exit (`scan_bars`) and cost (`PaperBroker`) logic as
-    the live engine so the results are comparable, and returns per-strategy and
-    per-regime statistics.
+    Shared by `run_backtest` and `run_walk_forward`. With `null=True` every
+    strategy's signal is replaced by a coin-flip direction with the same
+    stop/target geometry and regime gates (`sweep._null_signal`), so the result
+    is the random-entry baseline that a real strategy must beat.
     """
     ref = regime_ref or (symbols[0] if symbols else "BTCUSD")
     ref_bars = bars_by_sym.get(ref) or []
@@ -325,10 +327,7 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
     if _regimes is not None:
         regimes = _regimes
     else:
-        regimes = []
-        for i in range(len(ref_bars)):
-            r, _ = detect_regime(ref_bars[:i + 1], settings)
-            regimes.append(r)
+        regimes = [detect_regime(ref_bars[:i + 1], settings)[0] for i in range(len(ref_bars))]
 
     def regime_at(t: float) -> str:
         j = bisect.bisect_right(ref_times, t) - 1
@@ -342,22 +341,61 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
     broker = PaperBroker(broker_settings, starting_equity=1_000_000_000.0)
     globals()["_LAST_BROKER"] = broker  # exported for sweep harness
 
-    for name in _BACKTEST_STRATEGIES:
-        cls = STRATEGIES[name]
-        for sym in symbols:
-            _walk_strategy(name, cls, sym, bars_by_sym.get(sym) or [], settings, specs,
-                           regime_at, per_strategy, per_regime, broker, spread_bps_by_sym)
+    saved: dict = {}
+    saved_xs = None
+    global _walk_cross_section
+    if null:
+        from . import sweep
 
-    _walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at, per_strategy, per_regime, broker,
-                        spread_bps_by_sym)
+        random.seed(seed if seed is not None else 12345)
+        for name in (*_BACKTEST_STRATEGIES, "FundingFarmer"):
+            cls = STRATEGIES[name]
+            saved[name] = cls.generate
+            cls.generate = (lambda nm: (
+                lambda self, symbol, b, s, context=None: sweep._null_signal(nm, symbol, b, s)
+            ))(name)
+        saved_xs = _walk_cross_section
+        _walk_cross_section = sweep._null_walk_cross_section
+    try:
+        for name in _BACKTEST_STRATEGIES:
+            cls = STRATEGIES[name]
+            for sym in symbols:
+                _walk_strategy(name, cls, sym, bars_by_sym.get(sym) or [], settings, specs,
+                               regime_at, per_strategy, per_regime, broker, spread_bps_by_sym)
+        _walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at, per_strategy,
+                            per_regime, broker, spread_bps_by_sym)
+        if funding_by_sym:
+            cls = STRATEGIES["FundingFarmer"]
+            for sym in symbols:
+                series = funding_by_sym.get(sym) or []
+                _walk_funding("FundingFarmer", cls, sym, bars_by_sym.get(sym) or [],
+                              [x[0] for x in series], [x[1] for x in series],
+                              settings, specs, regime_at, per_strategy, per_regime, broker,
+                              spread_bps_by_sym)
+    finally:
+        if null:
+            for name, gen in saved.items():
+                STRATEGIES[name].generate = gen
+            _walk_cross_section = saved_xs
+    return per_strategy, per_regime, ref_times, regimes
 
-    if funding_by_sym:
-        cls = STRATEGIES["FundingFarmer"]
-        for sym in symbols:
-            series = funding_by_sym.get(sym) or []
-            _walk_funding("FundingFarmer", cls, sym, bars_by_sym.get(sym) or [],
-                          [x[0] for x in series], [x[1] for x in series],
-                          settings, specs, regime_at, per_strategy, per_regime, broker, spread_bps_by_sym)
+
+def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
+                  specs: dict, regime_ref: str | None = None,
+                  funding_by_sym: dict[str, list[tuple[float, float]]] | None = None,
+                  _regimes: list[str] | None = None,
+                  fill_mode: str | None = None,
+                  spread_bps_by_sym: dict[str, float] | None = None) -> dict:
+    """Walk-forward replay of the candle + funding strategies over historical bars.
+
+    Reuses the same signal, exit (`scan_bars`) and cost (`PaperBroker`) logic as
+    the live engine so the results are comparable, and returns per-strategy and
+    per-regime statistics.
+    """
+    ref = regime_ref or (symbols[0] if symbols else "BTCUSD")
+    per_strategy, per_regime, _ref_times, _regimes_out = _replay(
+        settings, symbols, bars_by_sym, specs, regime_ref, funding_by_sym, _regimes,
+        fill_mode, spread_bps_by_sym)
 
     all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer")
     strategy_out = {n: _stats(per_strategy.get(n, [])) for n in all_names}
@@ -391,4 +429,93 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
         "regime_ref": ref,
         "strategies": strategy_out,
         "regimes": regime_out,
+    }
+
+
+def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: dict,
+                     regime_ref: str | None = None,
+                     funding_by_sym: dict[str, list[tuple[float, float]]] | None = None,
+                     folds: int = 3, fill_mode: str = "taker",
+                     spread_bps_by_sym: dict[str, float] | None = None,
+                     null_seeds: int = 1, _regimes: list[str] | None = None) -> dict:
+    """Real-data multi-fold walk-forward over the fetched history.
+
+    The window is split into `folds` contiguous time segments. Every trade is
+    bucketed by its entry time; each segment is scored independently so a
+    strategy's edge must persist across periods, not just aggregate. Because
+    these strategies carry no fitted parameters, each segment is effectively an
+    out-of-sample test and there is no train/test leakage; the null control is
+    the same walk with coin-flip entries (`null_seeds` seeds), so a real
+    strategy is only interesting if it beats its random-entry baseline.
+    """
+    folds = max(2, int(folds))
+    per_strategy, _per_regime, _times, _regimes_out = _replay(
+        settings, symbols, bars_by_sym, specs, regime_ref, funding_by_sym, _regimes,
+        fill_mode, spread_bps_by_sym)
+    null_runs: list[dict] = []
+    for i in range(max(0, int(null_seeds))):
+        null_per, _pr, _t, _r = _replay(
+            settings, symbols, bars_by_sym, specs, regime_ref, funding_by_sym, _regimes,
+            fill_mode, spread_bps_by_sym, null=True, seed=1000 + i)
+        null_runs.append(null_per)
+
+    all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer")
+    entry_times = [r.get("opened_at", 0.0) for rows in per_strategy.values() for r in rows]
+    t0 = min(entry_times) if entry_times else 0.0
+    t1 = max(entry_times) if entry_times else 0.0
+    span = (t1 - t0) or 1.0
+    edges = [t0 + span * i / folds for i in range(folds + 1)]
+
+    def fold_of(t: float) -> int:
+        for i in range(folds):
+            if t < edges[i + 1] or i == folds - 1:
+                return i
+        return folds - 1
+
+    out: dict[str, dict] = {}
+    for name in all_names:
+        rows = per_strategy.get(name, [])
+        per_fold: list[dict] = []
+        for fi in range(folds):
+            fr = [r for r in rows if fold_of(r.get("opened_at", 0.0)) == fi]
+            st = _stats(fr)
+            per_fold.append({
+                "fold": fi, "trades": st["trades"],
+                "expectancy": round(st["expectancy"], 4),
+                "net_pnl": round(st["net_pnl"], 2),
+                "profit_factor": None if st["profit_factor"] == float("inf")
+                else round(st["profit_factor"], 3),
+            })
+        agg = _stats(rows)
+        active = sum(1 for f in per_fold if f["trades"] > 0)
+        positive = sum(1 for f in per_fold if f["trades"] > 0 and f["expectancy"] > 0)
+        null_exps = [_stats(run.get(name, []))["expectancy"] for run in null_runs]
+        null_mean = (sum(null_exps) / len(null_exps)) if null_exps else None
+        null_best = max(null_exps) if null_exps else None
+        out[name] = {
+            "trades": agg["trades"],
+            "expectancy": round(agg["expectancy"], 4),
+            "profit_factor": None if agg["profit_factor"] == float("inf")
+            else round(agg["profit_factor"], 3),
+            "win_rate": round(agg["win_rate"], 3),
+            "avg_mfe": round(agg["avg_mfe"], 2),
+            "avg_mae": round(agg["avg_mae"], 2),
+            "per_fold": per_fold,
+            "active_folds": active,
+            "fold_consistency": round(positive / active, 3) if active else 0.0,
+            "null_expectancy": None if null_mean is None else round(null_mean, 4),
+            "null_best": None if null_best is None else round(null_best, 4),
+            "beats_null": None if null_best is None else bool(agg["expectancy"] > null_best),
+        }
+
+    return {
+        "at": datetime.now(timezone.utc).isoformat(),
+        "folds": folds,
+        "resolution": settings.backtest_resolution,
+        "days": settings.backtest_days,
+        "symbols": len(symbols),
+        "fill_mode": fill_mode,
+        "null_seeds": max(0, int(null_seeds)),
+        "theoretical": True,
+        "strategies": out,
     }
