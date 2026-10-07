@@ -169,6 +169,11 @@ class Settings:
     edge_resolve_horizon_hours: float = 4.0
     edge_resolve_lookup_hours: float = 72.0
     edge_resolve_limit: int = 200
+    # Rebuild the expensive edge research view (all resolved candidates,
+    # conditional tables, family lift) only when new evidence resolved or at
+    # most this often. State/classification still updates on new evidence, so
+    # allocation is never stale beyond one resolution cycle.
+    edge_recompute_seconds: int = 300
     candidate_dedupe_min: int = 30     # one candidate per strategy/symbol/side per window
     candidate_log_limit: int = 20000
     # Allocation caps per evidence state (fraction of the normal max weight).
@@ -232,8 +237,11 @@ class Settings:
     # periods), each compared against a random-entry null baseline.
     wfo_folds: int = 3
     wfo_null_seeds: int = 1
-    # Archive top-of-book snapshots for future microstructure backtests.
+    # Archive top-of-book snapshots for future microstructure backtests. The
+    # table is pruned to `book_snapshot_limit` rows so continuous local
+    # operation cannot grow the database without bound.
     book_archive_seconds: int = 300
+    book_snapshot_limit: int = 200000
     # Opportunity funnel / rejected-signal evidence: bounded history so the
     # database stays lightweight while still answering "why no trade?".
     funnel_history_limit: int = 500

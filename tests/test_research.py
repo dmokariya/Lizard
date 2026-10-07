@@ -191,6 +191,16 @@ class StoreCandidateTests(unittest.TestCase):
         finally:
             engine2.close()
 
+    def test_book_snapshots_are_bounded(self):
+        for i in range(10):
+            self.store.record_book_snapshots(
+                f"2026-01-01T00:00:{i:02d}+00:00",
+                [{"symbol": "BTCUSD", "best_bid": 100.0 + i, "best_ask": 101.0 + i,
+                  "bid_size": 1.0, "ask_size": 1.0}], limit=5)
+        rows = self.store.book_snapshots(limit=100)
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[0]["best_bid"], 109.0)  # newest kept
+
     def test_reset_learning_clears_research_evidence(self):
         self.store.record_candidates([{"at": datetime.now(timezone.utc).isoformat(),
                                        "strategy": "OrderFlow", "symbol": "BTCUSD",
@@ -299,6 +309,51 @@ class EngineResearchTests(unittest.TestCase):
         row = self.engine.store.candidate_rows(resolved=True)[0]
         self.assertIsNotNone(row["fwd_4h"])
 
+    def test_edge_recompute_is_event_and_interval_gated(self):
+        import time as _time
+        calls = {"n": 0}
+        orig = research.conditional_tables
+
+        def spy(rows, settings):
+            calls["n"] += 1
+            return orig(rows, settings)
+
+        research.conditional_tables = spy
+        try:
+            e = self.engine
+            e._recompute_edges(force=True)
+            self.assertEqual(calls["n"], 1)
+            # unchanged evidence, fresh interval -> skipped
+            e._last_edge_recompute = _time.monotonic()
+            e._edge_dirty = False
+            e._recompute_edges()
+            self.assertEqual(calls["n"], 1)
+            # new evidence marks dirty -> recompute
+            e._edge_dirty = True
+            e._recompute_edges()
+            self.assertEqual(calls["n"], 2)
+            # interval elapsed -> recompute even without new evidence
+            e._edge_dirty = False
+            e._last_edge_recompute = _time.monotonic() - self.s.edge_recompute_seconds - 1
+            e._recompute_edges()
+            self.assertEqual(calls["n"], 3)
+        finally:
+            research.conditional_tables = orig
+
+    def test_resolve_candidates_returns_new_count(self):
+        now = datetime.now(timezone.utc)
+        at = now - timedelta(hours=6)
+        self.engine.store.record_candidates([{
+            "at": at.isoformat(), "strategy": "MomentumRider", "symbol": "BTCUSD",
+            "side": "long", "entry_ref": 100.0, "stop_price": 95.0, "target_price": 110.0,
+            "accepted": 1, "families": json.dumps(["price"])}])
+        start = at.timestamp()
+        bars = [{"time": start + 3600 * (i + 1), "open": 100.0, "high": 100.4,
+                 "low": 99.9, "close": 100.2} for i in range(6)]
+        self.engine.market.candles_since = lambda *a, **k: {"BTCUSD": bars}
+        self.assertEqual(self.engine._resolve_candidates(), 1)
+        self.assertEqual(self.engine._resolve_candidates(), 0)
+
     def test_daily_evidence_logs_once_per_day(self):
         self.engine._recompute_edges()
         self.engine.store.set_meta("evidence_daily_at", "")
@@ -347,6 +402,22 @@ class EngineResearchTests(unittest.TestCase):
         view = self.engine.edge_view()
         self.assertTrue(view["enabled"])
         self.assertTrue(any(s["strategy"] == "MomentumRider" for s in view["strategies"]))
+
+
+class SingleInstanceTests(unittest.TestCase):
+    def test_exclusive_flock_blocks_a_second_engine(self):
+        import fcntl
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "lizard.db.lock")
+        first = open(path, "w")
+        fcntl.flock(first, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        second = open(path, "w")
+        with self.assertRaises(OSError):
+            fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Releasing the first frees the lock for a restart.
+        first.close()
+        fcntl.flock(second, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        second.close()
 
 
 if __name__ == "__main__":

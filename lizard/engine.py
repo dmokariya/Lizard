@@ -92,6 +92,8 @@ class Engine:
         self._pass_candidates: list[dict] = []
         self._last_candidate: dict[tuple[str, str, str], datetime] = {}
         self._last_edge_resolve: float = 0.0
+        self._last_edge_recompute: float = 0.0
+        self._edge_dirty: bool = True
         self._edge_states: dict[str, dict] = self.store.edge_states()
         self._edge_view: dict = {"enabled": False, "strategies": [], "conditional": [],
                                  "family_lift": [], "summary": {}}
@@ -352,7 +354,8 @@ class Engine:
             if (t.get("best_bid") or 0) > 0 and (t.get("best_ask") or 0) > 0
         ]
         if rows:
-            self.store.record_book_snapshots(datetime.now(timezone.utc).isoformat(), rows)
+            self.store.record_book_snapshots(datetime.now(timezone.utc).isoformat(), rows,
+                                             limit=self.s.book_snapshot_limit)
         self._last_book_archive = now
 
     def set_trading(self, enabled: bool) -> None:
@@ -397,6 +400,8 @@ class Engine:
         self._edge_states = {}
         self._edge_view = {"enabled": False, "strategies": [], "conditional": [],
                            "family_lift": [], "summary": {}}
+        self._edge_dirty = True
+        self._last_edge_recompute = 0.0
         log.warning("LEARNING RESET -> epoch %s (preserved: %s)", info["epoch"], before)
         return {"ok": True, **info, "preserved": before}
 
@@ -475,6 +480,8 @@ class Engine:
             self._edge_states = {}
             self._edge_view = {"enabled": False, "strategies": [], "conditional": [],
                                "family_lift": [], "summary": {}}
+            self._edge_dirty = True
+            self._last_edge_recompute = 0.0
             log.info("reset: learning history and paper account cleared")
 
     def _context(self, cls, sym: str, ticker: dict | None, funding: dict[str, list[float]]) -> dict:
@@ -805,12 +812,15 @@ class Engine:
             "hyp_net": fwd["fwd_1h"] - cost,
         }
 
-    def _resolve_candidates(self) -> None:
+    def _resolve_candidates(self) -> int:
+        """Resolve forward outcomes for candidates older than the horizon.
+        Returns the number newly resolved so the caller can invalidate the
+        (expensive) edge research view only when evidence actually changed."""
         if not self.s.edge_research_enabled:
-            return
+            return 0
         now = time.monotonic()
         if now - self._last_edge_resolve < self.s.edge_resolve_seconds:
-            return
+            return 0
         self._last_edge_resolve = now
         # Wait for one closed exit-resolution bar past the 4h horizon so the 4h
         # price exists when the candidate is selected for resolution.
@@ -821,9 +831,9 @@ class Engine:
             pending = self.store.pending_candidates(horizon, lookup, self.s.edge_resolve_limit)
         except Exception as exc:  # noqa: BLE001
             log.debug("pending candidates read failed: %s", exc)
-            return
+            return 0
         if not pending:
-            return
+            return 0
         symbols = sorted({c["symbol"] for c in pending})
         epochs = []
         for c in pending:
@@ -832,28 +842,40 @@ class Engine:
             except (TypeError, ValueError):
                 continue
         if not epochs:
-            return
+            return 0
         try:
             bars_by_sym = self.market.candles_since(
                 symbols, self.s.exit_resolution,
                 int(min(epochs)) - 60, int(datetime.now(timezone.utc).timestamp()) + 60)
         except Exception as exc:  # noqa: BLE001
             log.debug("candidate resolution candles failed: %s", exc)
-            return
+            return 0
         resolved = []
         for c in pending:
             outcome = self._forward_outcome(c, bars_by_sym.get(c["symbol"]) or [])
             if outcome is None:
                 continue
             resolved.append({**outcome, "id": c["id"]})
-        if resolved:
-            try:
-                self.store.resolve_candidates(resolved)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("candidate resolution write failed: %s", exc)
+        if not resolved:
+            return 0
+        try:
+            self.store.resolve_candidates(resolved)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("candidate resolution write failed: %s", exc)
+            return 0
+        return len(resolved)
 
-    def _recompute_edges(self) -> None:
+    def _recompute_edges(self, force: bool = False) -> None:
+        """Rebuild classification + research tables. This scans all resolved
+        candidates and is the most expensive recurring work in a pass, so it is
+        skipped unless new evidence resolved, `force` is set, or the bounded
+        interval elapsed. States still update on every resolution, so allocation
+        is never stale by more than one resolution cycle."""
         if not self.s.edge_research_enabled:
+            return
+        now = time.monotonic()
+        if (not force and not self._edge_dirty
+                and now - self._last_edge_recompute < self.s.edge_recompute_seconds):
             return
         rows = self.store.candidate_rows(resolved=True, limit=self.s.candidate_log_limit)
         by_strategy: dict[str, list[dict]] = {}
@@ -886,11 +908,13 @@ class Engine:
             "conditional": research.conditional_tables(rows, self.s),
             "family_lift": research.family_lift(rows),
         }
+        self._edge_dirty = False
+        self._last_edge_recompute = now
 
     def edge_view(self) -> dict:
         if not self._edge_view.get("enabled"):
             try:
-                self._recompute_edges()
+                self._recompute_edges(force=True)
             except Exception as exc:  # noqa: BLE001
                 log.debug("edge view build failed: %s", exc)
         return self._edge_view
@@ -1166,7 +1190,8 @@ class Engine:
         self.refresh_desk()
         if self.s.edge_research_enabled:
             self._flush_candidates()
-            self._resolve_candidates()
+            if self._resolve_candidates():
+                self._edge_dirty = True
             self._recompute_edges()
             self._log_daily_evidence()
         self._finish_funnel()

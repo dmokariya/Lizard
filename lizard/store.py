@@ -1118,8 +1118,10 @@ class Store:
         result["params"] = json.loads(row["params"])
         return result
 
-    def record_book_snapshots(self, at: str, rows: list[dict]) -> None:
-        """Archive top-of-book snapshots (for future microstructure backtests)."""
+    def record_book_snapshots(self, at: str, rows: list[dict], limit: int = 0) -> None:
+        """Archive top-of-book snapshots (for future microstructure backtests).
+        `limit` (>0) bounds the table by keeping the most recent rows so
+        continuous local operation cannot grow the database without bound."""
         if not rows:
             return
         with self._lock:
@@ -1129,6 +1131,12 @@ class Store:
                 [(at, r["symbol"], r.get("best_bid", 0.0), r.get("best_ask", 0.0),
                   r.get("bid_size", 0.0), r.get("ask_size", 0.0)) for r in rows],
             )
+            if limit > 0:
+                self.conn.execute(
+                    "DELETE FROM book_snapshots WHERE id NOT IN"
+                    " (SELECT id FROM book_snapshots ORDER BY id DESC LIMIT ?)",
+                    (limit,),
+                )
             self.conn.commit()
 
     def book_snapshots(self, symbol: str | None = None, limit: int = 1000) -> list[dict]:

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import fcntl
 import logging
+import os
 import sys
 import time
 
@@ -77,6 +79,27 @@ def main(argv: list[str] | None = None) -> int:
         print(result)
         engine.close()
         return 0 if result["public"] else 1
+
+    # Single authoritative engine per machine: an exclusive advisory lock on a
+    # file next to the database. flock is released automatically when the
+    # process dies, so a crash can never leave a stale lock that blocks restart.
+    # Admin commands (--check/--reset/--reset-learning/--rebase-baseline) return
+    # above and are unaffected; this guards the trading engine and --once.
+    lock_path = f"{settings.db_path}.lock"
+    lock_handle = open(lock_path, "a")
+    try:
+        fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Only the holder writes the pid, and without truncating first so a
+        # refused second instance cannot clobber it.
+        lock_handle.seek(0)
+        lock_handle.truncate()
+        lock_handle.write(str(os.getpid()))
+        lock_handle.flush()
+    except OSError:
+        log.error("another Lizard engine already holds %s — refusing to start a second "
+                  "trading instance", lock_path)
+        engine.close()
+        return 1
 
     if not settings.api_key or "your" in settings.api_key.lower():
         log.warning("Delta API key not set — signed read endpoints will fail. Public data still works.")
