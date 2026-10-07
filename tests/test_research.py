@@ -299,6 +299,16 @@ class EngineResearchTests(unittest.TestCase):
         row = self.engine.store.candidate_rows(resolved=True)[0]
         self.assertIsNotNone(row["fwd_4h"])
 
+    def test_daily_evidence_logs_once_per_day(self):
+        self.engine._recompute_edges()
+        self.engine.store.set_meta("evidence_daily_at", "")
+        with self.assertLogs("lizard.engine", level="INFO") as cm:
+            self.engine._log_daily_evidence()
+        self.assertTrue(any("EVIDENCE" in line for line in cm.output))
+        today = datetime.now(timezone.utc).date().isoformat()
+        self.assertEqual(self.engine.store.get_meta("evidence_daily_at"), today)
+        self.engine._log_daily_evidence()  # same day -> no-op, no raise
+
     def test_edge_allocation_only_acts_on_adequate_evidence(self):
         self.engine._regime = "neutral"
         self.engine._edge_states = {}

@@ -895,6 +895,38 @@ class Engine:
                 log.debug("edge view build failed: %s", exc)
         return self._edge_view
 
+    def _log_daily_evidence(self) -> None:
+        """At most once per UTC day, print a compact one-liner + per-strategy
+        read of the forward evidence and current states to the log, so progress
+        can be seen without opening the dashboard. Durable across restart via
+        meta, so a restart does not spam it."""
+        today = datetime.now(timezone.utc).date().isoformat()
+        if self.store.get_meta("evidence_daily_at") == today:
+            return
+        try:
+            summary = self.store.candidate_summary()
+            strategies = [s for s in self._edge_view.get("strategies", []) if s.get("samples")]
+            strategies.sort(key=lambda s: s.get("expectancy", 0.0), reverse=True)
+            states: dict[str, int] = {}
+            for s in self._edge_view.get("strategies", []):
+                states[s["state"]] = states.get(s["state"], 0) + 1
+            trades = self.store.today_summary(self.s.pnl_day_offset_hours)
+            log.info(
+                "EVIDENCE %s candidates=%d resolved=%d accepted=%d | today trades=%d net=$%.2f "
+                "| states=%s",
+                today, summary["candidates"], summary["resolved"], summary["accepted"],
+                trades["trades"], trades["net_pnl"],
+                ",".join(f"{k}:{v}" for k, v in sorted(states.items())))
+            for st in strategies:
+                pf = "inf" if st.get("profit_factor") is None else f"{st['profit_factor']:.2f}"
+                log.info(
+                    "EVIDENCE   %-15s n=%-4d days=%d fwd_exp=%+.3f%% win=%.0f%% PF=%s state=%s",
+                    st["strategy"], st["samples"], st["active_days"], st["expectancy"] * 100,
+                    st["win_rate"] * 100, pf, st["state"])
+            self.store.set_meta("evidence_daily_at", today)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("daily evidence log failed: %s", exc)
+
     def _cooling(self, name: str, sym: str) -> bool:
         if self.s.reentry_cooldown_min <= 0 or name == "RandomScout":
             return False
@@ -1131,6 +1163,7 @@ class Engine:
             self._flush_candidates()
             self._resolve_candidates()
             self._recompute_edges()
+            self._log_daily_evidence()
         self._finish_funnel()
         self.last_pass_at = datetime.now(timezone.utc)
 
