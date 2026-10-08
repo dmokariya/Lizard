@@ -12,9 +12,11 @@ import hashlib
 import json
 import logging
 import math
+import os
 import random
 import re
 import statistics
+import tempfile
 import time
 from collections import Counter
 from pathlib import Path
@@ -49,11 +51,11 @@ class RecBroker(_Base):
         return f
 
 
-bt.PaperBroker = RecBroker
-
 # Quantify the pessimistic stop assumption in scan_bars: when a single bar
 # touches both the stop and the target, the exit is booked as a stop. We count
-# stop-exits whose holding window touched the target at least once.
+# stop-exits whose holding window touched the target at least once. The counting
+# scanner is installed only for the duration of a variant (see run_variant), so
+# importing this module never mutates the shared backtest module.
 _orig_scan = bt.scan_bars
 _AMB = {"stop_exits": 0, "stop_but_target_touched": 0}
 
@@ -80,9 +82,6 @@ def _scan_counting(pos, bars, opened_ts, settings):
                 _AMB["stop_but_target_touched"] += 1
                 break
     return res
-
-
-bt.scan_bars = _scan_counting
 
 
 def _hash(data) -> str:
@@ -189,34 +188,30 @@ def run_variant(label: str, settings, symbols, bars, specs, funding, regimes_arr
     ending in " s<N>" sets the RNG seed — run several seeds per config, single
     null draws are noisy."""
     null = label.startswith("null ")
-    saved_gen: dict = {}
-    saved_xs = None
-    t0 = time.time()
+    seed = None
     if null:
         m = re.search(r" s(\d+)$", label)
-        random.seed(int(m.group(1)) if m else 12345)
-        for name in (*bt._BACKTEST_STRATEGIES, "FundingFarmer"):
-            cls = STRATEGIES[name]
-            saved_gen[name] = cls.generate
-            cls.generate = (lambda nm: (
-                lambda self, symbol, b, s, context=None: _null_signal(nm, symbol, b, s)
-            ))(name)
-        saved_xs = bt._walk_cross_section
-        bt._walk_cross_section = _null_walk_cross_section
+        seed = int(m.group(1)) if m else 12345
+    t0 = time.time()
+    _AMB["stop_exits"] = 0
+    _AMB["stop_but_target_touched"] = 0
+    # Install the diagnostic scanner only for this run and restore it after, so
+    # importing/running the harness never leaves a mutated shared module.
+    prev_scan = bt.scan_bars
+    bt.scan_bars = _scan_counting
     try:
+        holder: dict = {}
         res = bt.run_backtest(settings, symbols, bars, specs,
                               funding_by_sym=funding, _regimes=regimes_arr,
-                              spread_bps_by_sym=spread_bps_by_sym)
+                              spread_bps_by_sym=spread_bps_by_sym, broker_out=holder,
+                              broker_factory=RecBroker, null=null, seed=seed)
     finally:
-        if null:
-            for name, gen in saved_gen.items():
-                STRATEGIES[name].generate = gen
-            bt._walk_cross_section = saved_xs
-    broker = bt._LAST_BROKER
+        bt.scan_bars = prev_scan
+    broker = holder["broker"]
     return {"label": label, "secs": round(time.time() - t0, 1), **summarize(res, broker)}
 
 
-def _null_signal(name: str, symbol: str, bars: list[dict], settings) -> list:
+def _null_signal(name: str, symbol: str, bars: list[dict], settings, rng=None) -> list:
     """Coin-flip direction with the same stop/target geometry the real strategy
     would have had (ATR stop; FundingFarmer keeps its wider funding stop)."""
     if len(bars) < settings.atr_period + 2:
@@ -230,7 +225,7 @@ def _null_signal(name: str, symbol: str, bars: list[dict], settings) -> list:
         return []
     entry = float(close[-1])
     mult = settings.funding_stop_mult if name == "FundingFarmer" else settings.atr_stop_mult
-    side = random.choice(["long", "short"])
+    side = (rng or random).choice(["long", "short"])
     stop = entry - mult * atr_val if side == "long" else entry + mult * atr_val
     dist = abs(entry - stop)
     target = entry + settings.reward_risk * dist if side == "long" else entry - settings.reward_risk * dist
@@ -379,7 +374,10 @@ EXTRA += [
 
 
 def main():
-    s = load_settings()
+    # The harness is offline and must never migrate or recover the production
+    # journal: run it against an isolated throwaway database.
+    s = dataclasses.replace(load_settings(),
+                            db_path=os.path.join(tempfile.mkdtemp(prefix="lizard-sweep-"), "sweep.db"))
     eng = Engine(s)
     CACHE.mkdir(parents=True, exist_ok=True)
     results: list[dict] = []

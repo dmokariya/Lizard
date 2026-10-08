@@ -164,19 +164,26 @@ falls back to `DELTA_PROXY_URL`.
 ## Configuration
 
 Edit `lizard/config.py` for strategy tuning: `starting_equity` (10,000 — initial wallet),
-`risk_pct` (default 2%), `reward_risk` (2.0),
+`risk_pct` (default 2%), `reward_risk` (1.0),
 `max_open_positions` (100 soft cap — the leverage bound is what limits the book),
 `max_total_leverage` (5x), `max_drawdown_pct` (25% soft pause on new entries),
 `max_drawdown_from_peak_pct` (45% hard flatten + halt),
 `universe_size`, `min_sample_size` (10), `promotion_days` (10), `promote_profit_factor` (1.2),
-`max_open_per_strategy` (20), `random_reserve` (5), `notional_frac` (0.25 — 20 positions at 5x),
-the exit knobs `trail_trigger_r` (1.0) / `trail_distance_r` (0.75) and `max_holding_hours` (6h
-time-exit), the cost-aware entry knobs `reentry_cooldown_min` (15) / `min_risk_cost_mult` (3),
+`max_open_per_strategy` (20), `random_reserve` (1), `notional_frac` (0.25 — 20 positions at 5x),
+the exit knobs `trail_trigger_r` (2.5) / `trail_distance_r` (1.5) and `max_holding_hours` (24h
+time-exit), the cost-aware entry knobs `reentry_cooldown_min` (15) / `min_risk_cost_mult` (8.0),
 the learning knobs `learning_weight` (0.25) / `explore_epsilon` (0.2), the self-tuning knobs
 `tune_target_capture` (0.5) / `tune_min_mult` (1.0) / `tune_max_mult` (3.5), the regime knobs
 `trend_ma` (200) / `atr_period` (14), ATR/RSI/BB periods, the intraday timeframe
 set (`1m`, `5m`, `15m`), and the funding-extreme knobs `funding_zscore_period` (20) /
 `funding_zscore` (2.0).
+
+The risk/book, exit, entry-cost, learning-sample and daily-PnL-boundary knobs are also
+overridable from the environment (see `.env.example`), with `LIZARD_PNL_DAY_OFFSET_HOURS`
+setting the fixed offset from UTC midnight that defines the PnL/learning day (5.5 for IST).
+Strategies whose null-prior backtest is reliably worse than coin-flip entries are hard-benched
+via `bench_strategies` (currently TrendTrail, GoldenCross, ReversionReaper); they still manage
+and exit whatever they already hold but take no new positions.
 
 ## Realism model
 

@@ -26,12 +26,13 @@ def engine_for(tmp, **over):
     return Engine(dataclasses.replace(s, **kwargs))
 
 
-def live_pos(client_id="sub-1", state=lc.SUBMITTED, exit_ref=0.0, opened_at="2024-01-01T00:00:00+00:00"):
+def live_pos(client_id="sub-1", state=lc.SUBMITTED, exit_ref=0.0, opened_at="2024-01-01T00:00:00+00:00",
+             venue="live"):
     return Position(symbol="BTCUSD", strategy="MomentumRider", side="long", qty=1,
                     entry_price=100.0, stop_price=95.0, target_price=110.0,
                     contract_value=1.0, notional=100.0, entry_fee=0.0,
                     opened_at=opened_at, reason="r", updated_at=opened_at,
-                    client_id=client_id, state=state, venue="live", exit_ref=exit_ref)
+                    client_id=client_id, state=state, venue=venue, exit_ref=exit_ref)
 
 
 class HealthTests(unittest.TestCase):
@@ -94,7 +95,7 @@ class RestartEdgeTests(unittest.TestCase):
 
     def test_restart_during_intent_rolls_back_without_ghost(self):
         store = Store(self.settings.db_path)
-        store.save_position(live_pos(state=lc.INTENT, client_id="intent-1"))
+        store.save_position(live_pos(state=lc.INTENT, client_id="intent-1", venue="paper"))
         store.close()
         e = Engine(self.settings)
         self.assertNotIn("BTCUSD", e.broker.positions)

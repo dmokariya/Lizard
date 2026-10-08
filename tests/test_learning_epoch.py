@@ -133,6 +133,20 @@ class LearningEpochStoreTests(unittest.TestCase):
         self.assertEqual(reopened.load_positions()[0]["learning_eligible"], 0)
         reopened.close()
 
+    def test_post_epoch_open_position_remains_eligible_on_reopen(self):
+        self.store.reset_learning()
+        p = position("post-restart")
+        p.opened_at = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        self.store.save_position(p)
+        self.store.conn.execute("UPDATE positions SET learning_eligible = 0")
+        self.store.conn.commit()
+        wallet = self.store.wallet_summary(10000)
+        self.store.close()
+        reopened = Store(self.path)
+        self.assertEqual(reopened.load_positions()[0]["learning_eligible"], 1)
+        self.assertEqual(reopened.wallet_summary(10000), wallet)
+        reopened.close()
+
     def test_first_learning_trade_needs_both_open_and_close_after_epoch(self):
         self.store.reset_learning()
         future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()

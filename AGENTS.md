@@ -52,5 +52,14 @@ uv run lizard             # daemon + dashboard at http://127.0.0.1:4002
 uv run lizard --reset     # wipe learning history
 ```
 
-Run `uv run python -m compileall -q lizard` after edits. There is no test suite; verify by running
-`--once` and checking the dashboard renders the change.
+Run `uv run python -m compileall -q lizard` after edits and `uv run python -m unittest discover -s tests -q`
+(the suite is the regression gate). Offline behaviour can be checked with `--once` plus the
+dashboard; avoid repeated authenticated calls.
+
+## Evidence model
+
+- Execution is scored per model (`exchange`, `taker_sim`, `maker_sim`); recovery, learning and
+  paper PnL are isolated by venue+model, and theoretical maker evidence can never promote capital.
+- The null-prior bench (`Settings.bench_strategies`) hard-gates strategies whose backtest
+  expectancy is reliably worse than random; currently TrendTrail, GoldenCross, ReversionReaper.
+- Learning uses consecutive-day evidence in the current regime only (no cross-regime fallback).

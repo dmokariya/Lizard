@@ -15,7 +15,8 @@ from .config import Settings
 from .delta_client import DeltaClient
 from .delta_desk import DeltaDesk
 from .feed import DeltaFeed
-from .exits import excursions, scan_bars
+from .exits import excursions, scan_bars, scan_exit
+from .execution import MODEL_VERSION, RES_SECONDS, geometry, round_trip_cost, complete_bars, covers, reserved_notional
 from . import funnel
 from .learning import apply_backtest_prior, plan, tuned_exits
 from .lifecycle import (
@@ -63,14 +64,23 @@ class Engine:
         self.market = Market(self.client, settings)
         self.desk = DeltaDesk(self.client, settings)
         self.feed = DeltaFeed(self.client, settings)
-        self.store = Store(settings.db_path)
+        self.execution_model = "exchange" if settings.live_trading else f"{settings.fill_mode}_sim"
+        self.store = Store(settings.db_path, execution_model=self.execution_model)
         self.broker: PaperBroker | LiveBroker = self._make_broker(settings)
         self.last_pass_at: datetime | None = None
-        self.trading_enabled = True
+        self.trading_enabled = self._load_trading_enabled()
         self._derisked = False
         self._reset_pending = False
+        # Operator actions are queued by the HTTP thread and applied only on the
+        # engine thread between passes, so a request never mutates broker/store
+        # state concurrently with a scan.
+        self._actions: list[dict] = []
+        self._action_log: dict[int, dict] = {}
+        self._action_seq = 0
         self._last_tickers: dict[str, dict] = {}
-        self._cooldown_until: dict[tuple[str, str], datetime] = {}
+        self._quote_at: dict[str, datetime] = {}
+        self._exit_status: dict = {"at": None, "errors": {}}
+        self._cooldown_until: dict[tuple[str, str], datetime] = self._load_cooldowns()
         self._skips: dict[str, int] = {"cooldown": 0, "width": 0, "risk": 0}
         self._regime: str = "neutral"
         self._regime_confidence: float = 0.0
@@ -82,8 +92,11 @@ class Engine:
                                         "paper_balance": None, "drift": None, "error": None}
         self._backtest_latest: dict | None = self.store.backtest_latest()
         self._backtest_running: bool = False
+        self._backtest_error: str | None = None
+        self._backtest_epoch: str | None = None
         self._wfo_latest: dict | None = self._load_wfo_latest()
         self._wfo_running: bool = False
+        self._wfo_error: str | None = None
         self._last_book_archive: float = 0.0
         self._peak_equity: float = 0.0
         self._funnel: dict[str, int] = funnel.empty()
@@ -151,7 +164,7 @@ class Engine:
     def _make_broker(self, settings: Settings):
         if settings.live_trading:
             return LiveBroker(self.desk, settings)
-        wallet = self.store.wallet_summary(settings.starting_equity)
+        wallet = self.store.wallet_summary(settings.starting_equity, self.execution_model)
         return PaperBroker(settings, starting_equity=wallet["balance"],
                            realized=wallet["realized_pnl"])
 
@@ -186,7 +199,34 @@ class Engine:
             kind=row["kind"] or "EDGE", execution_model=row["execution_model"],
             learning_eligible=bool(row["learning_eligible"]),
             partial_exit_pnl=row.get("partial_exit_pnl") or 0.0,
+            original_qty=row.get("original_qty") or 0,
+            requested_qty=row.get("requested_qty") or 0,
+            filled_qty=row.get("filled_qty") or 0,
+            entry_pending=row.get("entry_pending") or 0,
+            original_notional=row.get("original_notional") or 0,
+            partial_exit_value=row.get("partial_exit_value") or 0,
+            funding_cost=row.get("funding_cost") or 0,
+            funding_source=row.get("funding_source"),
+            timestamp_source=row.get("timestamp_source"),
+            best_price=row.get("best_price"),
+            worst_price=row.get("worst_price"),
+            mfe=row.get("mfe") or 0,
+            mae=row.get("mae") or 0,
+            last_exit_scan_ts=row.get("last_exit_scan_ts") or 0,
+            trail_trigger_r=row.get("trail_trigger_r"),
+            trail_distance_r=row.get("trail_distance_r"),
         )
+
+    def _row_belongs_to_current_model(self, row: dict) -> bool:
+        """True when a journal row is ours to recover. A paper row with a legacy
+        NULL model is adopted into the current SIM model (it is local state and
+        never touched the exchange); a live row must match venue+model exactly,
+        because guessing ownership of real exchange exposure is unsafe."""
+        if row["venue"] != self.broker.venue:
+            return False
+        if self.s.live_trading:
+            return row["execution_model"] == self.execution_model
+        return row["execution_model"] in (None, "paper", self.execution_model)
 
     def recover_state(self) -> None:
         """Rebuild in-flight positions from the durable journal so a restart,
@@ -194,19 +234,31 @@ class Engine:
         next pass reconciles against Delta, which remains the source of truth;
         in paper mode this persisted state *is* the source of truth."""
         if not self.s.live_trading:
+            # A paper INTENT was never submitted to an exchange, so it is always
+            # safe to roll back regardless of which SIM model wrote it.
             for row in self.store.load_positions((INTENT,)):
+                if row["venue"] != "paper":
+                    continue
                 self.store.log_event(row["client_id"], REJECTED, "rolled back unsubmitted intent")
                 self.store.delete_position(row["client_id"])
-        recovered = self.store.load_positions(_RECOVERABLE)
+        recovered = [r for r in self.store.load_positions(_RECOVERABLE)
+                     if self._row_belongs_to_current_model(r)]
         for row in recovered:
             pos = self._row_to_position(row)
+            existing = self.broker.positions.get(pos.symbol)
+            if existing is not None:
+                # Re-recovery of the same durable identity is idempotent; only a
+                # different owner for the same symbol is a real conflict.
+                if existing.client_id == pos.client_id:
+                    continue
+                raise RuntimeError(f"duplicate durable ownership for {pos.symbol}; reconcile journal first")
             self.broker.positions[pos.symbol] = pos
         if not self.broker.positions:
             return
         if not self.s.live_trading:
             # Entry fees were deducted from equity when the positions opened and
             # are not in realized PnL, so restore that deduction for parity.
-            self.broker.equity -= self.store.open_entry_fees()
+            self.broker.equity -= self.store.open_entry_fees(self.broker.venue, self.execution_model)
         log.info("recovered %d in-flight position(s) from journal", len(self.broker.positions))
 
     def close(self) -> None:
@@ -246,6 +298,8 @@ class Engine:
         if self._wfo_running:
             return {"ok": False, "error": "walk-forward already running"}
         self._wfo_running = True
+        self._wfo_error = None
+        epoch = self.store.learning_epoch()
         try:
             symbols = self.market.symbols()
             if not symbols:
@@ -256,6 +310,9 @@ class Engine:
             wfo = run_walk_forward(self.s, symbols, bars, specs, funding_by_sym=funding,
                                    folds=self.s.wfo_folds, fill_mode="taker",
                                    null_seeds=self.s.wfo_null_seeds)
+            if self.store.learning_epoch() != epoch:
+                log.warning("walk-forward discarded: learning epoch changed mid-run")
+                return {"ok": False, "error": "learning epoch changed mid-run"}
             self._wfo_latest = wfo
             try:
                 self.store.set_meta("walk_forward_latest", json.dumps(wfo))
@@ -263,6 +320,10 @@ class Engine:
                 log.debug("walk-forward persist failed: %s", exc)
             log.info("walk-forward complete: %d symbols, %d folds", len(symbols), self.s.wfo_folds)
             return {"ok": True, "walk_forward": wfo}
+        except Exception as exc:  # noqa: BLE001
+            self._wfo_error = str(exc)
+            log.warning("walk-forward failed: %s", exc)
+            return {"ok": False, "error": str(exc)}
         finally:
             self._wfo_running = False
 
@@ -271,6 +332,8 @@ class Engine:
         if self._backtest_running:
             return {"ok": False, "error": "backtest already running"}
         self._backtest_running = True
+        self._backtest_error = None
+        self._backtest_epoch = self.store.learning_epoch()
         try:
             symbols = self.market.symbols()
             if not symbols:
@@ -308,9 +371,16 @@ class Engine:
                 result, {"days": self.s.backtest_days, "resolution": self.s.backtest_resolution,
                          "symbols": len(symbols), "notional": self.s.backtest_notional}
             )
+            if self.store.learning_epoch() != self._backtest_epoch:
+                log.warning("backtest discarded: learning epoch changed mid-run")
+                return {"ok": False, "error": "learning epoch changed mid-run"}
             self._backtest_latest = result
             log.info("backtest complete: %d symbols, %d days", len(symbols), self.s.backtest_days)
             return {"ok": True, "backtest": result}
+        except Exception as exc:  # noqa: BLE001
+            self._backtest_error = str(exc)
+            log.warning("backtest failed: %s", exc)
+            return {"ok": False, "error": str(exc)}
         finally:
             self._backtest_running = False
 
@@ -332,8 +402,6 @@ class Engine:
                 base = float(alloc.get("weight", 0.0) or 0.0)
                 if not edge.get("data_adequate"):
                     weight = base
-                elif state in ("VALIDATING", "EDGE") and alloc.get("state") == "learning":
-                    weight = min(max(base, cap), 1.0)
                 else:
                     weight = min(base, cap)
                 alloc["edge_state"] = state
@@ -341,6 +409,11 @@ class Engine:
                 alloc["weight"] = round(weight, 3)
                 if abs(weight - base) > 1e-9:
                     alloc["reason"] += f" · edge {state} cap {cap:.2f}"
+        if self.execution_model == "maker_sim":
+            for alloc in allocs.values():
+                alloc["state"] = "learning"
+                alloc["weight"] = min(alloc["weight"], self.s.learning_weight)
+                alloc["reason"] += " · theoretical maker evidence cannot promote capital"
         return allocs
 
     def _archive_book(self, tickers: dict[str, dict]) -> None:
@@ -359,12 +432,99 @@ class Engine:
                                              limit=self.s.book_snapshot_limit)
         self._last_book_archive = now
 
+    def _durable_key(self, name: str) -> str:
+        return f"{name}:{self.execution_model}"
+
+    def _load_trading_enabled(self) -> bool:
+        raw = self.store.get_meta(self._durable_key("trading_enabled"))
+        return True if raw is None else raw == "1"
+
+    def _save_trading_enabled(self) -> None:
+        self.store.set_meta(self._durable_key("trading_enabled"), "1" if self.trading_enabled else "0")
+
+    def _load_cooldowns(self) -> dict[tuple[str, str], datetime]:
+        raw = self.store.get_meta(self._durable_key("cooldowns"))
+        out: dict[tuple[str, str], datetime] = {}
+        if not raw:
+            return out
+        try:
+            now = datetime.now(timezone.utc)
+            for key, stamp in json.loads(raw).items():
+                name, _, sym = key.partition("||")
+                dt = datetime.fromisoformat(stamp)
+                if dt > now:
+                    out[(name, sym)] = dt
+        except (ValueError, TypeError):
+            pass
+        return out
+
+    def _save_cooldowns(self) -> None:
+        data = {f"{n}||{s}": dt.isoformat() for (n, s), dt in self._cooldown_until.items()}
+        self.store.set_meta(self._durable_key("cooldowns"), json.dumps(data))
+
     def set_trading(self, enabled: bool) -> None:
         self.trading_enabled = bool(enabled)
+        self._save_trading_enabled()
         log.info("trading %s", "enabled" if self.trading_enabled else "stopped")
 
     def request_reset(self) -> None:
         self._reset_pending = True
+
+    def queue_action(self, kind: str, **params) -> dict:
+        """Enqueue an operator action for the engine thread. Returns the action
+        with a `queued` status; it is applied by `drain_actions()` between passes,
+        so no HTTP request ever mutates broker/store state mid-scan."""
+        self._action_seq += 1
+        action = {"id": self._action_seq, "kind": kind, "status": "queued",
+                  "at": datetime.now(timezone.utc).isoformat(), "params": params,
+                  "result": None, "error": None}
+        self._actions.append(action)
+        self._action_log[action["id"]] = action
+        for old in sorted(self._action_log)[:-50]:
+            self._action_log.pop(old, None)
+        return action
+
+    def actions_view(self, limit: int = 25) -> list[dict]:
+        return [self._action_log[k] for k in sorted(self._action_log, reverse=True)[:limit]]
+
+    def _apply_action(self, action: dict) -> None:
+        kind = action["kind"]
+        params = action.get("params") or {}
+        try:
+            if kind == "start":
+                self.set_trading(True)
+                result = {"trading": self.trading_enabled}
+            elif kind == "stop":
+                self.set_trading(False)
+                result = {"trading": self.trading_enabled}
+            elif kind == "reset":
+                self.request_reset()
+                result = {"reset": True}
+            elif kind == "reset_learning":
+                result = self.reset_learning()
+            elif kind == "rebase_baseline":
+                result = self.rebase_risk_baseline()
+            elif kind == "deposit":
+                result = self.wallet_deposit(float(params.get("amount") or 0), str(params.get("note") or ""))
+            elif kind == "withdraw":
+                result = self.wallet_withdraw(float(params.get("amount") or 0), str(params.get("note") or ""))
+            else:
+                raise ValueError(f"unknown action: {kind}")
+            action["status"] = "applied"
+            action["result"] = result
+        except Exception as exc:  # noqa: BLE001
+            action["status"] = "error"
+            action["error"] = str(exc)
+            log.warning("action %s failed: %s", kind, exc)
+
+    def _has_unmanaged_exposure(self) -> bool:
+        """True when a full wipe would abandon real/uncertain exposure."""
+        for pos in self.broker.positions.values():
+            if pos.state == UNKNOWN:
+                return True
+            if self.s.live_trading and not is_terminal(pos.state):
+                return True
+        return False
 
     def reset_learning(self) -> dict:
         """Start a fresh forward-learning epoch without touching operational
@@ -395,6 +555,8 @@ class Engine:
             if epoch_dt is None or opened_dt < epoch_dt:
                 pos.learning_eligible = False
         self._backtest_latest = None
+        self._wfo_latest = None
+        self._pass_candidates = []
         self._tuning = {}
         self._funnel = funnel.empty()
         self._funnel_lifetime = funnel.empty()
@@ -449,7 +611,7 @@ class Engine:
         return {"ok": True, "transaction": tx, "balance": round(self.broker.equity, 2)}
 
     def wallet_view(self) -> dict:
-        summary = self.store.wallet_summary(self.s.starting_equity)
+        summary = self.store.wallet_summary(self.s.starting_equity, self.execution_model)
         return {
             "starting_equity": self.s.starting_equity,
             "balance": round(self.broker.equity, 2),
@@ -472,8 +634,16 @@ class Engine:
         return total
 
     def drain_actions(self) -> None:
+        # Apply queued operator actions first, in order, on the engine thread.
+        queued, self._actions = self._actions, []
+        for action in queued:
+            self._apply_action(action)
         if self._reset_pending:
             self._reset_pending = False
+            if self._has_unmanaged_exposure():
+                log.error("refusing full reset: live/uncertain exposure exists — "
+                          "close or reconcile owned positions first")
+                return
             self.store.reset()
             self.broker = self._make_broker(self.s)
             self._peak_equity = self.broker.equity
@@ -527,7 +697,7 @@ class Engine:
             return False
         if self.s.min_risk_cost_mult <= 0:
             return True
-        return dist / ref >= self.s.min_risk_cost_mult * self._round_trip_cost_frac()
+        return dist / ref >= self.s.min_risk_cost_mult * self._round_trip_cost_frac(ticker, ref)
 
     def _evaluate(self, cls, name: str, sym: str, bars_by_tf: dict, ticker: dict | None,
                   funding: dict[str, list[float]] | None = None,
@@ -554,12 +724,15 @@ class Engine:
                 signals = cls().generate(sym, bars, tuned, context=context)
             except Exception as exc:  # noqa: BLE001
                 log.debug("%s %s generate failed: %s", name, sym, exc)
+                if count:
+                    self._bump("evaluation_error")
                 continue
             if not signals:
                 continue
             if count:
                 self._bump("signals")
             sig = signals[0]
+            sig.timeframe = tf
             if first is None:
                 first = sig
             if not apply_cost or self._passes_cost(sig, ticker):
@@ -616,10 +789,9 @@ class Engine:
                 return (ask - bid) / 2.0
         return ref * (self.s.spread_bps / 10_000.0) / 2.0
 
-    def _round_trip_cost_frac(self) -> float:
+    def _round_trip_cost_frac(self, ticker=None, ref=0.0) -> float:
         """Round-trip execution cost (fees + slippage + spread) as a price fraction."""
-        s = self.s
-        return 2.0 * s.taker_fee + 2.0 * (s.slippage_bps / 10_000.0) + s.spread_bps / 10_000.0
+        return round_trip_cost(self.s, ref, ticker)
 
     # ---- dislocation research / contextual edge dataset ----
 
@@ -742,17 +914,22 @@ class Engine:
         feat = self._features.get(sym, {})
         ctx = research.candidate_context(feat, side, name)
         ref = self._mid(ticker, float(getattr(sig, "entry_price", 0.0) or 0.0))
-        stop = float(getattr(sig, "stop_price", 0.0) or 0.0)
+        try:
+            stop, target = geometry(sig, ref)
+        except ValueError:
+            return
         risk_frac = abs(ref - stop) / ref if ref > 0 else 0.0
         self._pass_candidates.append({
             "at": now.isoformat(), "strategy": name, "symbol": sym, "side": side,
             "regime": regime or self._regime, "entry_ref": ref, "stop_price": stop,
-            "target_price": float(getattr(sig, "target_price", 0.0) or 0.0),
+            "target_price": target,
+            "execution_spec": json.dumps({"version": MODEL_VERSION, "model": self.execution_model,
+                "timeframe": getattr(sig, "timeframe", "universe"), "settings": dataclasses.asdict(self._tuned_settings(name)) | {"api_key": "", "api_secret": "", "proxy_url": "", "ws_proxy_url": ""}}),
             "qty": int(qty), "notional": float(notional), "kind": kind,
             "accepted": 1 if accepted else 0,
             "reject_reason": reason or ("accepted" if accepted else ""),
             "reward_risk": self.s.reward_risk, "risk_frac": risk_frac,
-            "cost_frac": self._round_trip_cost_frac(),
+            "cost_frac": self._round_trip_cost_frac(ticker, ref),
             "funding_rate": feat.get("funding_rate", 0.0), "funding_z": feat.get("funding_z"),
             "rel_ret": feat.get("rel_ret"), "rel_rank": feat.get("rel_rank"),
             "mkt_rel_ret": feat.get("mkt_rel_ret"), "abs_mom": feat.get("abs_mom"),
@@ -774,105 +951,55 @@ class Engine:
             log.debug("candidate persist failed: %s", exc)
         self._pass_candidates = []
 
-    def _forward_outcome(self, row: dict, bars: list[dict]) -> dict | None:
-        """Direction-adjusted forward returns and excursions after `row.at`,
-        independent of whether the candidate was traded.
+    def _forward_outcome(self, row: dict, bars: list[dict]) -> tuple[dict | None, str]:
+        """Score one candidate along its own execution geometry.
 
-        The hypothetical net (`hyp_net`) walks the forward path to the
-        configured `edge_resolve_horizon_hours` and books the same exit the
-        engine would have: the stop first on an ambiguous bar, else the target,
-        else the horizon close. Scoring the real exit geometry (rather than a
-        fixed 1h return) is what lets carry/24h strategies be judged fairly.
-        A candidate is only finalised once every horizon (through 4h) has a
-        measurable price; if the 4h bar is not yet available, return None so the
-        row stays unresolved and is retried later rather than given a fabricated
-        outcome."""
+        Returns `(outcome, status)` where status is one of:
+        * ``resolved``    — outcome is present;
+        * ``legacy``      — no execution spec / wrong model version; retire it;
+        * ``unsupported`` — spec present but unparseable; retire it;
+        * ``waiting``     — not enough closed forward data yet; retry later.
+        """
         try:
             at = datetime.fromisoformat(row["at"]).timestamp()
+        except (TypeError, ValueError, KeyError):
+            return None, "legacy"
+        try:
+            spec = json.loads(row.get("execution_spec") or "{}")
         except (TypeError, ValueError):
-            return None
-        entry = float(row.get("entry_ref") or 0.0)
-        if entry <= 0 or not bars:
-            return None
-        direction = 1.0 if row.get("side") == "long" else -1.0
-        future = [b for b in bars if float(b.get("time", 0)) > at]
-        if not future:
-            return None
-
-        def price_at(seconds: float):
-            target = at + seconds
-            chosen = None
-            for b in future:
-                if float(b.get("time", 0)) >= target:
-                    chosen = b
-                    break
-            return float(chosen["close"]) if chosen else None
-
-        fwd = {}
-        for label, seconds in (("fwd_15m", 900.0), ("fwd_30m", 1800.0),
-                               ("fwd_1h", 3600.0), ("fwd_4h", 14400.0)):
-            price = price_at(seconds)
-            fwd[label] = (direction * (price / entry - 1.0)) if price else None
-        if fwd["fwd_1h"] is None or fwd["fwd_4h"] is None:
-            return None
-        window = [b for b in future if float(b.get("time", 0)) <= at + 14400.0]
-        if not window:
-            window = future
-        highs = [float(b["high"]) for b in window]
-        lows = [float(b["low"]) for b in window]
-        if direction > 0:
-            best, worst = max(highs), min(lows)
-        else:
-            best, worst = min(lows), max(highs)
-        cost = float(row.get("cost_frac") or 0.0)
-
-        # Hypothetical exit along the real stop/target geometry, up to the
-        # resolution horizon. Bars are oldest-first, so the first level touched
-        # is the exit; a bar spanning both is booked as the stop (pessimistic).
-        stop = float(row.get("stop_price") or 0.0)
-        target = float(row.get("target_price") or 0.0)
-        horizon = at + self.s.edge_resolve_horizon_hours * 3600.0
-        hyp_net = None
-        if stop > 0 and target > 0:
-            exit_price = None
-            for b in future:
-                if float(b.get("time", 0)) > horizon:
-                    break
-                try:
-                    h, low = float(b["high"]), float(b["low"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if direction > 0:
-                    if low <= stop:
-                        exit_price = stop
-                        break
-                    if h >= target:
-                        exit_price = target
-                        break
-                else:
-                    if h >= stop:
-                        exit_price = stop
-                        break
-                    if low <= target:
-                        exit_price = target
-                        break
+            return None, "unsupported"
+        if spec.get("version") != MODEL_VERSION:
+            return None, "legacy"
+        try:
+            settings = Settings(**spec["settings"])
+            entry = float(row["entry_ref"])
+            hold = settings.funding_holding_hours if row["strategy"] == "FundingFarmer" else settings.max_holding_hours
+            deadline = at + hold * 3600
+            seconds = RES_SECONDS[settings.exit_resolution]
+            bars = complete_bars(bars, settings.exit_resolution, time.time())
+            if entry <= 0 or not covers(bars, at, max(at + 14400, deadline), seconds):
+                return None, "waiting"
+            pos = Position(symbol=row["symbol"], strategy=row["strategy"], side=row["side"],
+                           qty=1, contract_value=1, entry_price=entry, entry_ref=entry,
+                           stop_price=float(row["stop_price"]), target_price=float(row["target_price"]),
+                           notional=entry, entry_fee=0, opened_at=row["at"], reason="candidate",
+                           trail_trigger_r=settings.trail_trigger_r, trail_distance_r=settings.trail_distance_r)
+            exit_price, reason, best, worst, exit_at = scan_exit(pos, bars, at, settings, hold)
             if exit_price is None:
-                # Horizon time-exit at the last measurable price (fwd_4h close).
-                horizon_close = next(
-                    (float(b["close"]) for b in reversed(window)
-                     if float(b.get("time", 0)) <= horizon), None)
-                exit_price = horizon_close if horizon_close is not None else entry
-            hyp_net = direction * (exit_price / entry - 1.0) - cost
-        else:
-            hyp_net = fwd["fwd_1h"] - cost
-
-        return {
-            "fwd_15m": fwd["fwd_15m"], "fwd_30m": fwd["fwd_30m"],
-            "fwd_1h": fwd["fwd_1h"], "fwd_4h": fwd["fwd_4h"],
-            "mfe_pct": direction * (best / entry - 1.0),
-            "mae_pct": direction * (worst / entry - 1.0),
-            "hyp_net": hyp_net,
-        }
+                return None, "waiting"
+            direction = 1 if row["side"] == "long" else -1
+            result = {}
+            for label, interval in (("fwd_15m", 900), ("fwd_30m", 1800), ("fwd_1h", 3600), ("fwd_4h", 14400)):
+                price_bar = next((bar for bar in bars if float(bar["time"]) >= at + interval), None)
+                result[label] = direction * (float(price_bar["open"]) / entry - 1) if price_bar else None
+            series = self.market.funding_series_cached([pos.symbol]).get(pos.symbol) or []
+            funding = settlement_rate_sum(series, at, exit_at, settings.funding_interval_hours) / 100 if series else (float(row.get("funding_rate") or 0) / 100 * max(0, math.floor(exit_at / (settings.funding_interval_hours * 3600)) - math.floor(at / (settings.funding_interval_hours * 3600))))
+            mfe, mae = excursions(pos, best, worst)
+            result.update(mfe_pct=mfe / entry, mae_pct=-mae / entry,
+                          hyp_net=direction * (exit_price / entry - 1) - float(row.get("cost_frac") or 0) - direction * funding)
+            return result, "resolved"
+        except (ValueError, TypeError, KeyError):
+            return None, "unsupported"
 
     def _resolve_candidates(self) -> int:
         """Resolve forward outcomes for candidates older than the horizon.
@@ -887,8 +1014,8 @@ class Engine:
         # Wait for one closed exit-resolution bar past the 4h horizon so the 4h
         # price exists when the candidate is selected for resolution.
         bar = getattr(self.market, "_RES_SECONDS", {}).get(self.s.exit_resolution, 300)
-        horizon = self.s.edge_resolve_horizon_hours * 3600.0 + bar
-        lookup = self.s.edge_resolve_lookup_hours * 3600.0
+        horizon = max(4, self.s.max_holding_hours) * 3600.0 + bar
+        lookup = max(self.s.edge_resolve_lookup_hours, self.s.funding_holding_hours + 24) * 3600.0
         try:
             pending = self.store.pending_candidates(horizon, lookup, self.s.edge_resolve_limit)
         except Exception as exc:  # noqa: BLE001
@@ -913,19 +1040,23 @@ class Engine:
             log.debug("candidate resolution candles failed: %s", exc)
             return 0
         resolved = []
+        retire: dict[str, list[int]] = {}
         for c in pending:
-            outcome = self._forward_outcome(c, bars_by_sym.get(c["symbol"]) or [])
-            if outcome is None:
-                continue
-            resolved.append({**outcome, "id": c["id"]})
-        if not resolved:
-            return 0
+            outcome, status = self._forward_outcome(c, bars_by_sym.get(c["symbol"]) or [])
+            if status == "resolved" and outcome is not None:
+                resolved.append({**outcome, "id": c["id"]})
+            elif status in ("legacy", "unsupported"):
+                retire.setdefault(status, []).append(c["id"])
+        wrote = 0
         try:
-            self.store.resolve_candidates(resolved)
+            if resolved:
+                wrote += self.store.resolve_candidates(resolved)
+            for status, ids in retire.items():
+                wrote += self.store.retire_candidates(ids, status)
         except Exception as exc:  # noqa: BLE001
             log.debug("candidate resolution write failed: %s", exc)
             return 0
-        return len(resolved)
+        return wrote
 
     def _recompute_edges(self, force: bool = False) -> None:
         """Rebuild classification + research tables. This scans all resolved
@@ -955,7 +1086,7 @@ class Engine:
             cap = 1.0 if not result.get("data_adequate") else research.edge_cap(result["state"], self.s)
             result["multiplier"] = cap
             states[name] = result
-            if prior != result["state"]:
+            if prior != result["state"] or self._edge_dirty:
                 try:
                     self.store.save_edge_state(name, result, cap)
                 except Exception as exc:  # noqa: BLE001
@@ -1091,10 +1222,36 @@ class Engine:
             return "neutral", 0.0
         return detect_market_regime(bars_map, symbols, self.s)
 
+    def _manage_existing(self) -> None:
+        errors = {}
+        self._exit_status = {"at": None, "errors": {}}
+        held = list(self.broker.positions)
+        if held:
+            try:
+                marks = self.market.tickers_map(held)
+                self._last_tickers.update(marks)
+                self._quote_at.update({sym: datetime.now(timezone.utc) for sym in marks})
+            except Exception as exc:
+                errors["quotes"] = str(exc)
+        if self.s.live_trading:
+            try:
+                self._confirm_fills()
+                self.reconcile_live(self.market.product_specs())
+                self._sync_journal()
+            except Exception as exc:
+                errors["account"] = str(exc)
+        try:
+            self.reconcile()
+        except Exception as exc:
+            errors["exit_scan"] = str(exc)
+        self._check_drawdown()
+        self._exit_status = {"at": datetime.now(timezone.utc).isoformat(), "errors": {**self._exit_status.get("errors", {}), **errors}}
+
     def run_pass(self) -> None:
         s = self.s
         self._funnel = funnel.empty()
         self._pass_candidates = []
+        self._manage_existing()
         self._maybe_backup()
         self.market.refresh_universe()
         symbols = self.market.symbols()
@@ -1109,7 +1266,8 @@ class Engine:
             return
         specs = self.market.product_specs()
         tickers = self.market.tickers_map(symbols)
-        self._last_tickers = tickers
+        self._last_tickers.update(tickers)
+        self._quote_at.update({sym: datetime.now(timezone.utc) for sym in tickers})
         self.feed.set_symbols(symbols[:10])
         self._archive_book(tickers)
 
@@ -1121,7 +1279,8 @@ class Engine:
 
         bars_by_tf: dict[str, dict[str, list[dict]]] = {}
         for tf in s.timeframes:
-            bars_by_tf[tf] = self.market.candles(symbols, tf, s.bar_limit)
+            bars_by_tf[tf] = {sym: complete_bars(bars, tf, time.time())
+                              for sym, bars in self.market.candles(symbols, tf, s.bar_limit).items()}
         tf0 = s.timeframes[0]
         self._funnel["valid_data"] = sum(1 for sym in symbols if bars_by_tf.get(tf0, {}).get(sym))
         self._regime, self._regime_confidence = self._detect_regime(bars_by_tf)
@@ -1182,16 +1341,47 @@ class Engine:
             self._random_fill(symbols, specs, tickers, bars_by_tf, allocations,
                               target=min(s.random_reserve, s.max_random_positions))
 
+            # Generate universe (cross-sectional) candidates once and bucket them
+            # by symbol, so symbol and universe signals compete in one shared,
+            # fair selection pass rather than in two disjoint loops.
+            universe_candidates: dict[str, list[tuple[str, object, str]]] = {}
+            for name in universe_names:
+                cls = STRATEGIES[name]
+                if not self._regime_allows(cls):
+                    self._bump("regime_rejected")
+                    continue
+                if per_strategy.get(name, 0) >= s.max_per_strategy or \
+                        open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
+                    self._bump("capacity_rejected")
+                    continue
+                try:
+                    universe_sigs = cls.generate_universe(
+                        cls(), symbols, bars_by_tf, self._tuned_settings(name), context=None)
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("%s universe generate failed: %s", name, exc)
+                    self._bump("evaluation_error")
+                    continue
+                self._bump("strategy_evaluations")
+                self._bump("signals", len(universe_sigs))
+                for sig in universe_sigs:
+                    usym = sig.symbol
+                    uticker = tickers.get(usym)
+                    ukind = "EDGE" if allocations[name]["state"] == "active" else "LEARNING"
+                    if allocations[name]["state"] == "learning" and random.random() < s.explore_epsilon:
+                        esig = self._explore_signal(name, usym, bars_by_tf, uticker, funding)
+                        if esig is not None:
+                            sig, ukind = esig, "EXPLORATION"
+                    universe_candidates.setdefault(usym, []).append((name, sig, ukind))
+
             syms = list(symbols)
             random.shuffle(syms)
             for sym in syms:
                 if len(open_positions) >= s.max_open_positions:
                     self._bump("capacity_rejected")
                     break
-                if sym in open_positions:
-                    if not is_live(open_positions[sym].state):
-                        self._bump("duplicate_rejected")
-                        continue
+                if sym in open_positions and not is_live(open_positions[sym].state):
+                    self._bump("duplicate_rejected")
+                    continue
                 held = sym in open_positions
                 cv = specs.get(sym, {}).get("contract_value", 1.0)
                 ticker = tickers.get(sym)
@@ -1225,81 +1415,54 @@ class Engine:
                             candidates.append((name, esig, "EXPLORATION"))
                             continue
                     candidates.append((name, sig, kind))
+                candidates.extend(universe_candidates.get(sym, []))
                 if not candidates:
                     continue
                 if held:
-                    # Deliberate one-position-per-symbol: record what we missed.
-                    for cname, csig, ckind in candidates[:5]:
+                    # Deliberate one-position-per-symbol: record every signal we
+                    # could not act on because the symbol was already held.
+                    for cname, csig, ckind in candidates:
                         self._bump("symbol_conflict")
                         self._record_rejection("symbol_conflict", cname, csig,
                                                detail="symbol already held")
                         self._note_candidate(cname, csig, ticker, ckind, False,
                                              "symbol_conflict", regime=self._regime)
-                    self._bump("symbol_conflict", max(0, len(candidates) - 5))
                     continue
-                name, sig, kind = min(candidates, key=lambda c: (open_by_strategy.get(c[0], 0), lifetime.get(c[0], 0)))
-                for cname, csig, ckind in candidates:
-                    if csig is not sig:
-                        self._note_candidate(cname, csig, ticker, ckind, False,
-                                             "not_selected", regime=self._regime)
-                if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"],
-                              regime=self._regime, kind=kind):
-                    per_strategy[name] += 1
-                    open_by_strategy[name] = open_by_strategy.get(name, 0) + 1
-                    lifetime[name] = lifetime.get(name, 0) + 1
-
-            # Cross-sectional strategies rank the whole universe once per pass
-            # instead of acting per symbol.
-            for name in universe_names:
-                cls = STRATEGIES[name]
-                gen = getattr(cls, "generate_universe", None)
-                if gen is None:
-                    continue
-                if not self._regime_allows(cls):
-                    self._bump("regime_rejected")
-                    continue
-                if per_strategy.get(name, 0) >= s.max_per_strategy or \
-                        open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
-                    self._bump("capacity_rejected")
-                    continue
-                try:
-                    universe_sigs = gen(cls(), symbols, bars_by_tf, self._tuned_settings(name), context=None)
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("%s universe generate failed: %s", name, exc)
-                    continue
-                self._bump("strategy_evaluations")
-                self._bump("signals", len(universe_sigs))
-                for sig in universe_sigs:
-                    if len(open_positions) >= s.max_open_positions or \
-                            per_strategy.get(name, 0) >= s.max_per_strategy or \
-                            open_by_strategy.get(name, 0) >= s.max_open_per_strategy:
+                # Fair, failure-tolerant selection: try viable candidates in
+                # fairness order (least-represented strategy first), moving to the
+                # next when one fails a gate; stop once an uncertain submission
+                # has reserved the symbol.
+                ordered = sorted(candidates, key=lambda c: (
+                    open_by_strategy.get(c[0], 0), lifetime.get(c[0], 0), c[0]))
+                handled: set[int] = set()
+                winner = None
+                for cname, csig, ckind in ordered:
+                    handled.add(id(csig))
+                    if per_strategy[cname] >= s.max_per_strategy or \
+                            open_by_strategy.get(cname, 0) >= s.max_open_per_strategy:
                         self._bump("capacity_rejected")
-                        break
-                    sym = sig.symbol
-                    ticker = tickers.get(sym)
-                    kind = "EDGE" if allocations[name]["state"] == "active" else "LEARNING"
-                    if allocations[name]["state"] == "learning" and random.random() < s.explore_epsilon:
-                        esig = self._explore_signal(name, sym, bars_by_tf, ticker, funding)
-                        if esig is not None:
-                            sig, kind = esig, "EXPLORATION"
-                    if sym in open_positions:
-                        self._bump("symbol_conflict")
-                        self._record_rejection("symbol_conflict", name, sig,
-                                               detail="symbol already held")
-                        self._note_candidate(name, sig, ticker, kind, False,
-                                             "symbol_conflict", regime=self._regime)
+                        self._note_candidate(cname, csig, ticker, ckind, False,
+                                             "capacity_rejected", regime=self._regime)
                         continue
-                    cv = specs.get(sym, {}).get("contract_value", 1.0)
-                    if self._open(sym, name, sig, ticker, cv, allocations[name]["weight"],
-                                  regime=self._regime, kind=kind):
-                        per_strategy[name] = per_strategy.get(name, 0) + 1
-                        open_by_strategy[name] = open_by_strategy.get(name, 0) + 1
-                        lifetime[name] = lifetime.get(name, 0) + 1
+                    if self._open(sym, cname, csig, ticker, cv, allocations[cname]["weight"],
+                                  regime=self._regime, kind=ckind):
+                        per_strategy[cname] += 1
+                        open_by_strategy[cname] = open_by_strategy.get(cname, 0) + 1
+                        lifetime[cname] = lifetime.get(cname, 0) + 1
+                        winner = (cname, csig)
+                        break
+                    if sym in open_positions:
+                        break  # uncertain submission reserves the symbol
+                for cname, csig, ckind in candidates:
+                    if id(csig) in handled:
+                        continue
+                    self._bump("not_selected")
+                    self._note_candidate(cname, csig, ticker, ckind, False,
+                                         "not_selected", regime=self._regime)
 
             self._random_fill(symbols, specs, tickers, bars_by_tf, allocations)
 
         self._reap_rejected()
-        self.reconcile()
         self._check_drawdown()
         self.refresh_desk()
         if self.s.edge_research_enabled:
@@ -1336,6 +1499,8 @@ class Engine:
                     self._bump("filled")
                 elif pos.state == REJECTED:
                     self._bump("rejected")
+            else:
+                self.store.save_position(pos)
 
     def _archive_closed(self, pos, fill) -> None:
         """Record a verified close exactly once and drop it from the live book."""
@@ -1351,6 +1516,7 @@ class Engine:
             self._cooldown_until[(fill.strategy, fill.symbol)] = (
                 datetime.now(timezone.utc) + timedelta(minutes=self.s.reentry_cooldown_min)
             )
+            self._save_cooldowns()
         log.info("CLOSE %s %s %s pnl=%.2f mfe=%.2f mae=%.2f [%s]",
                  fill.strategy, fill.side, fill.symbol, fill.pnl,
                  getattr(fill, "mfe", 0.0), getattr(fill, "mae", 0.0), fill.reason)
@@ -1389,21 +1555,30 @@ class Engine:
         symbol) and positions we did not open are shown but never managed. A
         provider read failure leaves state untouched (fail-safe).
         """
-        try:
-            self.desk.refresh()
-        except Exception as exc:  # noqa: BLE001
-            log.debug("reconcile desk refresh failed: %s", exc)
         self.broker.set_specs(specs)
-        state = self.desk.account_state()
-        balances = state["balances"]
-        positions = state["positions"]
+        state = self.desk.refresh_account()
+        balances, positions = state["balances"], state["positions"]
         balance = total_balance(balances["data"]) if balances["ok"] else None
-        live_positions = parse_positions(positions["data"]) if positions["ok"] else []
+        error = balances["error"] or positions["error"]
+        live_positions = []
+        try:
+            if positions["ok"]:
+                live_positions = parse_positions(positions["data"], strict=True)
+                if any(p["symbol"] not in specs or specs[p["symbol"]].get("contract_value", 0) <= 0
+                       for p in live_positions):
+                    raise ValueError("missing validated contract multiplier for exchange position")
+        except ValueError as exc:
+            positions = {**positions, "ok": False}
+            error = str(exc)
+        if balance is None and balances["ok"]:
+            error = "wallet cannot be valued in USD; supply USD balance or currency conversion"
 
         status = {
             "enabled": True,
             "ok": bool(balances["ok"] and positions["ok"] and balance is not None),
-            "at": datetime.now(timezone.utc).isoformat(),
+            "at": min(balances.get("at") or "", positions.get("at") or "") or None,
+            "balance_at": balances.get("at"), "positions_at": positions.get("at"),
+            "currency": "USD",
             "balance": round(balance, 2) if balance is not None else None,
             "positions": len(live_positions),
             "paper_balance": round(self.broker.equity, 2),
@@ -1411,7 +1586,7 @@ class Engine:
             "external": 0,
             "conflicts": 0,
             "unknown": 0,
-            "error": balances["error"] or positions["error"] or None,
+            "error": error or None,
         }
 
         # Only adopt broker truth when *both* reads succeeded: a positions read
@@ -1424,7 +1599,8 @@ class Engine:
             status["conflicts"] = len(getattr(self.broker, "conflicts", {}))
             status["unknown"] = sum(1 for p in self.broker.positions.values()
                                     if p.state == UNKNOWN)
-        self._live_positions = live_positions
+        if status["ok"]:
+            self._live_positions = live_positions
         self._reconcile_status = status
         if status["ok"]:
             log.info("live reconcile: balance=%.2f positions=%d external=%d conflicts=%d",
@@ -1461,6 +1637,12 @@ class Engine:
             reasons.append("account not reconciled yet")
         elif not recon.get("ok"):
             reasons.append(f"account reconcile unhealthy: {recon.get('error') or 'failed'}")
+        try:
+            recon_age = (datetime.now(timezone.utc) - datetime.fromisoformat(recon["at"])).total_seconds()
+            if recon_age > max(60, self.s.loop_seconds * 2):
+                reasons.append(f"account snapshot stale ({recon_age:.0f}s)")
+        except (ValueError, TypeError, KeyError):
+            reasons.append("account snapshot has no valid observation timestamp")
         unknown = sorted({p.symbol for p in self.broker.positions.values()
                           if p.state == UNKNOWN})
         if unknown:
@@ -1491,7 +1673,10 @@ class Engine:
             ticker = self._last_tickers.get(symbol) or {}
             bid = ticker.get("best_bid") or 0.0
             ask = ticker.get("best_ask") or 0.0
-            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0):
+            quote_at = self._quote_at.get(symbol)
+            if quote_at is None or (datetime.now(timezone.utc) - quote_at).total_seconds() > max(60, self.s.loop_seconds * 2):
+                reasons.append(f"quote stale or unobserved for {symbol}")
+            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask >= bid):
                 reasons.append(f"no usable market data for {symbol}")
         if strategy and strategy in self.s.bench_strategies:
             reasons.append(f"{strategy} is benched by its null prior")
@@ -1542,7 +1727,7 @@ class Engine:
             note(False, "cost_rejected")
             return False
         if name != "RandomScout" and self.s.min_risk_cost_mult > 0 and \
-                dist / ref < self.s.min_risk_cost_mult * self._round_trip_cost_frac():
+                dist / ref < self.s.min_risk_cost_mult * self._round_trip_cost_frac(ticker, ref):
             self._skips["width"] += 1
             self._bump("cost_rejected")
             self._record_rejection("cost_rejected", name, sig,
@@ -1550,12 +1735,17 @@ class Engine:
                                           f"{self.s.min_risk_cost_mult}x round-trip cost")
             note(False, "cost_rejected")
             return False
-        stop = ref - dist if sig.side == "long" else ref + dist
-        target = ref + s.reward_risk * dist if sig.side == "long" else ref - s.reward_risk * dist
+        try:
+            stop, target = geometry(sig, ref)
+        except ValueError as exc:
+            self._bump("risk_rejected")
+            self._record_rejection("risk_rejected", name, sig, detail=str(exc))
+            note(False, "risk_rejected")
+            return False
         # Exploration is always sized at the small exploration weight.
         if kind == "EXPLORATION":
             weight = min(weight, s.explore_weight)
-        risk_pct = min(max(s.risk_pct * weight, s.risk_pct * 0.05), s.risk_cap_pct)
+        risk_pct = min(max(s.risk_pct * weight, 0.0), s.risk_cap_pct)
         qty = self.broker.size_contracts(ref, stop, cv, risk_pct)
         if qty <= 0:
             self._bump("capacity_rejected")
@@ -1589,7 +1779,7 @@ class Engine:
             notional=qty * cv * ref, entry_fee=0.0, opened_at=now, reason=sig.reason,
             half_spread=half_spread, funding_rate=funding_rate, entry_ref=ref,
             regime=regime or "neutral", client_id=client_id, state=INTENT,
-            venue=self.broker.venue, updated_at=now, kind=kind,
+            venue=self.broker.venue, updated_at=now, kind=kind, execution_model=self.execution_model,
         )
         self.store.save_position(intent)
         self.store.log_event(client_id, INTENT, f"{name} {sig.side} {sym} qty={qty} {kind}")
@@ -1701,10 +1891,16 @@ class Engine:
         except (ValueError, TypeError, KeyError):
             return None
         if not series or closed_ts <= opened:
-            return None
+            pos.funding_source = "entry_rate_estimate"
+            periods = self.broker._funding_periods(pos.opened_at, datetime.fromtimestamp(closed_ts, timezone.utc).isoformat()) if isinstance(self.broker, PaperBroker) else max(0, math.floor(closed_ts / (self.s.funding_interval_hours * 3600)) - math.floor(opened / (self.s.funding_interval_hours * 3600)))
+            cost = pos.funding_rate / 100 * pos.notional * periods
+            pos.funding_cost = -cost if pos.side == "short" else cost
+            return pos.funding_cost
         pct_sum = settlement_rate_sum(series, opened, closed_ts, self.s.funding_interval_hours)
         cost = (pct_sum / 100.0) * pos.notional
-        return -cost if pos.side == "short" else cost
+        pos.funding_source = "observed_rate_estimate"
+        pos.funding_cost = -cost if pos.side == "short" else cost
+        return pos.funding_cost
 
     def reconcile(self) -> None:
         """Shared exit path: scan bars for stop/target/trail/time on every
@@ -1726,7 +1922,38 @@ class Engine:
 
         for sym in list(positions):
             pos = positions[sym]
-            exit_ref, reason, best, worst = self._scan_bars(pos, bars_by_sym.get(sym, []), opened_epochs[sym])
+            bars = complete_bars(bars_by_sym.get(sym, []), self.s.exit_resolution, now.timestamp())
+            max_hold = self.s.funding_holding_hours if pos.strategy == "FundingFarmer" else self.s.max_holding_hours
+            exit_ref, reason, best, worst, exit_at = scan_exit(pos, bars, opened_epochs[sym], self.s, max_hold)
+            ticker = self._last_tickers.get(sym)
+            fresh_quote = sym in self._quote_at and (now - self._quote_at[sym]).total_seconds() <= max(60, self.s.loop_seconds * 2)
+            if exit_ref is None and ticker and fresh_quote:
+                mark = self._mid(ticker, 0.0)
+                stop = pos.stop_price
+                risk = abs(pos.entry_price - pos.stop_price)
+                trigger = pos.trail_trigger_r or self.s.trail_trigger_r
+                distance = pos.trail_distance_r or self.s.trail_distance_r
+                if pos.side == "long":
+                    if best is not None and best - pos.entry_price >= trigger * risk:
+                        stop = max(stop, best - distance * risk)
+                    if mark <= stop:
+                        exit_ref, reason = mark, "trail" if stop > pos.stop_price else "stop"
+                    elif mark >= pos.target_price:
+                        exit_ref, reason = mark, "target"
+                    best = max(best or pos.entry_price, mark)
+                    worst = min(worst or pos.entry_price, mark)
+                else:
+                    if best is not None and pos.entry_price - best >= trigger * risk:
+                        stop = min(stop, best + distance * risk)
+                    if mark >= stop:
+                        exit_ref, reason = mark, "trail" if stop < pos.stop_price else "stop"
+                    elif mark <= pos.target_price:
+                        exit_ref, reason = mark, "target"
+                    best = min(best or pos.entry_price, mark)
+                    worst = max(worst or pos.entry_price, mark)
+                pos.best_price, pos.worst_price = best, worst
+            if not bars and not fresh_quote:
+                self._exit_status.setdefault("errors", {})[sym] = "no fresh quotes or exit candles"
             if exit_ref is None:
                 try:
                     held = now - datetime.fromisoformat(pos.opened_at)
@@ -1735,7 +1962,10 @@ class Engine:
                 max_hold = self.s.funding_holding_hours if pos.strategy == "FundingFarmer" else self.s.max_holding_hours
                 if held > timedelta(hours=max_hold):
                     ticker = self._last_tickers.get(sym)
-                    exit_ref, reason = self._mid(ticker, pos.entry_price), "time"
+                    if ticker and sym in self._quote_at and (now - self._quote_at[sym]).total_seconds() < max(60, self.s.loop_seconds * 2):
+                        exit_ref, reason = self._mid(ticker, 0.0), "time"
+            pos.mfe, pos.mae = self._excursions(pos, best, worst)
+            self.store.save_position(pos)
             if exit_ref is None:
                 continue
             ticker = self._last_tickers.get(sym)
@@ -1774,8 +2004,6 @@ class Engine:
     def _check_drawdown(self) -> None:
         """Catastrophic exposure guard: flatten and halt when equity breaches
         the peak-relative or absolute floor. Runs in paper and live alike."""
-        if not self.trading_enabled:
-            return
         breached, why = self._catastrophic_state()
         if not breached:
             return
@@ -1805,7 +2033,6 @@ class Engine:
         """Per-strategy metrics plus the learning allocation decision for the
         current regime."""
         aggregate_stats = self.store.strategy_stats()
-        self._recompute_tuning(aggregate_stats)
         regime_stats = self.store.regime_stats()
         allocations = self._allocations(regime_stats, aggregate_stats)
         open_by_strategy: dict[str, int] = {}
@@ -1822,6 +2049,12 @@ class Engine:
                 "endpoints": list(STRATEGIES[name].endpoints),
                 "open_positions": open_by_strategy.get(name, 0),
                 "max_open": self.s.max_open_per_strategy,
+                "learning_trades": alloc.get("trades", 0),
+                "learning_days": alloc.get("active_days", 0),
+                "learning_regime": self._regime, "evidence_model": self.execution_model,
+                "consecutive_days": st.get("consecutive_days", 0),
+                "trail_trigger_r": self._tuning.get(name, {}).get("trail_trigger_r", self.s.trail_trigger_r),
+                "trail_distance_r": self._tuning.get(name, {}).get("trail_distance_r", self.s.trail_distance_r),
                 "trades": st.get("trades", 0),
                 "wins": st.get("wins", 0),
                 "losses": st.get("losses", 0),
@@ -1879,6 +2112,12 @@ class Engine:
             q.append({"id": "regime", "label": f"Regime: {self._regime}",
                       "detail": f"confidence {self._regime_confidence:.2f} — "
                                "verify strategies are aligned to this regime"})
+        if self.s.reward_risk > 0 and self.s.trail_trigger_r > self.s.reward_risk:
+            q.append({"id": "trail_unreachable",
+                      "label": "Trailing stop activates beyond the target",
+                      "detail": f"trail trigger {self.s.trail_trigger_r}R > target "
+                               f"{self.s.reward_risk}R — ordinary trades exit at the stop/target "
+                               "before trailing can engage; lower trail_trigger_r or widen reward_risk"})
         reasons = self.store.exit_reason_counts()
         reason_total = sum(reasons.values())
         if reason_total >= self.s.min_sample_size:
@@ -1945,11 +2184,15 @@ class Engine:
             "venue": "LIVE" if self.s.live_trading else "PAPER",
             "trading": self.trading_enabled,
             "live_trading": bool(self.s.live_trading),
-            "ok": bool(db["ok"]) and not breached,
+            "ok": bool(db["ok"]) and not breached and not self._exit_status.get("errors")
+                  and (not self.s.live_trading or bool(self._reconcile_status.get("ok"))),
             "db": db,
             "feed": self.feed.summary(),
             "delta": self.desk.summary(),
             "universe": len(self.market.symbols()),
+            "evidence_model": self.execution_model,
+            "isolated_positions": [r for r in self.store.load_positions(_RECOVERABLE)
+                                   if r["venue"] != self.broker.venue or r["execution_model"] != self.execution_model],
             "learning_epoch": self.store.learning_epoch(),
             "learning_sample": self.store.learning_sample(),
             "last_pass_at": self.last_pass_at.isoformat() if self.last_pass_at else None,
@@ -1957,6 +2200,9 @@ class Engine:
             "last_reconcile_at": self._reconcile_status.get("at"),
             "reconcile_ok": self._reconcile_status.get("ok"),
             "broker_last_error": getattr(self.broker, "last_error", None),
+            "exit_management": dict(self._exit_status),
+            "reserved_notional": sum(p.notional for p in self.broker.positions.values()
+                                     if not is_live(p.state) and not is_terminal(p.state)),
             "open_positions": sum(1 for p in self.broker.positions.values() if is_live(p.state)),
             "pending_orders": pending,
             "unknown_orders": unknown,
@@ -2068,6 +2314,10 @@ class Engine:
                 "entry": round(p.entry_price, 4), "mark": round(mark, 4),
                 "stop": round(p.stop_price, 4), "target": round(p.target_price, 4),
                 "notional": round(p.notional, 2), "upl": round(upl, 2),
+                "mfe": p.mfe, "mae": p.mae, "funding_cost": p.funding_cost,
+                "funding_source": p.funding_source, "timestamp_source": p.timestamp_source,
+                "original_qty": p.original_qty, "filled_qty": p.filled_qty,
+                "entry_pending": p.entry_pending, "original_notional": p.original_notional,
                 "reason": p.reason, "opened_at": p.opened_at,
                 "state": p.state, "venue": p.venue, "client_id": p.client_id,
                 "kind": p.kind, "execution_model": p.execution_model,
@@ -2089,6 +2339,10 @@ class Engine:
         return {
             "trading": self.trading_enabled,
             "venue": "LIVE" if self.s.live_trading else "PAPER",
+            "evidence_model": self.execution_model,
+            "actions": self.actions_view(),
+            "isolated_positions": [r for r in self.store.load_positions(_RECOVERABLE)
+                                   if r["venue"] != self.broker.venue or r["execution_model"] != self.execution_model],
             "learning_epoch": self.store.learning_epoch(),
             "execution_model": self.s.fill_mode,
             "maker_fill_prob": self.s.maker_fill_prob,

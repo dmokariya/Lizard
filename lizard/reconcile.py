@@ -47,13 +47,16 @@ def total_balance(balances: Any) -> float | None:
             entries.append((symbol, amount))
     if not entries:
         return None
-    stable = [a for s, a in entries if s in ("USDT", "USDC", "USD", "INR")]
-    if stable:
-        return sum(stable)
-    return sum(a for _, a in entries)
+    # Risk and contract notionals are USD. Unknown currencies require an
+    # explicit conversion; adding raw INR/BTC balances would invent equity.
+    if any(symbol not in ("USDT", "USDC", "USD") and amount != 0
+           for symbol, amount in entries):
+        return None
+    return sum(amount for symbol, amount in entries if symbol in ("USDT", "USDC", "USD"))
 
 
-def parse_positions(positions: Any) -> list[dict]:
+
+def parse_positions(positions: Any, strict: bool = False) -> list[dict]:
     """Normalize Delta's /v2/positions/margined result into a flat list.
 
     `size` is signed on Delta (positive = long, negative = short). Only entries
@@ -61,15 +64,25 @@ def parse_positions(positions: Any) -> list[dict]:
     """
     out: list[dict] = []
     if not isinstance(positions, list):
+        if strict:
+            raise ValueError("positions response is not a list")
         return out
     for p in positions:
         if not isinstance(p, dict):
+            if strict:
+                raise ValueError("malformed account position")
             continue
         size = _num(p.get("size"))
-        if size is None or size == 0:
+        if size is None:
+            if strict:
+                raise ValueError("invalid account position size")
+            continue
+        if size == 0:
             continue
         entry = _num(p.get("entry_price")) or _num(p.get("average_entry_price"))
         upnl = _num(p.get("unrealised_pnl")) or _num(p.get("unrealized_pnl")) or 0.0
+        if strict and (entry is None or entry <= 0 or not (p.get("product_symbol") or p.get("symbol"))):
+            raise ValueError("missing symbol or entry price in account position")
         out.append({
             "symbol": str(p.get("product_symbol") or p.get("symbol") or p.get("product_id")),
             "side": "long" if size > 0 else "short",

@@ -104,42 +104,39 @@ def rolling_min(values: np.ndarray, period: int) -> np.ndarray:
 def supertrend(
     high: np.ndarray, low: np.ndarray, close: np.ndarray, period: int = 10, mult: float = 3.0
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Returns (trend, band) where trend is +1 (up) / -1 (down)."""
+    """Standard Supertrend. Returns (trend, band) where trend is +1 (up) / -1 (down).
+
+    Basic bands are HL2 ± mult·ATR; each final band carries forward unless price
+    closes through it, per the canonical rule.
+    """
     n = len(close)
     atr_ = atr(high, low, close, period)
     trend = np.zeros(n)
     band = np.full(n, np.nan)
     hl2 = (high + low) / 2
-    upper = np.full(n, np.nan)
-    lower = np.full(n, np.nan)
+    final_up = np.full(n, np.nan)
+    final_dn = np.full(n, np.nan)
 
     if n <= period:
         return trend, band
 
-    upper[period] = hl2[period] + mult * atr_[period]
-    lower[period] = hl2[period] - mult * atr_[period]
-    trend[period] = 1 if close[period] >= upper[period] else -1
-
-    for i in range(period + 1, n):
-        prev_up = upper[i - 1]
-        prev_dn = lower[i - 1]
-        mid = (prev_up + prev_dn) / 2
-        bu = mid + mult * atr_[i]
-        bd = mid - mult * atr_[i]
-        if bu < prev_up or close[i - 1] > prev_up:
-            upper[i] = bu
-        else:
-            upper[i] = prev_up
-        if bd > prev_dn or close[i - 1] < prev_dn:
-            lower[i] = bd
-        else:
-            lower[i] = prev_dn
-        if close[i] > prev_up:
+    for i in range(period, n):
+        if not np.isfinite(atr_[i]):
+            continue
+        basic_up = hl2[i] + mult * atr_[i]
+        basic_dn = hl2[i] - mult * atr_[i]
+        prev_up = final_up[i - 1] if np.isfinite(final_up[i - 1]) else basic_up
+        prev_dn = final_dn[i - 1] if np.isfinite(final_dn[i - 1]) else basic_dn
+        final_up[i] = basic_up if (basic_up < prev_up or close[i - 1] > prev_up) else prev_up
+        final_dn[i] = basic_dn if (basic_dn > prev_dn or close[i - 1] < prev_dn) else prev_dn
+        if i == period:
+            trend[i] = 1 if close[i] >= final_up[i] else -1
+        elif close[i] > final_up[i]:
             trend[i] = 1
-        elif close[i] < prev_dn:
+        elif close[i] < final_dn[i]:
             trend[i] = -1
         else:
             trend[i] = trend[i - 1]
-        band[i] = upper[i] if trend[i] == 1 else lower[i]
+        band[i] = final_up[i] if trend[i] == 1 else final_dn[i]
 
     return trend, band

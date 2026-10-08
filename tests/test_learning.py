@@ -5,8 +5,8 @@ from lizard.learning import assess, has_sample, plan, tuned_exits
 
 
 def bucket(trades, days, span, exp, pf, cap):
-    return {"trades": trades, "active_days": days, "span_days": span,
-            "expectancy": exp, "profit_factor": pf, "avg_capture": cap}
+    return {"trades": trades, "active_days": days, "consecutive_days": days,
+            "span_days": span, "expectancy": exp, "profit_factor": pf, "avg_capture": cap}
 
 
 class TuningGateTests(unittest.TestCase):
@@ -53,17 +53,19 @@ class PlanTests(unittest.TestCase):
         out = plan(["A"], {("A", "trend"): stats}, {"A": stats}, self.s, "trend")
         self.assertEqual(out["A"]["state"], "active")
 
-    def test_falls_back_to_overall_when_regime_thin(self):
+    def test_thin_regime_does_not_borrow_overall_evidence(self):
+        # F14: an unrelated regime must not grant (or withhold) capital. A thin
+        # current-regime sample stays learning even with a strong overall record.
         thin = bucket(3, 3, 2.0, -5.0, 0.5, 0.1)
         overall = bucket(40, 12, 12.0, -5.0, 0.5, 0.1)
         out = plan(["A"], {("A", "trend"): thin}, {"A": overall}, self.s, "trend")
-        self.assertEqual(out["A"]["state"], "probation")     # demoted on overall record
-        self.assertIn("overall evidence", out["A"]["reason"])
+        self.assertEqual(out["A"]["state"], "learning")
+        self.assertNotIn("overall evidence", out["A"]["reason"])
 
-    def test_promotes_from_overall_when_regime_thin(self):
+    def test_no_overall_promotion_without_regime_evidence(self):
         overall = bucket(40, 12, 12.0, 2.0, 1.6, 0.5)
         out = plan(["A"], {}, {"A": overall}, self.s, "trend")
-        self.assertEqual(out["A"]["state"], "active")
+        self.assertEqual(out["A"]["state"], "learning")
 
     def test_learning_when_neither_has_sample(self):
         out = plan(["A"], {}, {"A": bucket(2, 1, 0.5, 1.0, 2.0, 0.9)}, self.s, "trend")
@@ -84,13 +86,13 @@ class AssessTests(unittest.TestCase):
 
     def test_promotes_with_full_sample(self):
         s = Settings(min_sample_size=10, promotion_days=10)
-        out = assess({"trades": 20, "active_days": 12, "span_days": 12.0,
+        out = assess({"trades": 20, "active_days": 12, "consecutive_days": 12, "span_days": 12.0,
                       "expectancy": 1.0, "profit_factor": 1.5, "avg_capture": 0.5}, s)
         self.assertEqual(out["state"], "active")
 
     def test_low_capture_probation(self):
         s = Settings(min_sample_size=10, promotion_days=10)
-        out = assess({"trades": 20, "active_days": 12, "span_days": 12.0,
+        out = assess({"trades": 20, "active_days": 12, "consecutive_days": 12, "span_days": 12.0,
                       "expectancy": 1.0, "profit_factor": 1.5, "avg_capture": 0.1}, s)
         self.assertEqual(out["state"], "probation")
 

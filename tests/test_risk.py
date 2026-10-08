@@ -73,12 +73,14 @@ class PretradeTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("risk", why)
 
-    def test_pending_positions_do_not_count_as_exposure(self):
-        self.positions["BTCUSD"] = pos("BTCUSD", 9_999, state="ACKNOWLEDGED")
+    def test_pending_positions_reserve_exposure(self):
+        # F03: an in-flight (ACKNOWLEDGED) order consumes the leverage budget so
+        # simultaneous submissions cannot exceed the configured cap.
+        self.positions["ETHUSD"] = pos("ETHUSD", 19_950, state="ACKNOWLEDGED")
         ok, why = pretrade_check("BTCUSD", "long", 1, 100.0, 99.0, 1.0,
                                  self.positions, 10_000, self.s)
-        # ACKNOWLEDGED is not a confirmed position, so symbol exposure is 0.
-        self.assertTrue(ok, why)
+        self.assertFalse(ok)
+        self.assertIn("leverage", why)
 
 
 class DrawdownTests(unittest.TestCase):

@@ -9,11 +9,28 @@ from datetime import datetime, timezone
 from lizard import backtest, funnel, research
 from lizard.config import Settings, load_settings
 from lizard.engine import Engine
-from lizard.paper import Position
+from lizard.execution import MODEL_VERSION
+from lizard import indicators as ind
+from lizard.feed import DeltaFeed
+from lizard.paper import Fill, Position
 from lizard.regime import detect, detect_series
 from lizard.risk import drawdown_pause
 from lizard.store import Store
 from lizard import lifecycle as lc
+
+
+def exec_spec(**over):
+    base = {"exit_resolution": "5m", "max_holding_hours": 4.0, "funding_holding_hours": 4.0,
+            "trail_trigger_r": 2.5, "trail_distance_r": 1.5}
+    base.update(over)
+    return json.dumps({"version": MODEL_VERSION, "model": "taker_sim",
+                       "timeframe": "15m", "settings": base})
+
+
+def five_min_bars(start_ts, n=48, price=100.0, step=0.0):
+    return [{"time": start_ts + 300 * (i + 1), "open": price + i * step,
+             "high": price + i * step + 0.5, "low": price + i * step - 0.5,
+             "close": price + i * step, "volume": 1.0} for i in range(n)]
 
 
 def settings_for(tmp, **over):
@@ -67,29 +84,31 @@ class ForwardOutcomeTests(unittest.TestCase):
         self.engine = Engine(self.s)
         self.at = datetime(2026, 1, 1, tzinfo=timezone.utc)
         self.base = self.at.timestamp()
-        self.row = {"at": self.at.isoformat(), "side": "long", "entry_ref": 100.0,
-                    "stop_price": 90.0, "target_price": 110.0, "cost_frac": 0.001}
+        self.row = {"at": self.at.isoformat(), "strategy": "MomentumRider", "symbol": "BTCUSD",
+                    "side": "long", "entry_ref": 100.0,
+                    "stop_price": 90.0, "target_price": 110.0, "cost_frac": 0.001,
+                    "execution_spec": exec_spec()}
 
     def tearDown(self):
         self.engine.close()
 
-    def _bars(self, high, low, close):
-        return [{"time": self.base + 900 * (i + 1), "high": high, "low": low,
-                 "close": close} for i in range(20)]
+    def _bars(self, step):
+        return five_min_bars(self.base, price=100.0, step=step)
 
     def test_target_hit_first_scores_the_target(self):
-        out = self.engine._forward_outcome(self.row, self._bars(111.0, 100.0, 110.0))
+        out, status = self.engine._forward_outcome(self.row, self._bars(0.5))
+        self.assertEqual(status, "resolved")
         self.assertAlmostEqual(out["hyp_net"], 0.10 - 0.001, places=6)
 
     def test_stop_hit_first_scores_the_stop(self):
-        out = self.engine._forward_outcome(self.row, self._bars(100.0, 89.0, 90.0))
+        out, status = self.engine._forward_outcome(self.row, self._bars(-0.5))
+        self.assertEqual(status, "resolved")
         self.assertAlmostEqual(out["hyp_net"], -0.10 - 0.001, places=6)
 
-    def test_fallback_without_geometry_uses_1h(self):
-        out = self.engine._forward_outcome(
-            {"at": self.at.isoformat(), "side": "long", "entry_ref": 100.0, "cost_frac": 0.001},
-            self._bars(101.0, 99.0, 100.5))
-        self.assertAlmostEqual(out["hyp_net"], out["fwd_1h"] - 0.001, places=9)
+    def test_waits_when_coverage_incomplete(self):
+        out, status = self.engine._forward_outcome(self.row, five_min_bars(self.base, n=4))
+        self.assertIsNone(out)
+        self.assertEqual(status, "waiting")
 
 
 class RegimeTests(unittest.TestCase):
@@ -113,6 +132,45 @@ class RegimeTests(unittest.TestCase):
         labels = detect_series(bars, s)
         for i in range(len(bars)):
             self.assertEqual(labels[i] or "neutral", detect(bars[:i + 1], s)[0], i)
+
+
+class ActionQueueTests(unittest.TestCase):
+    def test_actions_are_queued_then_applied_on_drain(self):
+        tmp = tempfile.mkdtemp()
+        e = Engine(settings_for(tmp))
+        e.set_trading(True)
+        a = e.queue_action("stop")
+        self.assertEqual(a["status"], "queued")
+        self.assertTrue(e.trading_enabled)          # not applied mid-request
+        e.drain_actions()
+        self.assertFalse(e.trading_enabled)
+        view = {x["id"]: x for x in e.actions_view()}
+        self.assertEqual(view[a["id"]]["status"], "applied")
+        e.close()
+
+    def test_trading_state_survives_restart(self):
+        tmp = tempfile.mkdtemp()
+        s = settings_for(tmp)
+        e = Engine(s)
+        e.set_trading(False)
+        e.close()
+        e2 = Engine(s)
+        self.assertFalse(e2.trading_enabled)
+        e2.close()
+
+    def test_full_reset_refused_with_unmanaged_exposure(self):
+        tmp = tempfile.mkdtemp()
+        e = Engine(settings_for(tmp, live_trading=True))
+        e.broker.positions["BTCUSD"] = Position(
+            symbol="BTCUSD", strategy="MomentumRider", side="long", qty=1,
+            entry_price=100.0, stop_price=95.0, target_price=110.0, contract_value=1.0,
+            notional=100.0, entry_fee=0.0, opened_at=datetime.now(timezone.utc).isoformat(),
+            reason="r", client_id="u1", state=lc.UNKNOWN, venue="live",
+            execution_model="exchange")
+        e.request_reset()
+        e.drain_actions()
+        self.assertIn("BTCUSD", e.broker.positions)   # wipe refused, exposure kept
+        e.close()
 
 
 class SoftDrawdownTests(unittest.TestCase):
@@ -172,3 +230,44 @@ class BreadthRegimeTests(unittest.TestCase):
         labels = backtest._breadth_regimes(["A", "B", "C"], bars, s, "A")
         self.assertEqual(len(labels), len(bars["A"]))
         self.assertTrue(all(l == "trend" for l in labels[40:]))
+
+
+class IndicatorRuleTests(unittest.TestCase):
+    def test_supertrend_flips_on_a_reversal(self):
+        import numpy as np
+        up = np.arange(1, 80, dtype=float)
+        close = np.concatenate([up, up[::-1]])
+        high, low = close + 0.5, close - 0.5
+        trend, band = ind.supertrend(high, low, close, 10, 3.0)
+        self.assertEqual(trend[-1], -1)          # reversal -> downtrend
+        self.assertTrue(np.isfinite(band[-1]))
+        trend_up, _ = ind.supertrend(up + 0.5, up - 0.5, up, 10, 3.0)
+        self.assertEqual(trend_up[-1], 1)
+
+
+class IdempotentArchiveTests(unittest.TestCase):
+    def _fill(self, cid):
+        return Fill(symbol="BTCUSD", strategy="MomentumRider", side="long", qty=1,
+                    entry_price=100.0, exit_price=101.0, stop_price=99.0, target_price=102.0,
+                    pnl=1.0, reason="target", opened_at="2024-01-01T00:00:00+00:00",
+                    closed_at="2024-01-01T01:00:00+00:00", notional=100.0, client_id=cid)
+
+    def test_duplicate_close_is_not_double_counted(self):
+        tmp = tempfile.mkdtemp()
+        store = Store(os.path.join(tmp, "t.db"))
+        store.record_trade(self._fill("dup-1"))
+        store.record_trade(self._fill("dup-1"))   # replayed confirmation
+        self.assertEqual(store.count_trades(), 1)
+        self.assertAlmostEqual(store.realized_pnl(), 1.0)
+        store.close()
+
+
+class FeedSubscriptionTests(unittest.TestCase):
+    def test_active_channels_reflect_sent_subscriptions(self):
+        tmp = tempfile.mkdtemp()
+        feed = DeltaFeed(None, settings_for(tmp))
+        feed._subscribed = ["ticker", "trades"]
+        snap = feed.snapshot()
+        active = {c["name"] for c in snap["channels"] if c["active"]}
+        self.assertEqual(active, {"ticker", "trades"})
+        self.assertEqual(set(snap["subscribed"]), {"ticker", "trades"})

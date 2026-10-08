@@ -48,6 +48,7 @@ class Market:
         self.settings = settings
         self._universe: list[dict] = []
         self._universe_at: datetime | None = None
+        self._products: dict[str, dict] = {}
         self.last_universe_stats: dict = {}
         self._funding: dict[str, list[float]] = {}
         self._funding_series: dict[str, list[tuple[float, float]]] = {}
@@ -88,18 +89,27 @@ class Market:
             return self._universe
 
         tickers = self._raw_tickers(force=True)
+        products = self.client.call_endpoint("products", query={"page_size": 1000}) or []
+        if not isinstance(products, list):
+            raise ValueError("invalid products registry")
+        self._products = {p["symbol"]: p for p in products if p.get("symbol")}
+        tickers = [{**t, **{k: v for k, v in self._products.get(t.get("symbol"), {}).items()
+                           if k in ("contract_type", "contract_value", "tick_size", "id")},
+                    "product_id": self._products.get(t.get("symbol"), {}).get("id", t.get("product_id")),
+                    "product_trading_status": self._products.get(t.get("symbol"), {}).get("trading_status", t.get("product_trading_status"))}
+                   for t in tickers]
         perps = [t for t in tickers if t.get("contract_type") in self.settings.contract_types]
         operational = [t for t in perps if t.get("product_trading_status") == "operational"]
         rows: list[dict] = []
         for t in operational:
             symbol = t.get("symbol") or ""
             turnover = _f(t.get("turnover_usd"))
-            if turnover < self.settings.min_turnover_usd:
+            if turnover < self.settings.min_turnover_usd or _f(t.get("contract_value")) <= 0:
                 continue
             rows.append({
                 "symbol": symbol,
                 "product_id": t.get("product_id"),
-                "contract_value": _f(t.get("contract_value")) or 1.0,
+                "contract_value": _f(t.get("contract_value")),
                 "tick_size": _f(t.get("tick_size")) or 0.0,
                 "leverage": t.get("leverage"),
                 "turnover_usd": turnover,
@@ -124,7 +134,9 @@ class Market:
         return [u["symbol"] for u in self._universe]
 
     def product_specs(self) -> dict[str, dict]:
-        return {u["symbol"]: u for u in self._universe}
+        return {sym: {**p, "product_id": p.get("id"), "contract_value": _f(p.get("contract_value"))}
+                for sym, p in self._products.items() if _f(p.get("contract_value")) > 0}
+        
 
     def tickers_map(self, symbols: list[str] | None = None) -> dict[str, dict]:
         tickers = self._raw_tickers()
@@ -252,7 +264,10 @@ class Market:
 
         def fetch(sym: str) -> tuple[str, list[dict]]:
             try:
-                bars = self.client.candles(sym, resolution=resolution) or []
+                end = int(time.time())
+                bars = self.client.candles(sym, resolution=resolution,
+                                           start_sec=end - (limit + 2) * self._RES_SECONDS[resolution],
+                                           end_sec=end) or []
                 bars.sort(key=lambda b: b.get("time", 0))
                 return sym, bars[-limit:]
             except Exception as exc:  # noqa: BLE001
@@ -275,32 +290,9 @@ class Market:
             self._candles_cache.pop(key, None)
         return out
 
-    def history_candles(self, symbols: list[str], resolution: str, days: int, limit: int = 4000) -> dict[str, list[dict]]:
-        """A deep candle window (up to ~`days` back) per symbol, oldest-first.
-
-        The REST history endpoint caps responses at 4000 candles, so `days` is a
-        soft target — longer resolutions reach further back. Used for backtests.
-        """
+    def history_candles(self, symbols, resolution, days, limit=0):
         end = int(time.time())
-        start = end - days * 24 * 60 * 60
-        out: dict[str, list[dict]] = {}
-
-        def fetch(sym: str) -> tuple[str, list[dict]]:
-            try:
-                bars = self.client.candles(sym, resolution=resolution, start_sec=start, end_sec=end) or []
-                bars.sort(key=lambda b: b.get("time", 0))
-                return sym, bars[-limit:]
-            except Exception as exc:  # noqa: BLE001
-                log.warning("history candles %s %s failed: %s", sym, resolution, exc)
-                return sym, []
-
-        workers = max(1, self.settings.fetch_workers)
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futures = {ex.submit(fetch, sym): sym for sym in symbols}
-            for fut in as_completed(futures):
-                sym, bars = fut.result()
-                out[sym] = bars
-        return out
+        return self.candles_since(symbols, resolution, end - days * 86400, end, limit=limit)
 
     def candles_since(
         self,
@@ -308,16 +300,25 @@ class Market:
         resolution: str,
         start_sec: int,
         end_sec: int | None = None,
-        limit: int = 2000,
+        limit: int = 0,
     ) -> dict[str, list[dict]]:
         """Candles in [start_sec, end_sec], oldest-first, for exit reconstruction."""
         out: dict[str, list[dict]] = {}
 
         def fetch(sym: str) -> tuple[str, list[dict]]:
             try:
-                bars = self.client.candles(sym, resolution=resolution, start_sec=start_sec, end_sec=end_sec) or []
-                bars.sort(key=lambda b: b.get("time", 0))
-                return sym, bars[-limit:]
+                end = end_sec or int(time.time())
+                seconds = self._RES_SECONDS[resolution]
+                cursor = start_sec
+                by_time = {}
+                while cursor < end:
+                    chunk_end = min(end, cursor + 1900 * seconds)
+                    chunk = self.client.candles(sym, resolution=resolution, start_sec=cursor, end_sec=chunk_end) or []
+                    for bar in chunk:
+                        by_time[float(bar["time"])] = bar
+                    cursor = chunk_end
+                bars = [by_time[t] for t in sorted(by_time)]
+                return sym, bars[-limit:] if limit else bars
             except Exception as exc:  # noqa: BLE001
                 log.warning("candles %s %s failed: %s", sym, resolution, exc)
                 return sym, []

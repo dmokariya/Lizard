@@ -154,6 +154,7 @@ class Dashboard:
 
     def _backtest_payload(self) -> dict:
         return {"running": self.engine._backtest_running,
+                "error": self.engine._backtest_error,
                 "backtest": self.engine.backtest_latest()}
 
     def _sweep_payload(self) -> dict:
@@ -195,6 +196,7 @@ class Dashboard:
 
     def _walk_forward_payload(self) -> dict:
         return {"running": self.engine._wfo_running,
+                "error": self.engine._wfo_error,
                 "walk_forward": self.engine.walk_forward_latest()}
 
     def _delta_call(self, payload: dict) -> dict:
@@ -279,6 +281,8 @@ class Dashboard:
                     self._json(dashboard._edges_payload())
                 elif parsed.path == "/api/walk_forward":
                     self._json(dashboard._walk_forward_payload())
+                elif parsed.path == "/api/actions":
+                    self._json({"actions": dashboard.engine.actions_view()})
                 elif parsed.path == "/api/logs":
                     self._json(dashboard._logs_payload(qs))
                 else:
@@ -311,20 +315,15 @@ class Dashboard:
                 if self.path == "/api/delta/call":
                     self._json(dashboard._delta_call(self._body()))
                 elif self.path == "/api/start":
-                    dashboard.engine.set_trading(True)
-                    dashboard.patch(trading=True)
-                    self._json({"ok": True, "trading": True})
+                    self._json({"ok": True, **dashboard.engine.queue_action("start")})
                 elif self.path == "/api/stop":
-                    dashboard.engine.set_trading(False)
-                    dashboard.patch(trading=False)
-                    self._json({"ok": True, "trading": False})
+                    self._json({"ok": True, **dashboard.engine.queue_action("stop")})
                 elif self.path == "/api/reset":
-                    dashboard.engine.request_reset()
-                    self._json({"ok": True, "reset": True})
+                    self._json({"ok": True, **dashboard.engine.queue_action("reset")})
                 elif self.path == "/api/reset_learning":
-                    self._json(dashboard.engine.reset_learning())
+                    self._json({"ok": True, **dashboard.engine.queue_action("reset_learning")})
                 elif self.path == "/api/rebase_baseline":
-                    self._json(dashboard.engine.rebase_risk_baseline())
+                    self._json({"ok": True, **dashboard.engine.queue_action("rebase_baseline")})
                 elif self.path == "/api/backtest":
                     if dashboard.engine._backtest_running:
                         self._json({"ok": False, "error": "backtest already running"})
@@ -344,10 +343,9 @@ class Dashboard:
                     except (TypeError, ValueError):
                         amount = 0.0
                     note = str(body.get("note") or "")
-                    if self.path.endswith("/deposit"):
-                        self._json(dashboard.engine.wallet_deposit(amount, note))
-                    else:
-                        self._json(dashboard.engine.wallet_withdraw(amount, note))
+                    kind = "deposit" if self.path.endswith("/deposit") else "withdraw"
+                    self._json({"ok": True, **dashboard.engine.queue_action(
+                        kind, amount=amount, note=note)})
                 else:
                     self._json({"ok": False, "error": "not found"}, 404)
 
@@ -538,6 +536,15 @@ td.num{font-variant-numeric:tabular-nums}
         <button class="btn" onclick="rebaseBaseline()" title="Resets the catastrophic-drawdown peak to current equity (loosens a safety gate)">Rebase Risk Peak</button>
         <span class="logpath" id="lrMsg"></span>
       </div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">Operator Actions <span class="count" id="actCount">most recent 25</span></div>
+      <div class="controls"><span class="logpath">Start/stop, resets, rebases and wallet moves are queued and applied by the engine thread between passes — the status below is the engine's own record, not an optimistic guess.</span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>#</th><th>At</th><th>Action</th><th>Status</th><th>Detail</th></tr></thead>
+        <tbody id="actBody"></tbody>
+      </table></div>
     </div>
 
     <div class="section">
@@ -896,7 +903,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">WebSocket channels <span class="count" id="fdChanCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Channel</th><th>Access</th><th>Symbols</th><th class="num">Latest</th><th>Description</th></tr></thead>
+        <thead><tr><th>Channel</th><th>Active</th><th>Access</th><th>Symbols</th><th class="num">Latest</th><th>Description</th></tr></thead>
         <tbody id="fdChanBody"></tbody>
       </table></div>
     </div>
@@ -980,12 +987,29 @@ function setOffline(){
   document.getElementById('statusText').textContent='NO DATA';
 }
 
+async function pollAction(kind, msgEl){
+  for(let i=0;i<30;i++){
+    await new Promise(r=>setTimeout(r,1500));
+    let a={}; try{ a=await (await fetch('/api/actions')).json(); }catch(e){ continue; }
+    const act=(a.actions||[]).find(x=>x.kind===kind);
+    if(act && act.status!=='queued'){
+      if(msgEl) msgEl.textContent = act.status==='applied' ? (kind+' applied') : ('error: '+(act.error||''));
+      poll();
+      return act;
+    }
+  }
+  if(msgEl) msgEl.textContent = kind+' still queued (applies on the next engine pass)';
+  return null;
+}
+
 async function control(action){
   if(action==='reset' && !confirm('FULL WIPE: delete trades, wallet, positions and orders? This is not the learning reset.')) return;
-  await fetch('/api/'+action,{method:'POST'});
-  if(action==='start') setRunning(true);
-  else if(action==='stop') setRunning(false);
-  else poll();
+  let d={};
+  try{ d=await (await fetch('/api/'+action,{method:'POST'})).json(); }catch(e){ return; }
+  // The engine applies actions on its own thread; reflect the queued status
+  // truthfully and let the next snapshot report the real trading state.
+  if(d && d.status==='queued'){ await pollAction(action, null); }
+  poll();
 }
 
 async function resetLearning(){
@@ -993,8 +1017,12 @@ async function resetLearning(){
   const msg=document.getElementById('lrMsg');
   let d={};
   try{ d=await (await fetch('/api/reset_learning',{method:'POST'})).json(); }catch(e){ if(msg) msg.textContent='failed'; return; }
-  if(msg) msg.textContent = d.ok ? ('epoch '+d.epoch.slice(0,19)+' · kept '+d.trades_retained+' audit trades, '+d.positions_preserved+' positions') : ('error: '+(d.error||''));
-  poll();
+  if(msg) msg.textContent='queued (#'+(d.id||'?')+') — applying on the next engine pass';
+  const act=await pollAction('reset_learning', msg);
+  if(act && act.status==='applied' && msg){
+    const r=act.result||{};
+    msg.textContent='epoch '+(String(r.epoch||'').slice(0,19))+' · kept '+(r.trades_retained||0)+' audit trades, '+(r.positions_preserved||0)+' positions';
+  }
 }
 
 async function rebaseBaseline(){
@@ -1002,8 +1030,12 @@ async function rebaseBaseline(){
   const msg=document.getElementById('lrMsg');
   let d={};
   try{ d=await (await fetch('/api/rebase_baseline',{method:'POST'})).json(); }catch(e){ if(msg) msg.textContent='failed'; return; }
-  if(msg) msg.textContent = d.ok ? ('risk peak '+fmt(d.peak_before)+' -> '+fmt(d.peak_after)) : ('error: '+(d.error||''));
-  poll();
+  if(msg) msg.textContent='queued (#'+(d.id||'?')+') — applying on the next engine pass';
+  const act=await pollAction('rebase_baseline', msg);
+  if(act && act.status==='applied' && msg){
+    const r=act.result||{};
+    msg.textContent='risk peak '+fmt(r.peak_before)+' -> '+fmt(r.peak_after);
+  }
 }
 
 function showView(name){
@@ -1081,8 +1113,22 @@ async function walletTx(kind){
   if(!amt||amt<=0){ msg.textContent='enter a positive amount'; return; }
   let d={};
   try{ d=await (await fetch('/api/wallet/'+kind,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({amount:amt})})).json(); }catch(e){ return; }
-  msg.textContent = d.ok ? (kind+' recorded — balance $'+fmt(d.balance)) : (d.error||'failed');
-  if(d.ok) poll();
+  msg.textContent='queued (#'+(d.id||'?')+') — applying on the next engine pass';
+  const act=await pollAction(kind, msg);
+  if(act && act.status==='applied'){ const r=act.result||{}; msg.textContent=kind+' applied — balance $'+fmt(r.balance); poll(); }
+  else if(act && act.status==='error'){ msg.textContent='error: '+(act.error||'failed'); }
+}
+
+function renderActions(acts){
+  const body=document.getElementById('actBody');
+  if(!body) return;
+  const kb=(s)=>s==='applied'?'active':(s==='error'?'disabled':(s==='queued'?'learning':''));
+  const rows=(acts||[]).map(a=>{
+    const detail=a.status==='error'?(a.error||''):(a.result?JSON.stringify(a.result):'');
+    return `<tr><td class="num">${a.id}</td><td class="reason">${dt(a.at)}</td><td>${esc(a.kind)}</td>`+
+      `<td><span class="badge ${kb(a.status)}">${esc(a.status)}</span></td><td class="reason">${esc(detail)}</td></tr>`;
+  }).join('');
+  body.innerHTML=rows||'<tr><td colspan="5" class="empty">No operator actions yet</td></tr>';
 }
 
 function renderQuestions(qs){
@@ -1138,11 +1184,17 @@ function renderHealth(h, fn, d){
     ['External exposure', String(extPos.length),
       extPos.length?('unowned: '+extPos.map(p=>p.symbol+' '+p.side+' '+fmt(p.size)).join(', ')):'no unowned exchange positions',
       extPos.length?'warn':'pos'],
+    ['Exit management', (h.exit_management||{}).at?dt(h.exit_management.at):'never',
+      JSON.stringify((h.exit_management||{}).errors||{}), Object.keys((h.exit_management||{}).errors||{}).length?'neg':'pos'],
+    ['Pending exposure', '$'+fmt(h.reserved_notional), 'reserved until the order is proved filled or rejected', ''],
     ['Open / pending', (h.open_positions||0)+' / '+(h.pending_orders||0),
       (h.unknown_orders||0)+' unresolved · venue '+venue, (h.unknown_orders?'neg':'')],
     ['Unresolved', String(h.unknown_orders||0),
       (h.unknown_orders?unknownDetail.map(p=>p.symbol+': '+(p.reason||'')).join(' | ')
         :'no unresolved order transitions'), (h.unknown_orders?'neg':'pos')],
+    ['Isolated journal', String((h.isolated_positions||[]).length),
+      (h.isolated_positions||[]).map(p=>p.symbol+' '+p.venue+'/'+(p.execution_model||'unknown')).join(' | ')||'no foreign model positions', (h.isolated_positions||[]).length?'warn':'pos'],
+    ['Learning evidence', h.evidence_model||'unknown', 'only this execution model contributes to learning and paper PnL', ''],
     ['Learning epoch', h.learning_epoch?dt(h.learning_epoch):'none',
       (h.learning_epoch?'trades before this are audit only':'all history feeds learning')+
       ' · '+(sample.trades||0)+' trade(s)/'+(sample.days||0)+' day(s) in sample', ''],
@@ -1172,7 +1224,7 @@ function renderHealth(h, fn, d){
   if(inline&&fn){
     inline.textContent=['universe','valid_data','signals','eligible','intents','filled','closed']
       .map(k=>k.replace('_',' ')+' '+(fn[k]||0)).join('  ·  ')+
-      '  ·  rejected: '+['regime_rejected','cooldown_rejected','cost_rejected','risk_rejected','symbol_conflict','capacity_rejected']
+      '  ·  rejected: '+['regime_rejected','cooldown_rejected','cost_rejected','risk_rejected','preflight_rejected','symbol_conflict','not_selected','capacity_rejected']
       .map(k=>(fn[k]||0)).reduce((a,b)=>a+b,0);
   }
 }
@@ -1215,6 +1267,7 @@ function renderOverview(d){
   document.getElementById('c_questions').textContent=qs.length;
   document.getElementById('c_questionsSub').textContent=qs.length?('click to view '+qs.length+' item'+(qs.length>1?'s':'')):'no open questions';
   renderQuestions(qs);
+  renderActions(d.actions);
   const cg=Math.abs(c.gross_pnl)||0;
   const costRows=`<tr><td class="reason">Gross PnL (pre-cost)</td>`+
     `<td class="num ${cls(c.gross_pnl)}">${pnl(c.gross_pnl)}</td><td class="num">—</td><td class="num">—</td></tr>`+
@@ -1434,17 +1487,17 @@ async function loadLearning(){
   const rows=list.map(s=>{
     const need=s.min_sample_size||1;
     const needDays=s.required_days||1;
-    const pct=Math.min(100,(s.trades/need)*100);
-    const pctDays=Math.min(100,((s.days||0)/needDays)*100);
+    const pct=Math.min(100,((s.learning_trades||0)/need)*100);
+    const pctDays=Math.min(100,((s.learning_days||0)/needDays)*100);
     const ep=(s.endpoints||[]).join(', ');
     return `<tr>
       <td>${esc(s.name)}</td>
-      <td class="reason">${esc(ep)}</td>
+      <td class="reason">${esc(ep)} · ${esc(s.learning_regime)} · ${esc(s.evidence_model)}</td>
       <td><span class="badge ${s.benched?'benched':s.state}">${s.benched?'benched':s.state}</span></td>
       <td style="min-width:170px"><div class="bar"><div style="width:${pct}%;background:var(--amber)"></div></div>
         <div class="bar" style="margin-top:4px"><div style="width:${pctDays}%;background:var(--accent)"></div></div></td>
-      <td class="num">${s.trades}/${need}</td>
-      <td class="num">${s.days||0}/${needDays}</td>
+      <td class="num">${s.learning_trades||0}/${need}</td>
+      <td class="num">${s.learning_days||0}/${needDays}</td>
       <td class="num">${s.wins}</td>
       <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
       <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
@@ -1460,7 +1513,7 @@ async function loadLearning(){
     const [name,reg]=k.split('||');
     const v=rs[k];
     return `<tr><td>${esc(name)}</td><td><span class="badge learning">${esc(reg)}</span></td>`+
-      `<td class="num">${v.trades||0}</td><td class="num">${v.active_days||0}</td><td class="num">${v.wins||0}</td>`+
+      `<td class="num">${v.trades||0}</td><td class="num">${v.consecutive_days||0}</td><td class="num">${v.wins||0}</td>`+
       `<td class="num">${((v.win_rate||0)*100).toFixed(1)}%</td>`+
       `<td class="num ${cls(v.expectancy)}">${pnl(v.expectancy)}</td>`+
       `<td class="num ${v.profit_factor>1?'pos':(v.profit_factor<1?'neg':'')}">${v.profit_factor==null?'∞':Number(v.profit_factor).toFixed(2)}</td>`+
@@ -1566,20 +1619,24 @@ const FUNNEL_MEANING={
   universe:'Liquid perpetuals discovered', valid_data:'Symbols with usable candles',
   strategy_evaluations:'Strategy x symbol x timeframe generate() calls',
   signals:'Real strategy signals produced', no_signal:'Evaluated, no signal',
+  evaluation_error:'Strategy generate() raised — see logs',
   regime_rejected:'Suppressed outside its regime', cooldown_rejected:'Signal blocked by re-entry cooldown',
   cost_rejected:'Stop too tight vs round-trip cost', risk_rejected:'Per-trade risk/position cap',
-  symbol_conflict:'Signal on a symbol already held', capacity_rejected:'Book capacity / leverage full',
+  preflight_rejected:'Live readiness gate blocked the entry',
+  symbol_conflict:'Signal on a symbol already held', not_selected:'Lost symbol selection to another strategy',
+  capacity_rejected:'Book capacity / leverage full',
   duplicate_rejected:'Pending order already on the symbol', exploration_rejected:'Exploration disabled on live',
   eligible:'Cleared every filter, ready to trade', intents:'Durable INTENT rows written',
   submitted:'Sent to broker', acknowledged:'Broker accepted the order',
-  filled:'Confirmed fill', rejected:'Broker rejected', unknown_pending:'Awaiting reconciliation',
+  filled:'Confirmed fill', rejected:'Broker rejected', submission_uncertain:'Submission outcome unknown — reconciling',
+  unknown_pending:'Awaiting reconciliation',
   closed:'Position exited and archived'};
 async function loadFunnel(){
   let d={};
   try{ d=await (await fetch('/api/funnel')).json(); }catch(e){ return; }
   const cur=d.current||{}, life=d.lifetime||{};
   const order=['universe_raw','universe_operational','universe_above_turnover','universe','valid_data','strategy_evaluations','signals','eligible','intents','submitted','acknowledged','filled','closed',
-    'no_signal','regime_rejected','cooldown_rejected','cost_rejected','risk_rejected','symbol_conflict','capacity_rejected','duplicate_rejected','exploration_rejected','rejected','unknown_pending'];
+    'no_signal','evaluation_error','regime_rejected','cooldown_rejected','cost_rejected','risk_rejected','preflight_rejected','symbol_conflict','not_selected','capacity_rejected','duplicate_rejected','exploration_rejected','rejected','submission_uncertain','unknown_pending'];
   const rows=order.map(k=>`<tr><td>${esc(k.replace(/_/g,' '))}</td>`+
     `<td class="num">${fmtInt(cur[k]||0)}</td><td class="num">${fmtInt(life[k]||0)}</td>`+
     `<td class="reason">${esc(FUNNEL_MEANING[k]||'')}</td></tr>`).join('');
@@ -2016,11 +2073,12 @@ async function loadFeed(){
   const rows=chans.map(c=>{
     const n=(latest[c.name]||[]).length;
     const access=c.public?'<span class="rb target">public</span>':'<span class="rb stop">private</span>';
+    const active=c.active?'<span class="rb target">active</span>':'<span class="rb other">idle</span>';
     const syms=c.symbols==='none'?'—':(c.symbols==='all'?'all / list':(c.symbols==='index'?'index':(c.symbols==='expiry'?'ASSET-DDMMYY':'list')));
-    return `<tr><td>${esc(c.name)}<div class="reason">${esc(c.label)}</div></td><td>${access}</td><td class="reason">${esc(syms)}</td><td class="num">${n}</td><td class="reason" style="white-space:normal;max-width:460px">${esc(c.description)}</td></tr>`;
+    return `<tr><td>${esc(c.name)}<div class="reason">${esc(c.label)}</div></td><td>${active}</td><td>${access}</td><td class="reason">${esc(syms)}</td><td class="num">${n}</td><td class="reason" style="white-space:normal;max-width:460px">${esc(c.description)}</td></tr>`;
   }).join('');
-  document.getElementById('fdChanBody').innerHTML=rows||'<tr><td colspan="5" class="empty">No channels</td></tr>';
-  document.getElementById('fdChanCount').textContent=chans.length+' channels';
+  document.getElementById('fdChanBody').innerHTML=rows||'<tr><td colspan="6" class="empty">No channels</td></tr>';
+  document.getElementById('fdChanCount').textContent=chans.length+' channels · '+((d.subscribed||[]).length)+' subscribed';
 
   const names=Object.keys(latest);
   const panels=names.map(name=>{

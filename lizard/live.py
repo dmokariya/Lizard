@@ -19,6 +19,7 @@ from .lifecycle import (
     new_client_id,
 )
 from .paper import Fill, Position
+from .execution import reserved_notional
 from .risk import size_contracts
 
 log = logging.getLogger(__name__)
@@ -115,8 +116,9 @@ def _contradiction(pos: Position, lp: dict) -> str | None:
         return f"exchange holds {side} {size} but Lizard owns {pos.side} {pos.qty}"
     if size == 0:
         return "exchange reports zero size for a held position"
-    if size > pos.qty:
-        return f"exchange size {size} exceeds the {pos.qty} Lizard owns"
+    if size != pos.qty:
+        return (f"exchange size {size} differs from the {pos.qty} Lizard owns; "
+                "reconcile via confirmed exit fills")
     entry = lp.get("entry_price")
     if entry is not None and pos.entry_price > 0:
         try:
@@ -175,8 +177,9 @@ class LiveBroker:
         self.equity -= amount
 
     def total_notional(self) -> float:
-        managed = sum(p.notional for p in self.positions.values() if is_live(p.state))
-        external = sum((lp.get("entry_price") or 0.0) * abs(lp.get("size") or 0)
+        managed = sum(reserved_notional(p) for p in self.positions.values())
+        external = sum((lp.get("entry_price") or 0.0) * abs(lp.get("size") or 0) *
+                       self.specs.get(lp["symbol"], {}).get("contract_value", float("inf"))
                        for lp in self.external)
         return managed + external
 
@@ -205,6 +208,8 @@ class LiveBroker:
             client_id=client_id or new_client_id(self.s.order_prefix),
             state=SUBMITTED, venue="live", updated_at=now,
             kind=kind, execution_model="exchange",
+            requested_qty=qty, entry_pending=True, trail_trigger_r=self.s.trail_trigger_r,
+            trail_distance_r=self.s.trail_distance_r,
         )
         body = {
             "product_symbol": symbol,
@@ -256,6 +261,19 @@ class LiveBroker:
         pos.exit_reason = reason
         if funding_cost is not None:
             self._exit_funding[pos.client_id] = funding_cost
+            pos.funding_cost = funding_cost
+        if pos.entry_pending:
+            try:
+                self.desk.write("cancel_order", body={"id": pos.exchange_order_id,
+                                "product_id": self.specs.get(symbol, {}).get("product_id")})
+                status, entry = self._lookup_order(pos.client_id)
+                self._confirm_entry(pos, entry, {})
+                if pos.entry_pending:
+                    self._mark_unknown(pos, "entry cancellation not confirmed; exit waits for final size")
+                    return None
+            except Exception as exc:
+                self._mark_unknown(pos, f"entry cancellation uncertain: {exc}")
+                return None
         # Reuse the exit client id across retries so the exchange deduplicates:
         # an exit that landed but whose response was lost is adopted, never
         # submitted twice.
@@ -343,7 +361,7 @@ class LiveBroker:
         rather than being submitted a second time.
         """
         pending = [p for p in self.positions.values()
-                   if p.state in (INTENT, SUBMITTED, ACKNOWLEDGED, EXIT_SUBMITTED, UNKNOWN)]
+                   if p.state in (INTENT, SUBMITTED, ACKNOWLEDGED, EXIT_SUBMITTED, UNKNOWN) or p.entry_pending]
         if not pending:
             return []
         orders, fills = self._fetch_orders_fills()
@@ -358,7 +376,7 @@ class LiveBroker:
 
         confirmed: list[Fill] = []
         for pos in list(pending):
-            entry_phase = pos.state in (INTENT, SUBMITTED, ACKNOWLEDGED) or (
+            entry_phase = pos.entry_pending or pos.state in (INTENT, SUBMITTED, ACKNOWLEDGED) or (
                 pos.state == UNKNOWN and pos.exit_ref <= 0)
             if entry_phase:
                 entry = self._entry_order(pos, by_client, by_order)
@@ -386,6 +404,7 @@ class LiveBroker:
         if entry is None and pos.exchange_order_id:
             entry = by_order.get(str(pos.exchange_order_id))
         if entry is not None:
+            pos.exchange_order_id = _extract_id(entry) or pos.exchange_order_id
             return entry
         # Not in the recent order page. Give an in-flight order time to surface
         # before asking the exchange directly about this client id.
@@ -395,6 +414,7 @@ class LiveBroker:
             return None
         status, found = self._lookup_order(pos.client_id)
         if found is not None:
+            pos.exchange_order_id = _extract_id(found) or pos.exchange_order_id
             return found
         if status == "missing" and self.orders_ok:
             # Proven absence: Delta answered for this exact client id, the order
@@ -489,14 +509,14 @@ class LiveBroker:
         fills: list[dict] = []
         self.orders_ok = False
         try:
-            got = self.desk.read("orders", query={"states": "open,pending,closed", "page_size": 200})
+            got = self.desk.read("orders", query={"states": "open,pending,closed", "page_size": 50})
             if isinstance(got, list):
                 orders = got
                 self.orders_ok = True
         except Exception as exc:  # noqa: BLE001
             self.last_error = str(exc)
         try:
-            got = self.desk.read("fills", query={"page_size": 200})
+            got = self.desk.read("fills", query={"page_size": 50})
             if isinstance(got, list):
                 fills = got
         except Exception as exc:  # noqa: BLE001
@@ -535,29 +555,63 @@ class LiveBroker:
         return str(_first(entry, ("state", "status")) or "unknown").lower()
 
     def _confirm_entry(self, pos: Position, entry: dict | None, fills_by_order: dict) -> None:
-        if pos.exit_ref > 0:
-            # An exit was already requested; never resurrect the entry.
-            return
         state = self._order_state(entry)
-        oid = str(pos.exchange_order_id) if pos.exchange_order_id else None
-        order_fills = fills_by_order.get(oid or "", [])
+        pos.exchange_order_id = _extract_id(entry) or pos.exchange_order_id
+        order_fills = fills_by_order.get(str(pos.exchange_order_id or ""), [])
         price = self._fill_price(entry, order_fills)
-        if state == "closed" and price and price > 0:
+        filled = self._filled_size(entry, order_fills)
+        terminal = state == "closed" or state in _DEAD_ORDER_STATES
+        if filled is None and state == "closed":
+            filled = _num(entry or {}, ("size",), float(pos.requested_qty or pos.qty))
+        if price and filled and filled > 0:
+            if not float(filled).is_integer() or filled > (pos.requested_qty or pos.qty):
+                self._mark_unknown(pos, "invalid entry filled size")
+                return
+            pos.qty = pos.filled_qty = pos.original_qty = int(filled)
             pos.entry_price = price
-            pos.notional = pos.qty * pos.contract_value * price
+            pos.notional = pos.original_notional = pos.qty * pos.contract_value * price
             pos.entry_fee = self._fill_fee(entry, order_fills)
+            pos.opened_at, pos.timestamp_source = self._execution_time(entry, order_fills, pos.opened_at)
+            pos.entry_pending = not terminal
             pos.state = OPEN
             pos.updated_at = _iso()
-            log.info("LIVE entry confirmed %s %s qty=%d @ %.6f", pos.side, pos.symbol, pos.qty, price)
-        elif state in _DEAD_ORDER_STATES:
-            pos.state = REJECTED
-            pos.updated_at = _iso()
-            log.error("LIVE entry %s %s: order %s", pos.symbol, state, pos.client_id)
+        elif terminal:
+            if filled == 0 or (state in _DEAD_ORDER_STATES and not price):
+                pos.entry_pending = False
+                pos.state = REJECTED
+                pos.updated_at = _iso()
+            else:
+                self._mark_unknown(pos, "terminal entry has no confirmable price/size")
+
+    @staticmethod
+    def _execution_time(entry, fills, fallback):
+        stamps = [f.get("created_at") or f.get("timestamp") for f in fills]
+        if not stamps and entry:
+            stamps = [entry.get("updated_at") or entry.get("created_at")]
+        for stamp in sorted((str(t) for t in stamps if t), reverse=True):
+            try:
+                if stamp.replace(".", "", 1).isdigit():
+                    value = float(stamp)
+                    while value > 1e11:
+                        value /= 1000
+                    return datetime.fromtimestamp(value, timezone.utc).isoformat(), "provider"
+                dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.isoformat(), "provider"
+            except (ValueError, OverflowError):
+                continue
+        return fallback, "observation_estimate"
 
     @staticmethod
     def _filled_size(entry: dict | None, fills: list[dict]) -> float | None:
         """Size the exchange actually filled, or None when it is not stated."""
         if entry is not None:
+            if "unfilled_size" in entry and "size" in entry:
+                total = _num(entry, ("size",), float("nan"))
+                remaining = _num(entry, ("unfilled_size",), float("nan"))
+                if math.isfinite(total) and math.isfinite(remaining) and 0 <= remaining <= total:
+                    return total - remaining
             raw = _first(entry, ("filled_size", "size_filled", "filled_quantity",
                                  "executed_size"))
             try:
@@ -597,6 +651,10 @@ class LiveBroker:
         direction = 1.0 if pos.side == "long" else -1.0
         gross = (price - pos.entry_price) * direction * closed_qty * pos.contract_value
         fee = self._fill_fee(entry, order_fills)
+        if not pos.original_qty:
+            pos.original_qty = pos.qty
+            pos.original_notional = pos.notional
+        pos.partial_exit_value += price * closed_qty
         pos.partial_exit_pnl = (pos.partial_exit_pnl or 0.0) + gross
         pos.exit_fee = (pos.exit_fee or 0.0) + fee
         pos.qty -= closed_qty
@@ -616,7 +674,7 @@ class LiveBroker:
         oid = str(pos.exit_order_id) if pos.exit_order_id else None
         order_fills = fills_by_order.get(oid or "", [])
         price = self._fill_price(entry, order_fills)
-        if state != "closed" or not price or price <= 0:
+        if state not in ({"closed"} | _DEAD_ORDER_STATES) or not price or price <= 0:
             if state in _DEAD_ORDER_STATES:
                 # Refused without a confirmable fill: the position is still
                 # held, so park it as unresolved instead of looping
@@ -626,13 +684,19 @@ class LiveBroker:
         filled = self._filled_size(entry, order_fills)
         if filled is not None and filled < pos.qty - 1e-9:
             return self._settle_partial(pos, price, filled, entry, order_fills)
+        if filled is not None and (not float(filled).is_integer() or filled > pos.qty):
+            self._mark_unknown(pos, "exit fill exceeds owned quantity")
+            return None
         exit_fee = (pos.exit_fee or 0.0) + self._fill_fee(entry, order_fills)
-        funding = self._exit_funding.pop(pos.client_id, 0.0) or 0.0
+        funding = pos.funding_cost or self._exit_funding.pop(pos.client_id, 0.0) or 0.0
         direction = 1.0 if pos.side == "long" else -1.0
         contracts = pos.qty * pos.contract_value
         gross = (price - pos.entry_price) * direction * contracts + (pos.partial_exit_pnl or 0.0)
         net = gross - pos.entry_fee - exit_fee - funding
-        now = _iso()
+        now, timestamp_source = self._execution_time(entry, order_fills, _iso())
+        original_qty = pos.original_qty or pos.qty
+        original_notional = pos.original_notional or pos.notional
+        average_exit = (pos.partial_exit_value + price * pos.qty) / original_qty
         pos.state = CLOSED
         pos.exit_price = price
         pos.exit_fee = exit_fee
@@ -642,13 +706,14 @@ class LiveBroker:
         pos.notional = pos.qty * pos.contract_value * pos.entry_price
         log.info("LIVE exit confirmed %s %s pnl=%.2f", pos.side, pos.symbol, net)
         return Fill(
-            symbol=pos.symbol, strategy=pos.strategy, side=pos.side, qty=pos.qty,
-            entry_price=pos.entry_price, exit_price=price, stop_price=pos.stop_price,
+            symbol=pos.symbol, strategy=pos.strategy, side=pos.side, qty=original_qty,
+            entry_price=pos.entry_price, exit_price=average_exit, stop_price=pos.stop_price,
             target_price=pos.target_price, pnl=net, reason=pos.exit_reason or "exit",
             opened_at=pos.opened_at, closed_at=now, regime=pos.regime,
             entry_fee=pos.entry_fee, exit_fee=exit_fee, funding=funding, gross_pnl=gross,
-            notional=pos.notional,
-            return_pct=(net / pos.notional * 100.0) if pos.notional else 0.0,
+            notional=original_notional, mfe=pos.mfe, mae=pos.mae,
+            funding_source=pos.funding_source, timestamp_source=timestamp_source,
+            return_pct=(net / original_notional * 100.0) if original_notional else 0.0,
             client_id=pos.client_id,
             kind=pos.kind,
             execution_model="exchange",

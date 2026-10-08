@@ -54,6 +54,22 @@ class Position:
     # False for positions that were already open at the learning-epoch reset:
     # they are managed and settled normally but never enter the new learning run.
     learning_eligible: bool = True
+    original_qty: int = 0
+    requested_qty: int = 0
+    filled_qty: int = 0
+    entry_pending: bool = False
+    original_notional: float = 0.0
+    partial_exit_value: float = 0.0
+    funding_cost: float = 0.0
+    funding_source: str = "estimate"
+    timestamp_source: str = "observation"
+    best_price: float | None = None
+    worst_price: float | None = None
+    mfe: float = 0.0
+    mae: float = 0.0
+    last_exit_scan_ts: float = 0.0
+    trail_trigger_r: float | None = None
+    trail_distance_r: float | None = None
 
 
 @dataclass
@@ -85,6 +101,9 @@ class Fill:
     kind: str = "EDGE"
     execution_model: str = "paper_sim"
     learning_eligible: bool = True
+
+    funding_source: str = "estimate"
+    timestamp_source: str = "observation"
 
     @property
     def fees(self) -> float:
@@ -145,6 +164,7 @@ class PaperBroker:
         client_id: str | None = None,
         regime: str | None = None,
         kind: str = "EDGE",
+        opened_at: str | None = None,
     ) -> Position:
         slip = self.slippage(entry_price)
         adverse = slip + half_spread
@@ -157,7 +177,7 @@ class PaperBroker:
             fill = entry_price + adverse if side == "long" else entry_price - adverse
         notional = qty * contract_value * fill
         fee = notional * fee_rate
-        now = datetime.now(timezone.utc).isoformat()
+        now = opened_at or datetime.now(timezone.utc).isoformat()
         pos = Position(
             symbol=symbol,
             strategy=strategy,
@@ -182,6 +202,9 @@ class PaperBroker:
             updated_at=now,
             kind=kind,
             execution_model="maker_sim" if maker else "taker_sim",
+            original_qty=qty, requested_qty=qty, filled_qty=qty, original_notional=notional,
+            timestamp_source="simulation", trail_trigger_r=self.s.trail_trigger_r,
+            trail_distance_r=self.s.trail_distance_r,
         )
         self.positions[symbol] = pos
         self.equity -= fee
@@ -204,11 +227,11 @@ class PaperBroker:
 
     def close(self, symbol: str, exit_ref: float, reason: str, *,
               exit_half_spread: float | None = None,
-              funding_cost: float | None = None) -> Fill | None:
+              funding_cost: float | None = None, closed_at: str | None = None) -> Fill | None:
         pos = self.positions.pop(symbol, None)
         if pos is None:
             return None
-        closed_at = datetime.now(timezone.utc).isoformat()
+        closed_at = closed_at or datetime.now(timezone.utc).isoformat()
         # The exit leg uses the spread quoted at exit when the engine supplies it,
         # otherwise the entry-time spread as a fallback.
         hs_exit = exit_half_spread if exit_half_spread is not None else pos.half_spread
@@ -290,6 +313,7 @@ class PaperBroker:
             kind=pos.kind,
             execution_model="maker_sim" if maker else "taker_sim",
             learning_eligible=pos.learning_eligible,
+            mfe=pos.mfe, mae=pos.mae, funding_source=pos.funding_source, timestamp_source="simulation",
         )
 
     def total_notional(self) -> float:

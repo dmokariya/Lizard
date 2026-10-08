@@ -183,6 +183,8 @@ class DeltaFeed:
                 entry["symbols"] = symbols
             channels.append(entry)
         if channels:
+            with self._lock:
+                self._subscribed = [c["name"] for c in channels]
             ws.send(json.dumps({"type": "subscribe", "payload": {"channels": channels}}))
 
     def _run_private(self) -> None:
@@ -256,6 +258,8 @@ class DeltaFeed:
                 entry["symbols"] = ["all"]
             channels.append(entry)
         if channels:
+            with self._lock:
+                self._subscribed = [c["name"] for c in channels]
             ws.send(json.dumps({"type": "subscribe", "payload": {"channels": channels}}))
 
     # ---- message handling ----
@@ -303,6 +307,8 @@ class DeltaFeed:
             latest = dict(self._latest)
             recent = list(self._recent)[-100:]
             symbols = list(self._symbols)
+            subscribed = list(self._subscribed)
+        active = set(subscribed)
         by_channel: dict[str, list[dict]] = {}
         for msg in latest.values():
             by_channel.setdefault(msg.get("type", "?"), []).append(msg)
@@ -313,6 +319,7 @@ class DeltaFeed:
             "public_url": self.public_url,
             "private_url": self.private_url,
             "symbols": symbols,
+            "subscribed": subscribed,
             "channels": [
                 {
                     "name": c.name,
@@ -320,6 +327,7 @@ class DeltaFeed:
                     "public": c.public,
                     "symbols": c.symbols,
                     "description": c.description,
+                    "active": c.name in active,
                 }
                 for c in CHANNELS.values()
             ],

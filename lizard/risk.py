@@ -4,7 +4,8 @@ import logging
 import math
 
 from .config import Settings
-from .lifecycle import is_live
+from .execution import reserved_notional
+from .lifecycle import reserves_exposure
 
 log = logging.getLogger(__name__)
 
@@ -48,7 +49,7 @@ def size_contracts(equity: float, entry: float, stop: float, contract_value: flo
 
 
 def symbol_exposure(positions: dict, symbol: str) -> float:
-    return sum(p.notional for p in positions.values() if p.symbol == symbol and is_live(p.state))
+    return sum(reserved_notional(p) for p in positions.values() if p.symbol == symbol and reserves_exposure(p.state))
 
 
 def pretrade_check(symbol: str, side: str, qty: int, price: float, stop: float,
@@ -64,8 +65,8 @@ def pretrade_check(symbol: str, side: str, qty: int, price: float, stop: float,
     if equity <= 0:
         return False, "no equity"
     new_notional = qty * contract_value * price
-    live = {k: p for k, p in positions.items() if is_live(p.state)}
-    gross = sum(p.notional for p in live.values())
+    live = {k: p for k, p in positions.items() if reserves_exposure(p.state)}
+    gross = sum(reserved_notional(p) for p in live.values())
     if not _finite(gross):
         return False, "non-finite book notional"
     if len(live) >= settings.max_open_positions:

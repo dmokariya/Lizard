@@ -436,12 +436,13 @@ class LiquiditySweep(BaseStrategy):
 
 
 class VolumeProfile(BaseStrategy):
-    """Volume-at-price value area: fade a move outside the value area back toward
-    the point of control.
+    """Volume-at-price value area: fade a move outside the value area back toward it.
 
-    Each bar's volume is spread across the price bins its range covers; the bins
-    holding `value_area_fraction` of the volume form the value area. Price below
-    the area is bought back toward it, price above is sold."""
+    Note: the name is historical. Volume is binned over
+    `volume_profile_lookback` bars; the bins holding `value_area_fraction` of the
+    volume form the value area. Signals fade back toward the value area, but
+    risk/exit geometry uses the shared ATR stop + `reward_risk` target (not a
+    point-of-control target)."""
 
     name = "VolumeProfile"
     regimes = ("mean_reversion",)
@@ -494,11 +495,13 @@ class VolumeProfile(BaseStrategy):
 
 
 class AnchoredVWAP(BaseStrategy):
-    """Trend continuation on an anchored-VWAP reclaim.
+    """VWAP reclaim continuation.
 
-    VWAP anchored `vwap_anchor_bars` back is the average price since that
-    reference. A close crossing above it shows buyers taking control (short
-    below), read as continuation."""
+    Note: the name is historical. The VWAP is recomputed over a rolling window
+    of `vwap_anchor_bars` bars ending at each bar (a rolling VWAP), not anchored
+    to a single session/event; a close crossing it is read as control changing
+    hands and traded as continuation.
+    """
 
     name = "AnchoredVWAP"
     regimes = ("trend",)

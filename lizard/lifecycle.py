@@ -66,6 +66,10 @@ def is_live(state: str) -> bool:
     return state in LIVE_STATES
 
 
+def reserves_exposure(state: str) -> bool:
+    return state not in TERMINAL_STATES
+
+
 def is_terminal(state: str) -> bool:
     return state in TERMINAL_STATES
 

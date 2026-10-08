@@ -8,7 +8,22 @@ from datetime import datetime, timedelta, timezone
 from lizard import research
 from lizard.config import load_settings
 from lizard.engine import Engine
+from lizard.execution import MODEL_VERSION
 from lizard.strategies import Signal
+
+
+def exec_spec(**over):
+    base = {"exit_resolution": "5m", "max_holding_hours": 4.0, "funding_holding_hours": 4.0,
+            "trail_trigger_r": 2.5, "trail_distance_r": 1.5}
+    base.update(over)
+    return json.dumps({"version": MODEL_VERSION, "model": "taker_sim",
+                       "timeframe": "15m", "settings": base})
+
+
+def five_min_bars(start_ts, n=48, price=100.0, step=0.0):
+    return [{"time": start_ts + 300 * (i + 1), "open": price + i * step,
+             "high": price + i * step + 0.5, "low": price + i * step - 0.5,
+             "close": price + i * step, "volume": 1.0} for i in range(n)]
 
 
 def settings_for(tmp, **over):
@@ -216,7 +231,7 @@ class EngineResearchTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.s = settings_for(self.tmp, edge_min_sample=3, edge_min_days=1,
                               edge_resolve_seconds=0, candidate_dedupe_min=0,
-                              edge_resolve_horizon_hours=4.0)
+                              edge_resolve_horizon_hours=4.0, max_holding_hours=4.0)
         self.engine = Engine(self.s)
 
     def tearDown(self):
@@ -250,15 +265,27 @@ class EngineResearchTests(unittest.TestCase):
 
     def test_forward_outcome_is_direction_adjusted(self):
         at = datetime(2026, 1, 1, tzinfo=timezone.utc)
-        bars = [{"time": at.timestamp() + 3600 * (i + 1), "high": 100.0 + i + 1,
-                 "low": 99.0 + i, "close": 100.0 + i + 0.5} for i in range(5)]
-        row = {"at": at.isoformat(), "side": "long", "entry_ref": 100.0, "cost_frac": 0.001}
-        out = self.engine._forward_outcome(row, bars)
+        bars = five_min_bars(at.timestamp(), price=100.0, step=0.5)
+        row = {"at": at.isoformat(), "strategy": "MomentumRider", "symbol": "BTCUSD",
+               "side": "long", "entry_ref": 100.0, "stop_price": 90.0, "target_price": 110.0,
+               "cost_frac": 0.001, "funding_rate": 0.0, "execution_spec": exec_spec()}
+        out, status = self.engine._forward_outcome(row, bars)
+        self.assertEqual(status, "resolved")
         self.assertIsNotNone(out)
         self.assertGreater(out["fwd_1h"], 0)
-        self.assertAlmostEqual(out["hyp_net"], out["fwd_1h"] - 0.001)
-        short = self.engine._forward_outcome({**row, "side": "short"}, bars)
+        short, status = self.engine._forward_outcome({**row, "side": "short"}, bars)
+        self.assertEqual(status, "resolved")
         self.assertLess(short["fwd_1h"], 0)
+
+    def test_legacy_candidate_is_retired_not_left_pending(self):
+        now = datetime.now(timezone.utc)
+        self.engine.store.record_candidates([{
+            "at": (now - timedelta(hours=6)).isoformat(), "strategy": "MomentumRider",
+            "symbol": "BTCUSD", "side": "long", "entry_ref": 100.0,
+            "stop_price": 95.0, "target_price": 110.0, "accepted": 1}])
+        self.engine.market.candles_since = lambda *a, **k: {"BTCUSD": []}
+        self.engine._resolve_candidates()
+        self.assertEqual(self.engine.store.pending_candidates(10 * 3600, 72 * 3600), [])
 
     def test_full_pass_offline_builds_edge_view(self):
         base_time = datetime.now(timezone.utc).timestamp() - 3600 * 400
@@ -292,7 +319,8 @@ class EngineResearchTests(unittest.TestCase):
         self.engine.store.record_candidates([{
             "at": at.isoformat(), "strategy": "MomentumRider", "symbol": "BTCUSD",
             "side": "long", "entry_ref": 100.0, "stop_price": 95.0, "target_price": 110.0,
-            "accepted": 1, "families": json.dumps(["price"])}])
+            "accepted": 1, "families": json.dumps(["price"]),
+            "execution_spec": exec_spec(exit_resolution="15m")}])
         start = at.timestamp()
 
         def bars(n):
@@ -346,10 +374,9 @@ class EngineResearchTests(unittest.TestCase):
         self.engine.store.record_candidates([{
             "at": at.isoformat(), "strategy": "MomentumRider", "symbol": "BTCUSD",
             "side": "long", "entry_ref": 100.0, "stop_price": 95.0, "target_price": 110.0,
-            "accepted": 1, "families": json.dumps(["price"])}])
-        start = at.timestamp()
-        bars = [{"time": start + 3600 * (i + 1), "open": 100.0, "high": 100.4,
-                 "low": 99.9, "close": 100.2} for i in range(6)]
+            "accepted": 1, "families": json.dumps(["price"]),
+            "execution_spec": exec_spec()}])
+        bars = five_min_bars(at.timestamp(), price=100.0, step=0.2)
         self.engine.market.candles_since = lambda *a, **k: {"BTCUSD": bars}
         self.assertEqual(self.engine._resolve_candidates(), 1)
         self.assertEqual(self.engine._resolve_candidates(), 0)
@@ -378,7 +405,7 @@ class EngineResearchTests(unittest.TestCase):
         self.engine._edge_states = {"MomentumRider": {
             "state": "EDGE", "multiplier": 1.0, "data_adequate": True}}
         self.assertAlmostEqual(
-            self.engine._allocations({}, {})["MomentumRider"]["weight"], 1.0)
+            self.engine._allocations({}, {})["MomentumRider"]["weight"], base)
 
         self.engine._edge_states = {"MomentumRider": {
             "state": "DEGRADED", "multiplier": 0.25, "data_adequate": True}}
@@ -387,14 +414,14 @@ class EngineResearchTests(unittest.TestCase):
 
     def test_engine_resolves_pending_candidate_and_populates_edge_view(self):
         now = datetime.now(timezone.utc)
+        at = now - timedelta(hours=6)
         self.engine.store.record_candidates([{
-            "at": (now - timedelta(hours=6)).isoformat(), "strategy": "MomentumRider",
+            "at": at.isoformat(), "strategy": "MomentumRider",
             "symbol": "BTCUSD", "side": "long", "regime": "trend", "entry_ref": 100.0,
             "stop_price": 95.0, "target_price": 110.0, "kind": "EDGE", "accepted": 1,
-            "families_aligned": 1, "families": json.dumps(["price"])}])
-        start = (now - timedelta(hours=6)).timestamp()
-        bars = [{"time": start + 3600 * (i + 1), "open": 100.0 + i, "high": 101.0 + i,
-                 "low": 99.0 + i, "close": 100.5 + i} for i in range(6)]
+            "families_aligned": 1, "families": json.dumps(["price"]),
+            "execution_spec": exec_spec()}])
+        bars = five_min_bars(at.timestamp(), price=100.0, step=0.2)
         self.engine.market.candles_since = lambda symbols, res, s0, e0: {"BTCUSD": bars}
         self.engine._resolve_candidates()
         self.assertEqual(self.engine.store.candidate_summary()["resolved"], 1)

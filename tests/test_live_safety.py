@@ -34,14 +34,18 @@ def broker_for():
 
 
 def pos(client_id="p1", state=lc.OPEN, qty=1, side="long", entry=100.0,
-        exit_ref=0.0, exit_client_id=None, exchange_order_id=None):
+        exit_ref=0.0, exit_client_id=None, exchange_order_id=None,
+        execution_model="exchange"):
     return Position(symbol="BTCUSD", strategy="MomentumRider", side=side, qty=qty,
                     entry_price=entry, stop_price=95.0, target_price=110.0,
                     contract_value=1.0, notional=entry * qty, entry_fee=0.0,
                     opened_at="2024-01-01T00:00:00+00:00", reason="r",
                     updated_at="2024-01-01T00:00:00+00:00", client_id=client_id,
                     state=state, venue="live", exit_ref=exit_ref,
-                    exit_client_id=exit_client_id, exchange_order_id=exchange_order_id)
+                    exit_client_id=exit_client_id, exchange_order_id=exchange_order_id,
+                    execution_model=execution_model,
+                    original_qty=qty, requested_qty=qty, filled_qty=qty,
+                    original_notional=entry * qty)
 
 
 def order(desk, oid, cid, state="open", price=None, size=None, side="buy"):
@@ -248,14 +252,15 @@ class SyncAccountProvenanceTests(unittest.TestCase):
         self.assertEqual(b.positions["BTCUSD"].state, lc.UNKNOWN)
         self.assertIn("BTCUSD", b.conflicts)
 
-    def test_smaller_exchange_size_is_adopted(self):
+    def test_smaller_exchange_size_is_a_conflict_not_silently_adopted(self):
+        # Shrinking ownership on a reconcile read would hide a missing exit fill;
+        # the position is parked UNKNOWN until confirmed fills reconcile it.
         b = broker_for()
         p = pos(qty=2)
         b.positions["BTCUSD"] = p
         b.sync_account(10_000.0, [self._lp(size=1)])
-        self.assertEqual(p.state, lc.OPEN)
-        self.assertEqual(p.qty, 1)
-        self.assertEqual(b.conflicts, {})
+        self.assertEqual(p.state, lc.UNKNOWN)
+        self.assertIn("BTCUSD", b.conflicts)
 
     def test_entry_price_drift_is_a_conflict(self):
         b = broker_for()

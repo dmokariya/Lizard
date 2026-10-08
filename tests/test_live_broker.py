@@ -33,6 +33,7 @@ def mark_live_ready(engine, symbol: str | None = None, bid: float = 99.9,
         engine.broker.conflicts = {}
     if symbol:
         engine._last_tickers[symbol] = {"best_bid": bid, "best_ask": ask}
+        engine._quote_at[symbol] = now
     return engine
 
 

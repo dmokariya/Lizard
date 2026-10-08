@@ -12,7 +12,7 @@ def assess(stats: dict | None, settings: Settings) -> dict:
     """
     s = stats or {}
     trades = s.get("trades", 0)
-    active_days = s.get("active_days", 0)
+    active_days = s.get("consecutive_days", 0)
     span_days = s.get("span_days", 0.0)
     expectancy = s.get("expectancy", 0.0)
     profit_factor = s.get("profit_factor", 0.0)
@@ -62,33 +62,18 @@ def has_sample(stats: dict | None, settings: Settings) -> bool:
     """True when a stats bucket meets the full promotion sample gate."""
     s = stats or {}
     return (s.get("trades", 0) >= settings.min_sample_size
-            and s.get("active_days", 0) >= settings.promotion_days
+            and s.get("consecutive_days", 0) >= settings.promotion_days
             and s.get("span_days", 0.0) >= settings.promotion_days - 1)
 
 
 def plan(strategy_names: list[str], regime_stats: dict[tuple[str, str], dict],
          overall_stats: dict[str, dict], settings: Settings, regime: str) -> dict[str, dict]:
-    """Per-strategy allocation from the current regime's evidence.
-
-    A (strategy, regime) pair is assessed on its own evidence when that pair has
-    a full sample, so a strategy can be active in one regime and still learning
-    in another. When the current regime's sample is thin, fall back to the
-    strategy's overall evidence instead of calling it "learning" forever — a
-    strategy with a clearly negative overall record gets demoted, and a positive
-    one is judged on the evidence that exists. Only when neither bucket has a
-    full sample does it stay in `learning`.
-    """
+    """Assess each strategy using only evidence from the current regime."""
     out: dict[str, dict] = {}
     for name in strategy_names:
         pair = regime_stats.get((name, regime))
         if has_sample(pair, settings):
             out[name] = assess(pair, settings)
-            continue
-        overall = overall_stats.get(name)
-        if has_sample(overall, settings):
-            alloc = assess(overall, settings)
-            alloc["reason"] += f" · overall evidence (thin {regime} sample)"
-            out[name] = alloc
             continue
         if pair:
             out[name] = assess(pair, settings)   # partial regime sample -> learning
@@ -141,7 +126,9 @@ def apply_backtest_prior(allocations: dict[str, dict], backtest: dict | None, se
     """
     if not backtest:
         return allocations
-    bt_strategies = backtest.get("strategies") or {}
+    if settings.live_trading or settings.fill_mode == "maker" or backtest.get("model_version") != "execution_v2":
+        return allocations
+    bt_strategies = backtest.get("taker") or (backtest.get("strategies") if backtest.get("fill_mode") == "taker" else {}) or {}
     for name, alloc in allocations.items():
         if alloc["state"] != "learning":
             continue
@@ -151,7 +138,7 @@ def apply_backtest_prior(allocations: dict[str, dict], backtest: dict | None, se
         pf = bt.get("profit_factor", 0.0)
         cap = bt.get("avg_capture", 0.0)
         if pf >= settings.promote_profit_factor and cap > 0.0:
-            alloc["weight"] = min(1.0, round(settings.learning_weight * 2.0, 2))
+            alloc["weight"] = settings.learning_weight
             alloc["reason"] += f" · bt prior PF {pf:.2f}"
         elif pf < 1.0:
             alloc["weight"] = settings.explore_weight

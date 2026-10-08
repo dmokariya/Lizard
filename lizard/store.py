@@ -170,6 +170,7 @@ CREATE TABLE IF NOT EXISTS candidates (
     mr_dislocation INTEGER NOT NULL DEFAULT 0,
     cont_dislocation INTEGER NOT NULL DEFAULT 0,
     resolved INTEGER NOT NULL DEFAULT 0,
+    resolution_status TEXT,
     fwd_15m REAL,
     fwd_30m REAL,
     fwd_1h REAL,
@@ -201,7 +202,7 @@ CREATE INDEX IF NOT EXISTS idx_edge_states_strategy ON edge_states(strategy, id)
 """
 
 _CANDIDATE_FIELDS: tuple[str, ...] = (
-    "at", "strategy", "symbol", "side", "regime", "entry_ref", "stop_price",
+    "execution_spec", "at", "strategy", "symbol", "side", "regime", "entry_ref", "stop_price",
     "target_price", "qty", "notional", "kind", "accepted", "reject_reason",
     "reward_risk", "risk_frac", "cost_frac", "funding_rate", "funding_z",
     "rel_ret", "rel_rank", "mkt_rel_ret", "abs_mom", "trend_sign", "btc_dir",
@@ -213,6 +214,8 @@ _CANDIDATE_FIELDS: tuple[str, ...] = (
 # Columns added after the initial schema; existing databases are migrated in
 # place so old trades keep working (missing values default to 0).
 _COST_COLUMNS: dict[str, str] = {
+    "funding_source": "TEXT NOT NULL DEFAULT 'legacy_unknown'",
+    "timestamp_source": "TEXT NOT NULL DEFAULT 'legacy_unknown'",
     "regime": "TEXT",
     "entry_fee": "REAL NOT NULL DEFAULT 0",
     "exit_fee": "REAL NOT NULL DEFAULT 0",
@@ -240,6 +243,23 @@ _COST_COLUMNS: dict[str, str] = {
 # positions columns added after the journal shipped. Keep every column that has
 # ever been added here so older databases migrate in place.
 _POSITION_MIGRATIONS: dict[str, str] = {
+    "original_qty": 'INTEGER NOT NULL DEFAULT 0',
+    "requested_qty": 'INTEGER NOT NULL DEFAULT 0',
+    "filled_qty": 'INTEGER NOT NULL DEFAULT 0',
+    "entry_pending": 'INTEGER NOT NULL DEFAULT 0',
+    "original_notional": 'REAL NOT NULL DEFAULT 0',
+    "partial_exit_value": 'REAL NOT NULL DEFAULT 0',
+    "funding_cost": 'REAL NOT NULL DEFAULT 0',
+    "funding_source": "TEXT NOT NULL DEFAULT 'estimate'",
+    "timestamp_source": "TEXT NOT NULL DEFAULT 'observation'",
+    "best_price": 'REAL',
+    "worst_price": 'REAL',
+    "mfe": 'REAL NOT NULL DEFAULT 0',
+    "mae": 'REAL NOT NULL DEFAULT 0',
+    "last_exit_scan_ts": 'REAL NOT NULL DEFAULT 0',
+    "trail_trigger_r": 'REAL',
+    "trail_distance_r": 'REAL',
+
     "exit_client_id": "TEXT",
     "kind": "TEXT NOT NULL DEFAULT 'EDGE'",
     "execution_model": "TEXT",
@@ -257,6 +277,22 @@ _POSITION_FIELDS: tuple[str, ...] = (
     "exit_client_id", "exit_ref", "exit_price", "exit_fee", "exit_reason",
     "pnl", "closed_at", "updated_at", "kind", "execution_model", "learning_eligible",
     "partial_exit_pnl",
+    "original_qty",
+    "requested_qty",
+    "filled_qty",
+    "entry_pending",
+    "original_notional",
+    "partial_exit_value",
+    "funding_cost",
+    "funding_source",
+    "timestamp_source",
+    "best_price",
+    "worst_price",
+    "mfe",
+    "mae",
+    "last_exit_scan_ts",
+    "trail_trigger_r",
+    "trail_distance_r",
 )
 
 _UNVERIFIED_STRATEGIES = {"live", "external", "", None}
@@ -273,6 +309,9 @@ def verify_fill(fill) -> bool:
         if not _finite_positive(getattr(fill, "entry_price", 0)):
             return False
         if not _finite_positive(getattr(fill, "exit_price", 0)):
+            return False
+        pnl = float(getattr(fill, "pnl", 0) or 0)
+        if not math.isfinite(pnl):
             return False
         opened, closed = getattr(fill, "opened_at", None), getattr(fill, "closed_at", None)
         if not opened or not closed:
@@ -314,7 +353,8 @@ def _finite_positive(value) -> bool:
 
 
 class Store:
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, execution_model: str | None = None) -> None:
+        self.execution_model = execution_model
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
@@ -367,15 +407,14 @@ class Store:
             # counts it).
             self.conn.execute(
                 "UPDATE positions SET learning_eligible ="
-                " CASE WHEN opened_at >= ? AND julianday(opened_at) IS NOT NULL"
-                "       AND julianday(closed_at) IS NOT NULL THEN 1 ELSE 0 END",
+                " CASE WHEN julianday(opened_at) >= julianday(?) THEN 1 ELSE 0 END",
                 (self._epoch,),
             )
             self.conn.execute(
                 "UPDATE trades SET learning_eligible ="
-                " CASE WHEN opened_at >= ? AND closed_at >= ?"
-                "       AND julianday(opened_at) IS NOT NULL"
-                "       AND julianday(closed_at) IS NOT NULL THEN 1 ELSE 0 END",
+                " CASE WHEN julianday(opened_at) >= julianday(?)"
+                "       AND julianday(closed_at) >= julianday(?)"
+                "       AND julianday(closed_at) >= julianday(opened_at) THEN 1 ELSE 0 END",
                 (self._epoch, self._epoch),
             )
             self.conn.commit()
@@ -386,6 +425,11 @@ class Store:
             if name not in cols:
                 self.conn.execute(f"ALTER TABLE trades ADD COLUMN {name} {ddl}")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_trades_regime ON trades(regime)")
+        ccols = {r["name"] for r in self.conn.execute("PRAGMA table_info(candidates)").fetchall()}
+        if "execution_spec" not in ccols:
+            self.conn.execute("ALTER TABLE candidates ADD COLUMN execution_spec TEXT")
+        if "resolution_status" not in ccols:
+            self.conn.execute("ALTER TABLE candidates ADD COLUMN resolution_status TEXT")
         pcols = {r["name"] for r in self.conn.execute("PRAGMA table_info(positions)").fetchall()}
         for name, ddl in _POSITION_MIGRATIONS.items():
             if name not in pcols:
@@ -442,6 +486,9 @@ class Store:
         clauses = ["verified = 1", "learning_eligible = 1",
                    "(kind != 'EXPLORATION' OR strategy = 'RandomScout')"]
         params: list = []
+        if self.execution_model:
+            clauses.append("execution_model = ?")
+            params.append(self.execution_model)
         if extra:
             clauses.append(extra)
         clauses.append("julianday(opened_at) IS NOT NULL")
@@ -469,7 +516,7 @@ class Store:
             self.conn.execute("DELETE FROM rejected_signals")
             self.conn.execute("DELETE FROM candidates")
             self.conn.execute("DELETE FROM edge_states")
-            self.conn.execute("DELETE FROM meta WHERE key='funnel_lifetime'")
+            self.conn.execute("DELETE FROM meta WHERE key IN ('funnel_lifetime', 'walk_forward_latest')")
             # Do the flag updates atomically under the same lock as the epoch:
             # a position opened at/after the new epoch stays eligible, anything
             # already open is pre-epoch. Trades older than the epoch stay audit.
@@ -507,11 +554,25 @@ class Store:
         double-count the trade)."""
         verified = bool(verified) and verify_fill(fill)
         with self._lock:
+            client_id = getattr(fill, "client_id", None)
+            if client_id and verified:
+                dup = self.conn.execute(
+                    "SELECT 1 FROM trades WHERE client_id = ? LIMIT 1", (client_id,)
+                ).fetchone()
+                if dup:
+                    # Idempotent archive: a replayed confirmed close must never
+                    # double-count learning/wallet totals. The original row is
+                    # the authoritative record.
+                    log.warning("duplicate close for client_id %s ignored", client_id)
+                    if delete_position:
+                        self.conn.execute("DELETE FROM positions WHERE client_id = ?", (delete_position,))
+                        self.conn.commit()
+                    return
             self.conn.execute(
                 "INSERT INTO trades (strategy, symbol, side, qty, entry_price, exit_price, pnl, reason,"
                 " opened_at, closed_at, regime, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl,"
-                " notional, mfe, mae, return_pct, verified, client_id, kind, execution_model, learning_eligible)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " notional, mfe, mae, return_pct, verified, client_id, kind, execution_model, learning_eligible, funding_source, timestamp_source)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     fill.strategy,
                     fill.symbol,
@@ -539,6 +600,8 @@ class Store:
                     getattr(fill, "kind", "EDGE") or "EDGE",
                     getattr(fill, "execution_model", None),
                     1 if getattr(fill, "learning_eligible", True) else 0,
+                    getattr(fill, "funding_source", "estimate"),
+                    getattr(fill, "timestamp_source", "observation"),
                 ),
             )
             if delete_position:
@@ -582,13 +645,15 @@ class Store:
             rows = self.conn.execute("SELECT client_id, state FROM positions").fetchall()
         return {r["client_id"]: r["state"] for r in rows}
 
-    def open_entry_fees(self) -> float:
+    def open_entry_fees(self, venue: str | None = None, execution_model: str | None = None) -> float:
         """Entry fees already deducted from equity for positions still open, so a
         restart can restore the wallet to the same value it had before."""
         with self._lock:
             row = self.conn.execute(
                 "SELECT COALESCE(SUM(entry_fee), 0.0) AS v FROM positions"
                 " WHERE state IN ('FILLED','OPEN')"
+                " AND (? IS NULL OR venue = ?) AND (? IS NULL OR execution_model = ?)",
+                (venue, venue, execution_model, execution_model),
             ).fetchone()
         return float(row["v"] or 0.0)
 
@@ -715,6 +780,17 @@ class Store:
             })
         return out
 
+    @staticmethod
+    def _consecutive_days(calendar_days):
+        dates = sorted(datetime.fromisoformat(day).date() for day in (calendar_days or "").split(",") if day)
+        longest = current = 0
+        previous = None
+        for day in dates:
+            current = current + 1 if previous and (day - previous).days == 1 else 1
+            longest = max(longest, current)
+            previous = day
+        return longest
+
     def strategy_stats(self) -> dict[str, dict]:
         where, params = self._learning_clause(
             "(kind != 'EXPLORATION' OR strategy = 'RandomScout')")
@@ -729,6 +805,7 @@ class Store:
                        SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END) AS gross_win,
                        SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END) AS gross_loss,
                        COUNT(DISTINCT date(closed_at)) AS active_days,
+                       GROUP_CONCAT(DISTINCT date(closed_at)) AS calendar_days,
                        COALESCE((julianday(MAX(closed_at)) - julianday(MIN(closed_at))), 0.0) AS span_days,
                        MIN(closed_at) AS first_at,
                        MAX(closed_at) AS last_at,
@@ -764,6 +841,7 @@ class Store:
                 "expectancy": (r["gross_pnl"] / trades) if trades else 0.0,
                 "profit_factor": (gross_win / abs(gross_loss)) if gross_loss < 0 else float("inf"),
                 "active_days": r["active_days"] or 0,
+                "consecutive_days": self._consecutive_days(r["calendar_days"]),
                 "span_days": r["span_days"] or 0.0,
                 "first_at": r["first_at"],
                 "last_at": r["last_at"],
@@ -795,6 +873,7 @@ class Store:
                        SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END) AS gross_loss,
                        SUM(pnl) AS gross_pnl,
                        COUNT(DISTINCT date(closed_at)) AS active_days,
+                       GROUP_CONCAT(DISTINCT date(closed_at)) AS calendar_days,
                        COALESCE((julianday(MAX(closed_at)) - julianday(MIN(closed_at))), 0.0) AS span_days,
                        COALESCE(AVG(mfe), 0.0) AS avg_mfe,
                        COALESCE(AVG(mae), 0.0) AS avg_mae,
@@ -823,6 +902,7 @@ class Store:
                 "expectancy": (gross_pnl / trades) if trades else 0.0,
                 "profit_factor": (abs(gross_win) / abs(gross_loss)) if gross_loss < 0 else float("inf"),
                 "active_days": r["active_days"] or 0,
+                "consecutive_days": self._consecutive_days(r["calendar_days"]),
                 "span_days": r["span_days"] or 0.0,
                 "avg_mfe": r["avg_mfe"] or 0.0,
                 "avg_mae": r["avg_mae"] or 0.0,
@@ -1075,12 +1155,14 @@ class Store:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def realized_pnl(self) -> float:
+    def realized_pnl(self, execution_model: str | None = None) -> float:
         with self._lock:
-            row = self.conn.execute("SELECT COALESCE(SUM(pnl), 0.0) AS v FROM trades").fetchone()
+            where = " WHERE execution_model = ?" if execution_model else ""
+            row = self.conn.execute("SELECT COALESCE(SUM(pnl), 0.0) AS v FROM trades" + where,
+                                    (execution_model,) if execution_model else ()).fetchone()
         return float(row["v"] or 0.0)
 
-    def wallet_summary(self, starting_equity: float) -> dict:
+    def wallet_summary(self, starting_equity: float, execution_model: str | None = None) -> dict:
         with self._lock:
             r = self.conn.execute(
                 "SELECT COALESCE(SUM(CASE WHEN kind='deposit' THEN amount ELSE 0 END), 0.0) AS dep,"
@@ -1090,7 +1172,7 @@ class Store:
         deposits = float(r["dep"] or 0.0)
         withdrawals = float(r["wd"] or 0.0)
         net = deposits - withdrawals
-        realized = self.realized_pnl()
+        realized = self.realized_pnl(execution_model)
         return {
             "deposits": deposits,
             "withdrawals": withdrawals,
@@ -1241,7 +1323,7 @@ class Store:
         # A feature that was genuinely unavailable at decision time must persist
         # as NULL, not as a synthetic 0.0 that would look like a real neutral
         # reading. Only columns declared NOT NULL may receive a default.
-        nullable = {"regime", "reject_reason", "families", "funding_z", "rel_ret",
+        nullable = {"execution_spec", "regime", "reject_reason", "families", "funding_z", "rel_ret",
                     "rel_rank", "mkt_rel_ret", "abs_mom", "trend_sign", "btc_dir",
                     "ob_imbalance", "spread_bps", "turnover_usd", "atr_pct",
                     "vol_dir", "sweep_state"}
@@ -1282,7 +1364,8 @@ class Store:
             return 0
         with self._lock:
             self.conn.executemany(
-                "UPDATE candidates SET resolved = 1, fwd_15m = ?, fwd_30m = ?, fwd_1h = ?,"
+                "UPDATE candidates SET resolved = 1, resolution_status = 'resolved',"
+                " fwd_15m = ?, fwd_30m = ?, fwd_1h = ?,"
                 " fwd_4h = ?, mfe_pct = ?, mae_pct = ?, hyp_net = ?, resolved_at = ?"
                 " WHERE id = ?",
                 [(r.get("fwd_15m"), r.get("fwd_30m"), r.get("fwd_1h"), r.get("fwd_4h"),
@@ -1291,6 +1374,21 @@ class Store:
             )
             self.conn.commit()
         return len(rows)
+
+    def retire_candidates(self, ids: list[int], status: str) -> int:
+        """Close out candidates that can never be scored under the current model
+        (e.g. legacy rows with no execution spec), so they do not sit pending
+        forever. They carry no forward outcome and are excluded from statistics."""
+        if not ids:
+            return 0
+        with self._lock:
+            self.conn.executemany(
+                "UPDATE candidates SET resolved = 1, resolution_status = ?, resolved_at = ?"
+                " WHERE id = ?",
+                [(status, self._iso(0), cid) for cid in ids],
+            )
+            self.conn.commit()
+        return len(ids)
 
     def candidate_rows(self, resolved: bool = True, strategy: str | None = None,
                        limit: int = 5000, exclude_exploration: bool = False) -> list[dict]:

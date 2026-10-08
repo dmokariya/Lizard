@@ -279,9 +279,29 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(float(raw))
+    except ValueError:
+        return default
+
+
 def load_settings() -> Settings:
     load_dotenv(ROOT / ".env")
-    return Settings(
+    base = Settings(
         delta_base_url=os.getenv("DELTA_BASE_URL", "https://api.india.delta.exchange"),
         api_key=os.getenv("DELTA_API_KEY", ""),
         api_secret=os.getenv("DELTA_API_SECRET", ""),
@@ -291,11 +311,36 @@ def load_settings() -> Settings:
         ws_public_url=os.getenv("DELTA_WS_PUBLIC_URL", "wss://public-socket.india.delta.exchange"),
         ws_private_url=os.getenv("DELTA_WS_PRIVATE_URL", "wss://socket.india.delta.exchange"),
         ws_proxy_url=os.getenv("DELTA_WS_PROXY_URL", ""),
-        port=int(os.getenv("LIZARD_PORT", "4002")),
+        port=_env_int("LIZARD_PORT", 4002),
         # Execution model and universe are tunable without a code change so the
         # operator can gather evidence before widening them.
         fill_mode=os.getenv("LIZARD_FILL_MODE", "taker").strip().lower() or "taker",
-        universe_size=int(os.getenv("LIZARD_UNIVERSE_SIZE", "50")),
-        min_turnover_usd=float(os.getenv("LIZARD_MIN_TURNOVER_USD", "1000000")),
+        universe_size=_env_int("LIZARD_UNIVERSE_SIZE", 50),
+        min_turnover_usd=_env_float("LIZARD_MIN_TURNOVER_USD", 1_000_000.0),
         exploration_live_enabled=_env_bool("LIZARD_EXPLORATION_LIVE", False),
+        # Risk / book sizing, exits and the daily PnL boundary are documented
+        # knobs, so they are overridable from the environment too.
+        risk_pct=_env_float("LIZARD_RISK_PCT", base_default("risk_pct")),
+        notional_frac=_env_float("LIZARD_NOTIONAL_FRAC", base_default("notional_frac")),
+        max_total_leverage=_env_float("LIZARD_MAX_TOTAL_LEVERAGE", base_default("max_total_leverage")),
+        max_open_positions=_env_int("LIZARD_MAX_OPEN_POSITIONS", base_default("max_open_positions")),
+        max_open_per_strategy=_env_int("LIZARD_MAX_OPEN_PER_STRATEGY", base_default("max_open_per_strategy")),
+        reward_risk=_env_float("LIZARD_REWARD_RISK", base_default("reward_risk")),
+        trail_trigger_r=_env_float("LIZARD_TRAIL_TRIGGER_R", base_default("trail_trigger_r")),
+        trail_distance_r=_env_float("LIZARD_TRAIL_DISTANCE_R", base_default("trail_distance_r")),
+        min_risk_cost_mult=_env_float("LIZARD_MIN_RISK_COST_MULT", base_default("min_risk_cost_mult")),
+        reentry_cooldown_min=_env_int("LIZARD_REENTRY_COOLDOWN_MIN", base_default("reentry_cooldown_min")),
+        min_sample_size=_env_int("LIZARD_MIN_SAMPLE_SIZE", base_default("min_sample_size")),
+        promotion_days=_env_int("LIZARD_PROMOTION_DAYS", base_default("promotion_days")),
+        # Fixed offset (hours) added to UTC midnight to define the PnL/learning
+        # day; e.g. 5.5 for IST so the day rolls at local midnight.
+        pnl_day_offset_hours=_env_float("LIZARD_PNL_DAY_OFFSET_HOURS", base_default("pnl_day_offset_hours")),
     )
+    return base
+
+
+_DEFAULTS = Settings()
+
+
+def base_default(field: str):
+    return getattr(_DEFAULTS, field)

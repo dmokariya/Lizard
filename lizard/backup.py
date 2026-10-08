@@ -104,18 +104,28 @@ def verify_sqlite(path: str) -> tuple[bool, str]:
         conn.close()
 
 
-def _db_lock_free(db_path: str) -> bool:
-    """True when no live engine holds the instance lock for this database."""
+def _acquire_db_lock(db_path: str):
+    """Take and RETURN the exclusive instance lock (or None when the daemon
+    holds it). The caller must keep the handle open for as long as it needs the
+    lock and close it to release; a check-then-release gap would let a daemon
+    start against files being replaced."""
     lock_path = f"{db_path}.lock"
     handle = open(lock_path, "a")
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fcntl.flock(handle, fcntl.LOCK_UN)
-        return True
+        return handle
     except OSError:
-        return False
-    finally:
         handle.close()
+        return None
+
+
+def _db_lock_free(db_path: str) -> bool:
+    """True when no live engine holds the instance lock for this database."""
+    handle = _acquire_db_lock(db_path)
+    if handle is None:
+        return False
+    handle.close()
+    return True
 
 
 def create_backup(db_path: str, dest_dir: str | None = None, *,
@@ -279,7 +289,8 @@ def restore_backup(archive: str, db_path: str, *, now: datetime | None = None) -
     the broker: normal reconciliation remains authoritative after restart."""
     if not os.path.exists(archive):
         return {"ok": False, "error": f"archive not found: {archive}"}
-    if not _db_lock_free(db_path):
+    lock = _acquire_db_lock(db_path)
+    if lock is None:
         return {"ok": False, "error": "Lizard is running (instance lock held) — stop the daemon first"}
     tmp_db = f"{db_path}.restore.tmp"
     try:
@@ -313,3 +324,5 @@ def restore_backup(archive: str, db_path: str, *, now: datetime | None = None) -
             os.remove(tmp_db)
         except OSError:
             pass
+        # Release the instance lock only after every file operation is done.
+        lock.close()

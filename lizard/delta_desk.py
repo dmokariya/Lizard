@@ -29,7 +29,7 @@ _READ_SECTIONS: tuple[tuple[str, str, dict[str, Any] | None], ...] = (
     ("wallet_balances", "wallet_balances", None),
     ("positions", "positions_margined", None),
     ("orders", "orders", {"states": "open,pending", "page_size": 100}),
-    ("fills", "fills", {"page_size": 100}),
+    ("fills", "fills", {"page_size": 50}),
     ("order_history", "order_history", {"page_size": 100}),
     ("wallet_transactions", "wallet_transactions", {"page_size": 100}),
     ("trading_preferences", "trading_preferences", None),
@@ -95,9 +95,9 @@ class DeltaDesk:
     def _fetch(self, key: str, query: dict[str, Any] | None) -> dict:
         try:
             data = self.client.call_endpoint(key, query=query)
-            return {"ok": True, "error": None, "data": data}
+            return {"ok": True, "error": None, "data": data, "at": datetime.now(timezone.utc).isoformat()}
         except Exception as exc:  # noqa: BLE001
-            return {"ok": False, "error": str(exc), "data": None}
+            return {"ok": False, "error": str(exc), "data": None, "at": datetime.now(timezone.utc).isoformat()}
 
     def refresh(self, force: bool = False) -> dict:
         now = datetime.now(timezone.utc)
@@ -143,6 +143,13 @@ class DeltaDesk:
             out[name] = {"ok": sec.get("ok"), "error": sec.get("error"), "count": count}
         return {"live_trading": self.live, "at": cache.get("at"), "sections": out}
 
+    def refresh_account(self) -> dict:
+        sections = {"wallet_balances": self._fetch("wallet_balances", None),
+                    "positions": self._fetch("positions_margined", None)}
+        with self._lock:
+            self._cache["sections"].update(sections)
+        return self.account_state()
+
     def account_state(self) -> dict:
         """Raw wallet balances and margined positions from the cache, for live
         reconciliation."""
@@ -150,5 +157,5 @@ class DeltaDesk:
             sections = dict(self._cache.get("sections", {}))
         def sec(name: str) -> dict:
             s = sections.get(name) or {}
-            return {"ok": s.get("ok", False), "error": s.get("error"), "data": s.get("data")}
+            return {"ok": s.get("ok", False), "error": s.get("error"), "data": s.get("data"), "at": s.get("at")}
         return {"balances": sec("wallet_balances"), "positions": sec("positions")}
