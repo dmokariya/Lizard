@@ -184,7 +184,7 @@ class Settings:
     # allocation is never stale beyond one resolution cycle.
     edge_recompute_seconds: int = 300
     candidate_dedupe_min: int = 30     # one candidate per strategy/symbol/side per window
-    candidate_log_limit: int = 20000
+    candidate_log_limit: int = 10000
     # Allocation caps per evidence state (fraction of the normal max weight).
     edge_weight_unproven: float = 0.25
     edge_weight_promising: float = 0.5
@@ -335,6 +335,13 @@ def load_settings() -> Settings:
         # Fixed offset (hours) added to UTC midnight to define the PnL/learning
         # day; e.g. 5.5 for IST so the day rolls at local midnight.
         pnl_day_offset_hours=_env_float("LIZARD_PNL_DAY_OFFSET_HOURS", base_default("pnl_day_offset_hours")),
+        # Bounded durable retention for the evidence/audit tables (rows kept,
+        # pruned oldest-first on write). LIZARD_CANDIDATE_LOG_LIMIT caps the
+        # contextual edge/evidence dataset.
+        candidate_log_limit=_env_int("LIZARD_CANDIDATE_LOG_LIMIT", base_default("candidate_log_limit")),
+        rejection_log_limit=_env_int("LIZARD_REJECTION_LOG_LIMIT", base_default("rejection_log_limit")),
+        funnel_history_limit=_env_int("LIZARD_FUNNEL_HISTORY_LIMIT", base_default("funnel_history_limit")),
+        book_snapshot_limit=_env_int("LIZARD_BOOK_SNAPSHOT_LIMIT", base_default("book_snapshot_limit")),
     )
     return base
 

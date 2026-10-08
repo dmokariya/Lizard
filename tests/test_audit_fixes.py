@@ -318,3 +318,21 @@ class FeedSubscriptionTests(unittest.TestCase):
         self.assertEqual(channels["trades"].get("symbols"), ["BTCUSD", "ETHUSD"])
         self.assertEqual(channels["funding_rate"].get("symbols"), ["BTCUSD", "ETHUSD"])
         self.assertNotIn("symbols", channels["system_status"])
+
+
+class EvidenceRetentionConfigTests(unittest.TestCase):
+    def test_default_evidence_cap_is_10000(self):
+        self.assertEqual(Settings().candidate_log_limit, 10000)
+
+    def test_evidence_cap_is_env_configurable(self):
+        name = "LIZARD_CANDIDATE_LOG_LIMIT"
+        previous = os.environ.get(name)
+        os.environ[name] = "1234"
+        try:
+            self.assertEqual(load_settings().candidate_log_limit, 1234)
+        finally:
+            if previous is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = previous
+        self.assertEqual(load_settings().candidate_log_limit, 10000)
