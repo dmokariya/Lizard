@@ -172,6 +172,37 @@ class ActionQueueTests(unittest.TestCase):
         self.assertIn("BTCUSD", e.broker.positions)   # wipe refused, exposure kept
         e.close()
 
+    def test_refused_reset_action_is_reported_as_error_not_applied(self):
+        tmp = tempfile.mkdtemp()
+        e = Engine(settings_for(tmp, live_trading=True))
+        e.broker.positions["BTCUSD"] = Position(
+            symbol="BTCUSD", strategy="MomentumRider", side="long", qty=1,
+            entry_price=100.0, stop_price=95.0, target_price=110.0, contract_value=1.0,
+            notional=100.0, entry_fee=0.0, opened_at=datetime.now(timezone.utc).isoformat(),
+            reason="r", client_id="u1", state=lc.UNKNOWN, venue="live",
+            execution_model="exchange")
+        action = e.queue_action("reset")
+        e.drain_actions()
+        log = {x["id"]: x for x in e.actions_view()}
+        self.assertEqual(log[action["id"]]["status"], "error")
+        self.assertIn("BTCUSD", e.broker.positions)
+        e.close()
+
+    def test_repeated_recovery_does_not_deduct_entry_fees_twice(self):
+        tmp = tempfile.mkdtemp()
+        s = settings_for(tmp)
+        e1 = Engine(s)
+        pos = e1.broker.open("BTCUSD", "MomentumRider", "long", 1, 100.0, 95.0,
+                             110.0, 1.0, "t", half_spread=0.05, client_id="p-1")
+        e1._journal(pos, "opened")
+        e1.close()
+        e2 = Engine(s)                      # recovers and deducts the entry fee once
+        equity = e2.broker.equity
+        e2.recover_state()                  # second recovery must be a no-op on equity
+        self.assertAlmostEqual(e2.broker.equity, equity, places=6)
+        self.assertEqual(len(e2.broker.positions), 1)
+        e2.close()
+
 
 class SoftDrawdownTests(unittest.TestCase):
     def test_pause_trips_below_threshold_and_clears_above(self):

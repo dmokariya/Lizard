@@ -8,6 +8,34 @@ This is the consolidated handoff for the entire first application audit. It incl
 
 The user asked to pause implementation and prepare this file for their own commit in GitHub Desktop. No commit or push is performed. Only this file is intended to be staged. Existing modified application files, the new execution helper and the original audit file are retained outside this documentation staging scope.
 
+## Current status — integrated & green (post `8b6c540` + correctness fixes)
+
+Supersedes the paragraph above. The draft is integrated, the regressions are fixed, and the
+remaining steps are implemented (see the ledger below for depth).
+
+- **Correctness fixes (with regressions):** cancelled live exits no longer close without a
+  confirmed quantity; a refused full reset is reported as `error`, not `applied`; repeated
+  `recover_state()` no longer re-deducts entry fees; paper closes are stamped/funded at the
+  detected **event time**; a per-symbol exit failure no longer aborts the rest of the book; the
+  CLI `--reset` honours the same live/uncertain-exposure guard as the dashboard.
+- **Suite:** `uv run python -m unittest discover -s tests -q` → **236 tests, green**;
+  `compileall` clean.
+- **Not performed (operational, by design):** live/authenticated verification, and the F01
+  production eligibility data-repair (needs a consistent backup + the real account).
+
+## Deferred (intentionally, not defects)
+
+| Item | Why deferred |
+| --- | --- |
+| I02 fill/order/history/product pagination | live-account only; no effect on the paper run |
+| F22 currency conversion + external unrealized equity | live-account only; paper is single-currency USD |
+| F04 exchange-native protective stops | live-only; paper scans exits every pass |
+| F15 WebSocket resubscription on symbol change + engine consumers | feed is display-only; REST drives every decision |
+| F16 CrossSection entry cooldown on the universe path | small cost drag; fold into the next tuning pass |
+| F18 per-tab background refresh + remaining provenance rendering | polish; the Overview already refreshes |
+| F23 true timezone (vs fixed UTC offset) + startup range/combination validation | operator hardening |
+| C02 correlated-evidence clustering/embargo, C03 research null-beating requirement, C04 frozen holdout + portfolio replay | research-statistics workstream; needs adequate forward samples |
+
 ## Status definitions
 
 - **Core fix implemented / focused regression passed:** the specified local code behavior passed the named targeted check; this does not imply deployment, production data repair or entire-finding completion.

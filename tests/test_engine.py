@@ -61,7 +61,33 @@ class EngineRecoveryTests(unittest.TestCase):
         trades = e.store.list_trades()
         self.assertEqual(trades[0]["strategy"], "MomentumRider")
         self.assertEqual(trades[0]["reason"], "target")
+        # The close is stamped at the detected event bar, not processing time.
+        self.assertEqual(trades[0]["closed_at"],
+                         datetime.fromtimestamp(BASE + 60, tz=timezone.utc).isoformat())
         self.assertNotIn("BTCUSD", e.broker.positions)
+        e.close()
+
+    def test_one_symbol_exit_failure_does_not_stop_others(self):
+        e = Engine(self.settings)
+        for sym in ("AAAUSD", "BBBUSD"):
+            pos = e.broker.open(sym, "MomentumRider", "long", 1, 100.0, 95.0,
+                                110.0, 1.0, "test", client_id=f"c-{sym}")
+            pos.opened_at = datetime.fromtimestamp(BASE, tz=timezone.utc).isoformat()
+            e._journal(pos, "opened")
+        bars = [{"time": BASE + 60, "open": 100.0, "high": 111.0, "low": 99.0, "close": 110.5}]
+        e.market.candles_since = lambda symbols, res, start, end: {s: bars for s in symbols}
+        original = e._exit_funding_cost
+
+        def flaky(pos, ts):
+            if pos.symbol == "AAAUSD":
+                raise RuntimeError("funding series unavailable")
+            return original(pos, ts)
+
+        e._exit_funding_cost = flaky
+        e.reconcile()
+        self.assertNotIn("BBBUSD", e.broker.positions)   # healthy symbol still exits
+        self.assertIn("AAAUSD", e.broker.positions)      # failed symbol stays owned
+        self.assertIn("AAAUSD", e._exit_status["errors"])
         e.close()
 
     def test_same_core_entry_path_drives_the_live_adapter(self):

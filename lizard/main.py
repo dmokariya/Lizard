@@ -112,6 +112,11 @@ def main(argv: list[str] | None = None) -> int:
     engine = Engine(settings)
 
     if args.reset:
+        if engine._has_unmanaged_exposure():
+            log.error("refusing --reset: live/uncertain exposure exists — close or "
+                      "reconcile owned positions first")
+            engine.close()
+            return 1
         engine.store.reset()
         log.info("FULL WIPE: trades, wallet, positions and orders deleted")
         engine.close()

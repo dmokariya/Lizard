@@ -246,10 +246,14 @@ class LiveBroker:
 
     def close(self, symbol: str, exit_ref: float, reason: str, *,
               exit_half_spread: float | None = None,
-              funding_cost: float | None = None) -> Fill | None:
+              funding_cost: float | None = None,
+              closed_at: str | None = None) -> Fill | None:
         """Submit a reduce-only exit. Returns a Fill only if the exchange response
         already proves the exit; otherwise the position moves to EXIT_SUBMITTED
         and `poll_fills` confirms it later. LTP is never treated as a fill.
+
+        `closed_at` is accepted for adapter parity and ignored: live close time is
+        taken from the exchange's own fill records, never from the caller.
 
         `funding_cost` (realized funding over the hold, currency) is stashed and
         applied when the exit is confirmed; the exchange prices already embed
@@ -674,11 +678,12 @@ class LiveBroker:
         oid = str(pos.exit_order_id) if pos.exit_order_id else None
         order_fills = fills_by_order.get(oid or "", [])
         price = self._fill_price(entry, order_fills)
-        if state not in ({"closed"} | _DEAD_ORDER_STATES) or not price or price <= 0:
+        if state != "closed" or not price or price <= 0:
             if state in _DEAD_ORDER_STATES:
                 # Refused without a confirmable fill: the position is still
                 # held, so park it as unresolved instead of looping
-                # submissions or inventing a close.
+                # submissions or inventing a close. A dead order must never be
+                # read as a confirmed exit just because a fill price is present.
                 self._mark_unknown(pos, f"exit order {state} without a confirmable fill")
             return None
         filled = self._filled_size(entry, order_fills)

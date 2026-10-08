@@ -333,6 +333,19 @@ class PartialExitTests(unittest.TestCase):
         self.assertEqual(p.state, lc.UNKNOWN)
         self.assertIsNotNone(p.reason)
 
+    def test_cancelled_exit_with_a_price_is_not_a_false_close(self):
+        # A cancelled exit that still carries a fill price must never be read as
+        # a confirmed close without a confirmable filled quantity.
+        desk = FakeDesk()
+        b = LiveBroker(desk, load_settings())
+        p = self._open_confirmed(b, desk, qty=1)
+        b.close("BTCUSD", 105.0, "target")
+        order = desk.orders[str(p.exit_order_id)]
+        order["state"] = "cancelled"
+        order["average_fill_price"] = 105.0
+        self.assertEqual(b.poll_fills(), [])
+        self.assertEqual(p.state, lc.UNKNOWN)
+
 
 # ---------------------------------------------------------------- section 7
 

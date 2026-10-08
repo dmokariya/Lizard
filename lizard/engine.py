@@ -77,6 +77,7 @@ class Engine:
         self._actions: list[dict] = []
         self._action_log: dict[int, dict] = {}
         self._action_seq = 0
+        self._pending_reset_action: dict | None = None
         self._last_tickers: dict[str, dict] = {}
         self._quote_at: dict[str, datetime] = {}
         self._exit_status: dict = {"at": None, "errors": {}}
@@ -243,6 +244,7 @@ class Engine:
                 self.store.delete_position(row["client_id"])
         recovered = [r for r in self.store.load_positions(_RECOVERABLE)
                      if self._row_belongs_to_current_model(r)]
+        recovered_fees = 0.0
         for row in recovered:
             pos = self._row_to_position(row)
             existing = self.broker.positions.get(pos.symbol)
@@ -253,12 +255,15 @@ class Engine:
                     continue
                 raise RuntimeError(f"duplicate durable ownership for {pos.symbol}; reconcile journal first")
             self.broker.positions[pos.symbol] = pos
+            recovered_fees += pos.entry_fee or 0.0
         if not self.broker.positions:
             return
         if not self.s.live_trading:
             # Entry fees were deducted from equity when the positions opened and
-            # are not in realized PnL, so restore that deduction for parity.
-            self.broker.equity -= self.store.open_entry_fees(self.broker.venue, self.execution_model)
+            # are not in realized PnL, so restore that deduction — only for the
+            # rows actually (re)loaded this call, so a second recovery in the
+            # same process cannot deduct them again.
+            self.broker.equity -= recovered_fees
         log.info("recovered %d in-flight position(s) from journal", len(self.broker.positions))
 
     def close(self) -> None:
@@ -498,8 +503,12 @@ class Engine:
                 self.set_trading(False)
                 result = {"trading": self.trading_enabled}
             elif kind == "reset":
+                # The wipe itself happens in drain_actions() after the exposure
+                # guard, so the action stays `queued` until it is truly applied
+                # or refused there.
                 self.request_reset()
-                result = {"reset": True}
+                self._pending_reset_action = action
+                return
             elif kind == "reset_learning":
                 result = self.reset_learning()
             elif kind == "rebase_baseline":
@@ -640,7 +649,12 @@ class Engine:
             self._apply_action(action)
         if self._reset_pending:
             self._reset_pending = False
+            action = self._pending_reset_action
+            self._pending_reset_action = None
             if self._has_unmanaged_exposure():
+                if action is not None:
+                    action["status"] = "error"
+                    action["error"] = "refused: live/uncertain exposure exists"
                 log.error("refusing full reset: live/uncertain exposure exists — "
                           "close or reconcile owned positions first")
                 return
@@ -665,6 +679,9 @@ class Engine:
             self._tuning = {}
             self._backtest_latest = None
             self._wfo_latest = None
+            if action is not None:
+                action["status"] = "applied"
+                action["result"] = {"reset": True}
             log.info("reset: learning history and paper account cleared")
 
     def _context(self, cls, sym: str, ticker: dict | None, funding: dict[str, list[float]]) -> dict:
@@ -1921,66 +1938,77 @@ class Engine:
         bars_by_sym = self.market.candles_since(list(positions), self.s.exit_resolution, start, end)
 
         for sym in list(positions):
-            pos = positions[sym]
-            bars = complete_bars(bars_by_sym.get(sym, []), self.s.exit_resolution, now.timestamp())
-            max_hold = self.s.funding_holding_hours if pos.strategy == "FundingFarmer" else self.s.max_holding_hours
-            exit_ref, reason, best, worst, exit_at = scan_exit(pos, bars, opened_epochs[sym], self.s, max_hold)
-            ticker = self._last_tickers.get(sym)
-            fresh_quote = sym in self._quote_at and (now - self._quote_at[sym]).total_seconds() <= max(60, self.s.loop_seconds * 2)
-            if exit_ref is None and ticker and fresh_quote:
-                mark = self._mid(ticker, 0.0)
-                stop = pos.stop_price
-                risk = abs(pos.entry_price - pos.stop_price)
-                trigger = pos.trail_trigger_r or self.s.trail_trigger_r
-                distance = pos.trail_distance_r or self.s.trail_distance_r
-                if pos.side == "long":
-                    if best is not None and best - pos.entry_price >= trigger * risk:
-                        stop = max(stop, best - distance * risk)
-                    if mark <= stop:
-                        exit_ref, reason = mark, "trail" if stop > pos.stop_price else "stop"
-                    elif mark >= pos.target_price:
-                        exit_ref, reason = mark, "target"
-                    best = max(best or pos.entry_price, mark)
-                    worst = min(worst or pos.entry_price, mark)
-                else:
-                    if best is not None and pos.entry_price - best >= trigger * risk:
-                        stop = min(stop, best + distance * risk)
-                    if mark >= stop:
-                        exit_ref, reason = mark, "trail" if stop < pos.stop_price else "stop"
-                    elif mark <= pos.target_price:
-                        exit_ref, reason = mark, "target"
-                    best = min(best or pos.entry_price, mark)
-                    worst = max(worst or pos.entry_price, mark)
-                pos.best_price, pos.worst_price = best, worst
-            if not bars and not fresh_quote:
-                self._exit_status.setdefault("errors", {})[sym] = "no fresh quotes or exit candles"
-            if exit_ref is None:
-                try:
-                    held = now - datetime.fromisoformat(pos.opened_at)
-                except (ValueError, TypeError):
-                    held = timedelta(0)
-                max_hold = self.s.funding_holding_hours if pos.strategy == "FundingFarmer" else self.s.max_holding_hours
-                if held > timedelta(hours=max_hold):
-                    ticker = self._last_tickers.get(sym)
-                    if ticker and sym in self._quote_at and (now - self._quote_at[sym]).total_seconds() < max(60, self.s.loop_seconds * 2):
-                        exit_ref, reason = self._mid(ticker, 0.0), "time"
-            pos.mfe, pos.mae = self._excursions(pos, best, worst)
-            self.store.save_position(pos)
-            if exit_ref is None:
-                continue
-            ticker = self._last_tickers.get(sym)
-            fill = self.broker.close(
-                sym, exit_ref, reason,
-                exit_half_spread=self._half_spread(ticker, exit_ref),
-                funding_cost=self._exit_funding_cost(pos, now.timestamp()),
-            )
-            if fill is not None:
-                fill.mfe, fill.mae = self._excursions(pos, best, worst)
-                self._archive_closed(pos, fill)
+            # A failure scanning or closing one symbol must never abort the
+            # protection of the rest of the book.
+            try:
+                self._manage_one_exit(sym, positions[sym], bars_by_sym, opened_epochs, now)
+            except Exception as exc:  # noqa: BLE001
+                self._exit_status.setdefault("errors", {})[sym] = str(exc)
+                log.warning("exit management failed for %s: %s", sym, exc)
+
+    def _manage_one_exit(self, sym, pos, bars_by_sym, opened_epochs, now) -> None:
+        bars = complete_bars(bars_by_sym.get(sym, []), self.s.exit_resolution, now.timestamp())
+        max_hold = self.s.funding_holding_hours if pos.strategy == "FundingFarmer" else self.s.max_holding_hours
+        exit_ref, reason, best, worst, exit_at = scan_exit(pos, bars, opened_epochs[sym], self.s, max_hold)
+        ticker = self._last_tickers.get(sym)
+        fresh_quote = sym in self._quote_at and (now - self._quote_at[sym]).total_seconds() <= max(60, self.s.loop_seconds * 2)
+        if exit_ref is None and ticker and fresh_quote:
+            mark = self._mid(ticker, 0.0)
+            stop = pos.stop_price
+            risk = abs(pos.entry_price - pos.stop_price)
+            trigger = pos.trail_trigger_r or self.s.trail_trigger_r
+            distance = pos.trail_distance_r or self.s.trail_distance_r
+            if pos.side == "long":
+                if best is not None and best - pos.entry_price >= trigger * risk:
+                    stop = max(stop, best - distance * risk)
+                if mark <= stop:
+                    exit_ref, reason = mark, "trail" if stop > pos.stop_price else "stop"
+                elif mark >= pos.target_price:
+                    exit_ref, reason = mark, "target"
+                best = max(best or pos.entry_price, mark)
+                worst = min(worst or pos.entry_price, mark)
             else:
-                # Live exit is in flight: persist the transition so a restart can
-                # confirm it rather than resubmit or lose it.
-                self._journal(pos, f"exit {reason}")
+                if best is not None and pos.entry_price - best >= trigger * risk:
+                    stop = min(stop, best + distance * risk)
+                if mark >= stop:
+                    exit_ref, reason = mark, "trail" if stop < pos.stop_price else "stop"
+                elif mark <= pos.target_price:
+                    exit_ref, reason = mark, "target"
+                best = min(best or pos.entry_price, mark)
+                worst = max(worst or pos.entry_price, mark)
+            pos.best_price, pos.worst_price = best, worst
+        if not bars and not fresh_quote:
+            self._exit_status.setdefault("errors", {})[sym] = "no fresh quotes or exit candles"
+        if exit_ref is None:
+            try:
+                held = now - datetime.fromisoformat(pos.opened_at)
+            except (ValueError, TypeError):
+                held = timedelta(0)
+            if held > timedelta(hours=max_hold):
+                ticker = self._last_tickers.get(sym)
+                if ticker and sym in self._quote_at and (now - self._quote_at[sym]).total_seconds() < max(60, self.s.loop_seconds * 2):
+                    exit_ref, reason = self._mid(ticker, 0.0), "time"
+        pos.mfe, pos.mae = self._excursions(pos, best, worst)
+        self.store.save_position(pos)
+        if exit_ref is None:
+            return
+        # Close at the event time (the bar the exit was detected on), not the
+        # processing time, so closed_at and the funding interval are truthful.
+        event_ts = exit_at if exit_at is not None else now.timestamp()
+        ticker = self._last_tickers.get(sym)
+        fill = self.broker.close(
+            sym, exit_ref, reason,
+            exit_half_spread=self._half_spread(ticker, exit_ref),
+            funding_cost=self._exit_funding_cost(pos, event_ts),
+            closed_at=datetime.fromtimestamp(event_ts, timezone.utc).isoformat(),
+        )
+        if fill is not None:
+            fill.mfe, fill.mae = self._excursions(pos, best, worst)
+            self._archive_closed(pos, fill)
+        else:
+            # Live exit is in flight: persist the transition so a restart can
+            # confirm it rather than resubmit or lose it.
+            self._journal(pos, f"exit {reason}")
 
     def _soft_drawdown_state(self) -> tuple[bool, str]:
         """Soft guard on mark-to-market equity vs peak: pauses new entries only."""
