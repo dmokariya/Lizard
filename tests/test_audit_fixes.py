@@ -302,3 +302,19 @@ class FeedSubscriptionTests(unittest.TestCase):
         active = {c["name"] for c in snap["channels"] if c["active"]}
         self.assertEqual(active, {"ticker", "trades"})
         self.assertEqual(set(snap["subscribed"]), {"ticker", "trades"})
+
+    def test_public_all_channels_include_a_symbol_array(self):
+        tmp = tempfile.mkdtemp()
+        feed = DeltaFeed(None, settings_for(tmp))
+        feed.set_symbols(["BTCUSD", "ETHUSD"])
+        sent: list = []
+
+        class WS:
+            def send(self, message):
+                sent.append(json.loads(message))
+
+        feed._subscribe_public(WS())
+        channels = {c["name"]: c for c in sent[0]["payload"]["channels"]}
+        self.assertEqual(channels["trades"].get("symbols"), ["BTCUSD", "ETHUSD"])
+        self.assertEqual(channels["funding_rate"].get("symbols"), ["BTCUSD", "ETHUSD"])
+        self.assertNotIn("symbols", channels["system_status"])

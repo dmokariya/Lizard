@@ -179,7 +179,9 @@ class DeltaFeed:
             if ch is None:
                 continue
             entry: dict[str, Any] = {"name": name}
-            if ch.symbols == "list":
+            # Delta public channels that take a symbol list (both "list" and
+            # "all") are rejected without an explicit symbol array, so send one.
+            if ch.symbols in ("list", "all"):
                 entry["symbols"] = symbols
             channels.append(entry)
         if channels:
