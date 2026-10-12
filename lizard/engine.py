@@ -1270,7 +1270,12 @@ class Engine:
         self._pass_candidates = []
         self._manage_existing()
         self._maybe_backup()
-        self.market.refresh_universe()
+        try:
+            self.market.refresh_universe()
+        except Exception as exc:  # noqa: BLE001
+            # A provider blip must not abort the pass and skip evidence/edge work;
+            # continue on the cached universe.
+            log.warning("universe refresh failed (using cached universe): %s", exc)
         symbols = self.market.symbols()
         stats = getattr(self.market, "last_universe_stats", {}) or {}
         self._funnel["universe_raw"] = int(stats.get("raw", 0) or 0)
@@ -1282,9 +1287,15 @@ class Engine:
             self._finish_funnel()
             return
         specs = self.market.product_specs()
-        tickers = self.market.tickers_map(symbols)
-        self._last_tickers.update(tickers)
-        self._quote_at.update({sym: datetime.now(timezone.utc) for sym in tickers})
+        try:
+            tickers = self.market.tickers_map(symbols)
+            self._last_tickers.update(tickers)
+            self._quote_at.update({sym: datetime.now(timezone.utc) for sym in tickers})
+        except Exception as exc:  # noqa: BLE001
+            # Fall back to the last-known marks without refreshing their age, so
+            # a fetch failure cannot masquerade as fresh quotes.
+            log.warning("tickers fetch failed (using last marks): %s", exc)
+            tickers = dict(self._last_tickers)
         self.feed.set_symbols(symbols[:10])
         self._archive_book(tickers)
 
@@ -1296,8 +1307,13 @@ class Engine:
 
         bars_by_tf: dict[str, dict[str, list[dict]]] = {}
         for tf in s.timeframes:
+            try:
+                fetched = self.market.candles(symbols, tf, s.bar_limit)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("candles %s fetch failed: %s", tf, exc)
+                fetched = {}
             bars_by_tf[tf] = {sym: complete_bars(bars, tf, time.time())
-                              for sym, bars in self.market.candles(symbols, tf, s.bar_limit).items()}
+                              for sym, bars in fetched.items()}
         tf0 = s.timeframes[0]
         self._funnel["valid_data"] = sum(1 for sym in symbols if bars_by_tf.get(tf0, {}).get(sym))
         self._regime, self._regime_confidence = self._detect_regime(bars_by_tf)

@@ -430,6 +430,26 @@ class EngineResearchTests(unittest.TestCase):
         self.assertTrue(view["enabled"])
         self.assertTrue(any(s["strategy"] == "MomentumRider" for s in view["strategies"]))
 
+    def test_full_pass_survives_provider_network_errors(self):
+        e = self.engine
+
+        def boom(*a, **k):
+            raise RuntimeError("network down")
+
+        e.market.refresh_universe = boom
+        e.market.symbols = lambda: ["BTCUSD", "ETHUSD"]
+        e.market.product_specs = lambda: {"BTCUSD": {"contract_value": 1.0},
+                                          "ETHUSD": {"contract_value": 1.0}}
+        e.market.tickers_map = boom
+        e.market.candles = lambda symbols, res, limit: {s: [] for s in symbols}
+        e.market.funding_history = lambda symbols, **k: {}
+        e.market.funding_series_cached = lambda symbols: {}
+        e.market.candles_since = lambda *a, **k: {}
+        e.desk.refresh = lambda force=False: {}
+        e.feed.set_symbols = lambda syms: None
+        e.run_pass()  # a provider blip must not abort the pass
+        self.assertIsNotNone(e.snapshot().get("last_pass_at"))
+
 
 class SingleInstanceTests(unittest.TestCase):
     def test_exclusive_flock_blocks_a_second_engine(self):
