@@ -2264,6 +2264,10 @@ class Engine:
             "soft_drawdown_reason": self._soft_drawdown_state()[1] or None,
             "catastrophic_breach": breached,
             "catastrophic_reason": breach_reason,
+            "cooldowns": [
+                {"strategy": n, "symbol": s, "until": dt.isoformat()}
+                for (n, s), dt in self._cooldown_until.items() if dt > now
+            ],
         }
 
     def maker_evidence(self, max_snapshots: int = 2000) -> dict:
@@ -2338,6 +2342,10 @@ class Engine:
             "sell_fill_prob": round(agg_sell / agg_n, 3) if agg_n else 0.0,
             "adverse_selection_bps": adverse_bps,
             "symbols": out,
+            "configured": {
+                "fill_prob": self.s.maker_fill_prob,
+                "adverse_selection_bps": self.s.maker_adverse_selection_bps,
+            },
             "note": "Measured from archived quotes + candles; descriptive only. "
                     "Paper maker fills use the configured conservative prior.",
         }

@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from .delta_client import ENDPOINTS
 from .engine import Engine
+from .strategies import STRATEGIES
 
 _LOG_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3})\s+(\w+)\s+(\S+)\s+(.*)$")
 _LEVEL_FILTERS = {
@@ -194,6 +195,33 @@ class Dashboard:
         view = self.engine.edge_view()
         return {**view, "history": self.engine.store.edge_state_history(limit=100)}
 
+    def _candidates_payload(self, qs: dict) -> dict:
+        store = self.engine.store
+        try:
+            limit = max(1, min(int(qs.get("limit", [100])[0]), 500))
+        except (TypeError, ValueError):
+            limit = 100
+        strategy = (qs.get("strategy", [""])[0] or "").strip() or None
+        resolved = (qs.get("resolved", ["1"])[0] or "1").lower() not in ("0", "false", "no")
+        rows = store.candidate_rows(resolved=resolved, strategy=strategy, limit=limit,
+                                    exclude_exploration=True)
+        keys = ("at", "strategy", "symbol", "side", "regime", "kind", "accepted",
+                "reject_reason", "entry_ref", "stop_price", "target_price", "hyp_net",
+                "fwd_15m", "fwd_30m", "fwd_1h", "fwd_4h", "mfe_pct", "mae_pct", "rel_rank",
+                "trend_sign", "funding_z", "ob_imbalance", "spread_bps", "atr_pct", "vol_dir",
+                "sweep_state", "families_aligned", "families_present", "resolved",
+                "resolution_status", "execution_spec")
+        return {"summary": store.candidate_summary(), "resolved": resolved, "limit": limit,
+                "strategies": list(STRATEGIES.keys()),
+                "rows": [{k: r.get(k) for k in keys} for r in rows]}
+
+    def _lifecycle_payload(self, qs: dict) -> dict:
+        client_id = (qs.get("client_id", [""])[0] or "").strip()
+        if not client_id:
+            return {"events": []}
+        return {"client_id": client_id,
+                "events": self.engine.store.order_events(client_id, limit=50)}
+
     def _walk_forward_payload(self) -> dict:
         return {"running": self.engine._wfo_running,
                 "error": self.engine._wfo_error,
@@ -283,6 +311,10 @@ class Dashboard:
                     self._json(dashboard._walk_forward_payload())
                 elif parsed.path == "/api/actions":
                     self._json({"actions": dashboard.engine.actions_view()})
+                elif parsed.path == "/api/candidates":
+                    self._json(dashboard._candidates_payload(qs))
+                elif parsed.path == "/api/lifecycle":
+                    self._json(dashboard._lifecycle_payload(qs))
                 elif parsed.path == "/api/logs":
                     self._json(dashboard._logs_payload(qs))
                 else:
@@ -760,6 +792,22 @@ td.num{font-variant-numeric:tabular-nums}
         <tbody id="egHistBody"></tbody>
       </table></div>
     </div>
+    <div class="section">
+      <div class="section-head">Recorded candidate evidence <span class="count" id="candCount"></span></div>
+      <div class="controls">
+        <select class="select" id="candStrategy"></select>
+        <select class="select" id="candResolved">
+          <option value="1" selected>Resolved (forward-scored)</option>
+          <option value="0">Unresolved (awaiting horizon)</option>
+        </select>
+        <button class="btn" onclick="loadCandidates()">Load</button>
+        <span class="logpath" id="candMeta">Every evaluated signal (taken and rejected), with decision-time context and the forward outcome. This is the dataset the edge state is derived from.</span>
+      </div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>At</th><th>Strategy</th><th>Symbol</th><th>Side</th><th>Kind</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Target</th><th class="num">Hyp net</th><th class="num">Fwd 1h</th><th class="num">Fwd 4h</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Rel</th><th class="num">Trend</th><th class="num">Funding z</th><th class="num">OBI</th><th>Fam</th><th>Status</th></tr></thead>
+        <tbody id="candBody"></tbody>
+      </table></div>
+    </div>
   </section>
 
   <section id="view-notrade" class="view">
@@ -781,7 +829,7 @@ td.num{font-variant-numeric:tabular-nums}
         <span class="logpath">Recent rejected signals (recorded, never traded):</span>
       </div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>At</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Target</th><th>Regime</th><th>Reason</th><th>Detail</th></tr></thead>
+        <thead><tr><th>At</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Entry</th><th class="num">Stop</th><th class="num">Target</th><th class="num">Qty</th><th class="num">Notional</th><th>Regime</th><th>Reason</th><th>Detail</th></tr></thead>
         <tbody id="rjBody"></tbody>
       </table></div>
     </div>
@@ -968,7 +1016,7 @@ const feesOf = (t) => (t.entry_fee||0)+(t.exit_fee||0);
 const execOf = (t) => (t.slippage_cost||0)+(t.spread_cost||0);
 const costCells = (t) => `<td class="num">${pnl(t.gross_pnl)}</td>`+
   `<td class="num">${fmt(feesOf(t))}</td><td class="num">${fmt(execOf(t))}</td>`+
-  `<td class="num ${cls(-t.funding)}">${fmt(t.funding)}</td>`;
+  `<td class="num ${cls(-t.funding)}" title="source ${t.funding_source||'—'} · time ${t.timestamp_source||'—'}">${fmt(t.funding)}</td>`;
 const excursionCells = (t) => `<td class="num pos">${fmt(t.mfe)}</td>`+
   `<td class="num neg">${fmt(t.mae)}</td>`+
   `<td class="num ${cls(t.return_pct)}">${fmt(t.return_pct)}%</td>`;
@@ -1207,6 +1255,11 @@ function renderHealth(h, fn, d){
     ['Unresolved', String(h.unknown_orders||0),
       (h.unknown_orders?unknownDetail.map(p=>p.symbol+': '+(p.reason||'')).join(' | ')
         :'no unresolved order transitions'), (h.unknown_orders?'neg':'pos')],
+    ['Cooldowns', String((h.cooldowns||[]).length),
+      (h.cooldowns||[]).map(c=>c.strategy+':'+c.symbol).slice(0,4).join(', ')||'no active re-entry cooldowns',
+      (h.cooldowns||[]).length?'warn':'pos'],
+    ['Broker', h.broker_last_error?'ERROR':'ok', h.broker_last_error||'no broker errors',
+      h.broker_last_error?'neg':'pos'],
     ['Isolated journal', String((h.isolated_positions||[]).length),
       (h.isolated_positions||[]).map(p=>p.symbol+' '+p.venue+'/'+(p.execution_model||'unknown')).join(' | ')||'no foreign model positions', (h.isolated_positions||[]).length?'warn':'pos'],
     ['Learning evidence', h.evidence_model||'unknown', 'only this execution model contributes to learning and paper PnL', ''],
@@ -1265,7 +1318,7 @@ function renderOverview(d){
   document.getElementById('c_open').textContent=d.open_positions;
   document.getElementById('c_openSub').textContent=longs+' long · '+(opos.length-longs)+' short · '+(d.universe||[]).length+' symbols';
   document.getElementById('c_trades').textContent=d.total_trades;
-  document.getElementById('c_winrate').textContent='learning-eligible · win rate '+(d.total_win_rate*100).toFixed(1)+'%';
+  document.getElementById('c_winrate').textContent='learning-eligible · '+fmtInt(d.total_wins||0)+'/'+fmtInt(d.total_trades||0)+' wins ('+(d.total_win_rate*100).toFixed(1)+'%)';
   const rg=(d.regime||'neutral');
   document.getElementById('c_regime').textContent=rg.charAt(0).toUpperCase()+rg.slice(1);
   document.getElementById('c_regime').className='val '+(rg==='trend'?'pos':rg==='mean_reversion'?'warn':'');
@@ -1275,7 +1328,7 @@ function renderOverview(d){
   document.getElementById('c_levSub').textContent='gross $'+fmt(d.gross_exposure)+' · '+((d.notional_frac||0)*100).toFixed(0)+'%/pos'+
     ((rl.max_symbol_notional_frac!=null)?(' · caps '+((rl.max_symbol_notional_frac*100).toFixed(0))+'%/sym, '+((rl.max_drawdown_from_peak_pct*100).toFixed(0))+'% DD'):'');
   const sk=d.skips||{};
-  document.getElementById('c_skips').textContent=fmtInt(sk.cooldown||0)+' cd · '+fmtInt(sk.width||0)+' wd';
+  document.getElementById('c_skips').textContent=fmtInt(sk.cooldown||0)+' cd · '+fmtInt(sk.width||0)+' wd · '+fmtInt(sk.risk||0)+' rk';
   document.getElementById('c_skipsSub').textContent='blocked re-entry '+((d.reentry_cooldown_min||0))+'min · risk ≥ '+((d.min_risk_cost_mult||0)).toFixed(1)+'× round-trip cost';
   const qs=d.questions||[];
   document.getElementById('c_questions').textContent=qs.length;
@@ -1328,9 +1381,9 @@ function renderOverview(d){
     <td><span class="badge ${lcBadge(p.state)}">${esc(p.state||'OPEN')}</span></td>
     <td>${kindBadge(p.kind, p.strategy)}${p.learning_eligible===false?' <span class="badge benched" title="already open at the learning reset; excluded from learning">pre-epoch</span>':''}</td>
     <td class="${p.side==='long'?'side-l':'side-s'}">${esc(p.side)}</td>
-    <td class="num">${fmtInt(p.qty)}</td><td class="num">${fmt(p.notional)}</td>
+    <td class="num" title="original ${p.original_qty||p.qty} · filled ${p.filled_qty||p.qty}">${fmtInt(p.filled_qty||p.qty)}${p.entry_pending?' <span class="badge probation" title="entry remainder still resting">pending</span>':''}</td><td class="num">${fmt(p.notional)}</td>
     <td class="num">${(d.equity?(p.notional/d.equity):0).toFixed(2)}x</td>
-    <td class="num">${fmt(p.entry)}</td><td class="num">${fmt(p.mark)}</td>
+    <td class="num" title="fill source: funding ${p.funding_source||'—'} · time ${p.timestamp_source||'—'}">${fmt(p.entry)}</td><td class="num">${fmt(p.mark)}</td>
     <td class="num">${fmt(p.stop)}</td><td class="num">${fmt(p.target)}</td>
     <td class="num ${cls(p.upl)}">${pnl(p.upl)}</td><td class="reason">${esc(p.reason)}</td></tr>`).join('');
   document.getElementById('posBody').innerHTML=ps||'<tr><td colspan="14" class="empty">No open positions</td></tr>';
@@ -1350,7 +1403,7 @@ function renderOverview(d){
     <td>${strategyName(s.name)}</td>
     <td class="reason">${esc((s.endpoints||[]).join(', '))}</td>
     <td><span class="badge ${s.benched?'benched':s.state}">${s.benched?'benched':s.state}</span></td>
-    <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'}">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td><td class="num">${s.wins}</td>
+    <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'} · trail trigger ${s.trail_trigger_r}R / distance ${s.trail_distance_r}R (0 = off)">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td><td class="num">${s.wins}</td>
     <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
     <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
@@ -1362,7 +1415,7 @@ function renderOverview(d){
   const ts=(d.trades||[]).map(t=>`<tr>
     <td class="reason">${dt(t.closed_at)}</td>
     <td>${esc(t.strategy)}</td>
-    <td>${kindBadge(t.kind, t.strategy)}${t.learning_eligible===0||t.learning_eligible===false?' <span class="badge benched" title="closed before the learning epoch; audit only">pre-epoch</span>':''}</td>
+    <td>${kindBadge(t.kind, t.strategy)}${t.learning_eligible===0||t.learning_eligible===false?' <span class="badge benched" title="closed before the learning epoch; audit only">pre-epoch</span>':''}${t.verified===0?' <span class="badge disabled" title="incomplete record — excluded from learning">unverified</span>':''}</td>
     <td>${esc(t.symbol)}</td>
     <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
     <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td><td class="num">${fmt(t.notional)}</td>
@@ -1544,7 +1597,7 @@ async function loadDecisions(){
     <td>${strategyName(s.name)}</td>
     <td class="reason">${esc((s.endpoints||[]).join(', '))}</td>
     <td><span class="badge ${s.benched?'benched':s.state}">${s.benched?'benched':s.state}</span></td>
-    <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'}">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td>
+    <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'} · trail trigger ${s.trail_trigger_r}R / distance ${s.trail_distance_r}R (0 = off)">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td>
     <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
     <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
@@ -1556,6 +1609,37 @@ async function loadDecisions(){
 
 const EDGE_BADGE={EDGE:'active',VALIDATING:'learning',PROMISING:'probation',UNPROVEN:'learning',DEGRADED:'benched',REJECTED:'disabled'};
 function edgeBadge(s){return '<span class="badge '+(EDGE_BADGE[s]||'learning')+'" title="research evidence state from forward outcomes (distinct from a trade\'s kind)">'+esc(s||'—')+'</span>';}
+let candLoaded=false;
+async function loadCandidates(){
+  const resolved=document.getElementById('candResolved').value;
+  const strategy=document.getElementById('candStrategy').value;
+  const p=new URLSearchParams({resolved:resolved, limit:'200'});
+  if(strategy) p.set('strategy',strategy);
+  let d={}; try{ d=await (await fetch('/api/candidates?'+p.toString())).json(); }catch(e){ return; }
+  if(!candLoaded){ fillSelect('candStrategy', d.strategies||[], strategy, 'All strategies'); candLoaded=true; }
+  const sm=d.summary||{};
+  document.getElementById('candCount').textContent=fmtInt((d.rows||[]).length)+' shown · '+
+    fmtInt(sm.resolved||0)+'/'+fmtInt(sm.candidates||0)+' resolved · '+fmtInt(sm.accepted||0)+' taken';
+  const pc=(v)=>v==null?'—':(Number(v)*100).toFixed(3)+'%';
+  document.getElementById('candBody').innerHTML=(d.rows||[]).map(r=>{
+    const st=r.resolution_status||(r.resolved?'resolved':'pending');
+    const stc=st==='resolved'?'active':((st==='legacy'||st==='unsupported')?'disabled':'learning');
+    return `<tr>
+      <td class="reason">${dt(r.at)}</td><td>${esc(r.strategy)}</td><td>${esc(r.symbol)}</td>
+      <td class="${r.side==='long'?'side-l':'side-s'}">${esc(r.side)}</td>
+      <td>${kindBadge(r.kind, r.strategy)}</td>
+      <td class="num">${fmt(r.entry_ref)}</td><td class="num">${fmt(r.stop_price)}</td><td class="num">${fmt(r.target_price)}</td>
+      <td class="num ${cls(r.hyp_net)}">${pc(r.hyp_net)}</td>
+      <td class="num ${cls(r.fwd_1h)}">${pc(r.fwd_1h)}</td><td class="num ${cls(r.fwd_4h)}">${pc(r.fwd_4h)}</td>
+      <td class="num pos">${pc(r.mfe_pct)}</td><td class="num neg">${pc(r.mae_pct)}</td>
+      <td class="num">${r.rel_rank==null?'—':Number(r.rel_rank).toFixed(2)}</td>
+      <td class="num">${r.trend_sign==null?'—':Math.round(r.trend_sign)}</td>
+      <td class="num">${r.funding_z==null?'—':Number(r.funding_z).toFixed(2)}</td>
+      <td class="num">${r.ob_imbalance==null?'—':Number(r.ob_imbalance).toFixed(2)}</td>
+      <td class="num">${r.families_aligned||0}/${r.families_present||0}</td>
+      <td><span class="badge ${stc}">${esc(st)}</span></td></tr>`;
+  }).join('')||'<tr><td colspan="19" class="empty">No candidates recorded yet</td></tr>';
+}
 async function loadEdges(){
   let d={};
   try{ d=await (await fetch('/api/edges')).json(); }catch(e){ return; }
@@ -1590,7 +1674,7 @@ async function loadEdges(){
     <td class="num pos">${fmt((s.avg_mfe||0)*100)}%</td>
     <td class="num neg">${fmt((s.avg_mae||0)*100)}%</td>
     <td class="num neg">${fmt((s.avg_cost||0)*100)}%</td>
-    <td class="reason">${esc(s.reason||'')}</td></tr>`).join('')
+    <td class="reason" title="adequate:${s.data_adequate} · disposition:${esc(s.disposition||'')} · oos_n:${fmtInt(s.oos_samples||0)} · realized_exp:${s.realized_expectancy==null?'—':(s.realized_expectancy*100).toFixed(3)+'%'} · stressed_exp:${s.stressed_expectancy==null?'—':(s.stressed_expectancy*100).toFixed(3)+'%'}">${esc(s.reason||'')}</td></tr>`).join('')
     ||'<tr><td colspan="16" class="empty">No strategies</td></tr>';
   const cond=d.conditional||[];
   document.getElementById('egCondBody').innerHTML=cond.map(c=>`<tr>
@@ -1627,6 +1711,7 @@ async function loadEdges(){
     <td class="reason">${esc(h.reason||'')}</td></tr>`).join('')
     ||'<tr><td colspan="11" class="empty">No state transitions recorded yet</td></tr>';
   document.getElementById('egHistCount').textContent=hist.length+' transitions';
+  loadCandidates();
 }
 
 const FUNNEL_MEANING={
@@ -1678,9 +1763,10 @@ async function loadRejections(){
     <td class="reason">${dt(r.at)}</td><td>${esc(r.strategy||'')}</td><td>${esc(r.symbol||'')}</td>
     <td class="${r.side==='long'?'side-l':'side-s'}">${esc(r.side||'')}</td>
     <td class="num">${fmt(r.entry_ref)}</td><td class="num">${fmt(r.stop_price)}</td><td class="num">${fmt(r.target_price)}</td>
+    <td class="num">${fmtInt(r.qty||0)}</td><td class="num">${fmt(r.notional||0)}</td>
     <td class="reason">${esc(r.regime||'')}</td><td>${esc((r.reason||'').replace(/_/g,' '))}</td>
     <td class="reason">${esc(r.detail||'')}</td></tr>`).join('');
-  document.getElementById('rjBody').innerHTML=rows||'<tr><td colspan="10" class="empty">No rejected signals recorded</td></tr>';
+  document.getElementById('rjBody').innerHTML=rows||'<tr><td colspan="12" class="empty">No rejected signals recorded</td></tr>';
 }
 let mkLoaded=false;
 async function loadMaker(){
@@ -1694,6 +1780,10 @@ async function loadMaker(){
     ['Passive sell fill %',((d.sell_fill_prob||0)*100).toFixed(1)+'%','quotes traded through within 3 bars',''],
     ['Adverse selection',fmt(d.adverse_selection_bps)+' bps','avg move against a filled quote',(d.adverse_selection_bps?'neg':'')],
     ['Snapshots',fmtInt(d.snapshots||0),(d.resolution||'')+' archive window',''],
+    ['Measured vs prior', ((d.buy_fill_prob||0)*100).toFixed(1)+'% vs '+((((d.configured||{}).fill_prob)||0)*100).toFixed(0)+'%',
+      'measured passive-buy fill vs configured maker_fill_prob — fills still use the prior','warn'],
+    ['Adverse vs prior', fmt(d.adverse_selection_bps)+' vs '+fmt(((d.configured||{}).adverse_selection_bps)||0)+' bps',
+      'measured adverse selection vs configured prior','warn'],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('')
    +`<div class="card" style="grid-column:1/-1"><div class="label">Note</div><div class="sub">${esc(d.note||'')}</div></div>`;
   mkLoaded=true;
@@ -2122,6 +2212,8 @@ document.getElementById('otSearch').addEventListener('input',e=>{
 });
 document.getElementById('otPrev').addEventListener('click',()=>{tradeOffset=Math.max(0,tradeOffset-tradeLimit);loadTrades();});
 document.getElementById('otNext').addEventListener('click',()=>{tradeOffset+=tradeLimit;loadTrades();});
+document.getElementById('candStrategy').addEventListener('change',()=>loadCandidates());
+document.getElementById('candResolved').addEventListener('change',()=>loadCandidates());
 
 setRunning(INITIAL_TRADING);
 
