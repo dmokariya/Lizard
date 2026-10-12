@@ -11,6 +11,7 @@ from lizard.config import Settings, load_settings
 from lizard.engine import Engine
 from lizard.execution import MODEL_VERSION
 from lizard import indicators as ind
+from lizard.exits import scan_bars
 from lizard.feed import DeltaFeed
 from lizard.paper import Fill, Position
 from lizard.regime import detect, detect_series
@@ -321,8 +322,8 @@ class FeedSubscriptionTests(unittest.TestCase):
 
 
 class EvidenceRetentionConfigTests(unittest.TestCase):
-    def test_default_evidence_cap_is_10000(self):
-        self.assertEqual(Settings().candidate_log_limit, 10000)
+    def test_default_evidence_cap_is_50000(self):
+        self.assertEqual(Settings().candidate_log_limit, 50000)
 
     def test_evidence_cap_is_env_configurable(self):
         name = "LIZARD_CANDIDATE_LOG_LIMIT"
@@ -335,4 +336,34 @@ class EvidenceRetentionConfigTests(unittest.TestCase):
                 os.environ.pop(name, None)
             else:
                 os.environ[name] = previous
-        self.assertEqual(load_settings().candidate_log_limit, 10000)
+        self.assertEqual(load_settings().candidate_log_limit, 50000)
+
+
+class TrailingPolicyTests(unittest.TestCase):
+    def test_trailing_is_disabled_by_default(self):
+        s = Settings()
+        self.assertEqual((s.trail_trigger_r, s.trail_distance_r), (0.0, 0.0))
+
+    def test_scan_bars_does_not_trail_when_disabled(self):
+        s = Settings()
+        pos = Position(symbol="XUSD", strategy="S", side="long", qty=1, entry_price=100.0,
+                       stop_price=95.0, target_price=110.0, contract_value=1.0, notional=100.0,
+                       entry_fee=0.0, opened_at="2026-01-01T00:00:00+00:00", reason="r",
+                       client_id="c1", state=lc.OPEN)
+        bars = [{"time": 10, "open": 100.0, "high": 106.0, "low": 99.0, "close": 105.0}]
+        exit_ref, reason, _b, _w, _t = scan_bars(pos, bars, 0, s)
+        self.assertIsNone(exit_ref)
+        self.assertIsNone(reason)
+
+    def test_quote_exit_path_does_not_trail_when_disabled(self):
+        tmp = tempfile.mkdtemp()
+        e = Engine(settings_for(tmp))
+        p = e.broker.open("XUSD", "S", "long", 1, 100.0, 95.0, 110.0, 1.0, "r", client_id="q1")
+        now = datetime.now(timezone.utc)
+        p.opened_at = now.isoformat()
+        e._journal(p, "opened")
+        e._last_tickers["XUSD"] = {"best_bid": 105.9, "best_ask": 106.1}
+        e._quote_at["XUSD"] = now
+        e._manage_one_exit("XUSD", p, {"XUSD": []}, {"XUSD": now.timestamp()}, now)
+        self.assertIn("XUSD", e.broker.positions)   # in profit, below target, no trail
+        e.close()

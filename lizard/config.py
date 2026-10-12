@@ -97,12 +97,14 @@ class Settings:
 
     # Exits.
     exit_resolution: str = "5m"
-    # Start trailing the stop once the trade is in profit by `trail_trigger_r`
-    # x the initial risk, keeping it `trail_distance_r` x risk behind the best
-    # price. The sweep showed trailing shape moves PnL far more than stop width:
-    # a late trigger gives winners room to reach +1R instead of clipping them.
-    trail_trigger_r: float = 2.5
-    trail_distance_r: float = 1.5
+    # Trailing stop. DISABLED by default (0): with a 1R target, a trigger above
+    # 1R can never fire (price reaches the target first) and a trigger below it
+    # clips winners before the target, so the coherent policy for this geometry
+    # is a hard 1R target plus the ATR stop. The self-tuner may still enable
+    # trailing (positive values) for a robust, low-capture strategy; an enabled
+    # trigger must stay <= reward_risk to be reachable.
+    trail_trigger_r: float = 0.0
+    trail_distance_r: float = 0.0
 
     # Entry filters (cost-aware). `reentry_cooldown_min` pauses a strategy-symbol
     # pair after an exit so chop is not re-entered on the way out; RandomScout is
@@ -184,7 +186,7 @@ class Settings:
     # allocation is never stale beyond one resolution cycle.
     edge_recompute_seconds: int = 300
     candidate_dedupe_min: int = 30     # one candidate per strategy/symbol/side per window
-    candidate_log_limit: int = 10000
+    candidate_log_limit: int = 50000
     # Allocation caps per evidence state (fraction of the normal max weight).
     edge_weight_unproven: float = 0.25
     edge_weight_promising: float = 0.5

@@ -1958,8 +1958,9 @@ class Engine:
             risk = abs(pos.entry_price - pos.stop_price)
             trigger = pos.trail_trigger_r or self.s.trail_trigger_r
             distance = pos.trail_distance_r or self.s.trail_distance_r
+            trail_on = trigger > 0 and distance > 0
             if pos.side == "long":
-                if best is not None and best - pos.entry_price >= trigger * risk:
+                if trail_on and best is not None and best - pos.entry_price >= trigger * risk:
                     stop = max(stop, best - distance * risk)
                 if mark <= stop:
                     exit_ref, reason = mark, "trail" if stop > pos.stop_price else "stop"
@@ -1968,7 +1969,7 @@ class Engine:
                 best = max(best or pos.entry_price, mark)
                 worst = min(worst or pos.entry_price, mark)
             else:
-                if best is not None and pos.entry_price - best >= trigger * risk:
+                if trail_on and best is not None and pos.entry_price - best >= trigger * risk:
                     stop = min(stop, best + distance * risk)
                 if mark >= stop:
                     exit_ref, reason = mark, "trail" if stop < pos.stop_price else "stop"
@@ -2140,7 +2141,7 @@ class Engine:
             q.append({"id": "regime", "label": f"Regime: {self._regime}",
                       "detail": f"confidence {self._regime_confidence:.2f} — "
                                "verify strategies are aligned to this regime"})
-        if self.s.reward_risk > 0 and self.s.trail_trigger_r > self.s.reward_risk:
+        if self.s.trail_distance_r > 0 and self.s.reward_risk > 0 and self.s.trail_trigger_r > self.s.reward_risk:
             q.append({"id": "trail_unreachable",
                       "label": "Trailing stop activates beyond the target",
                       "detail": f"trail trigger {self.s.trail_trigger_r}R > target "

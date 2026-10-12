@@ -17,8 +17,12 @@ def scan_bars(pos, bars: list[dict], opened_ts: float, settings: Settings):
     best = getattr(pos, "best_price", None)
     worst = getattr(pos, "worst_price", None)
     risk = abs(pos.entry_price - pos.stop_price)
-    trigger = (getattr(pos, "trail_trigger_r", None) or settings.trail_trigger_r) * risk
-    trail = (getattr(pos, "trail_distance_r", None) or settings.trail_distance_r) * risk
+    trigger_r = getattr(pos, "trail_trigger_r", None) or settings.trail_trigger_r
+    distance_r = getattr(pos, "trail_distance_r", None) or settings.trail_distance_r
+    # Trailing is off unless both are positive (default 0 = disabled).
+    trail_on = trigger_r > 0 and distance_r > 0
+    trigger = trigger_r * risk
+    trail = distance_r * risk
     for b in sorted(bars, key=lambda b: float(b.get("time", 0))):
         try:
             t = float(b.get("time", 0))
@@ -35,7 +39,7 @@ def scan_bars(pos, bars: list[dict], opened_ts: float, settings: Settings):
             worst = low if worst is None else min(worst, low)
             pos.best_price, pos.worst_price, pos.last_exit_scan_ts = best, worst, t
             eff_stop = pos.stop_price
-            if risk > 0 and prior_best is not None and prior_best - pos.entry_price >= trigger:
+            if trail_on and risk > 0 and prior_best is not None and prior_best - pos.entry_price >= trigger:
                 eff_stop = max(eff_stop, prior_best - trail)
             if low <= eff_stop:
                 return min(eff_stop, o), ("trail" if eff_stop > pos.stop_price else "stop"), best, worst, t
@@ -47,7 +51,7 @@ def scan_bars(pos, bars: list[dict], opened_ts: float, settings: Settings):
             worst = h if worst is None else max(worst, h)
             pos.best_price, pos.worst_price, pos.last_exit_scan_ts = best, worst, t
             eff_stop = pos.stop_price
-            if risk > 0 and prior_best is not None and pos.entry_price - prior_best >= trigger:
+            if trail_on and risk > 0 and prior_best is not None and pos.entry_price - prior_best >= trigger:
                 eff_stop = min(eff_stop, prior_best + trail)
             if h >= eff_stop:
                 return max(eff_stop, o), ("trail" if eff_stop < pos.stop_price else "stop"), best, worst, t
