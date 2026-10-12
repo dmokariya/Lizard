@@ -959,7 +959,7 @@ const feesOf = (t) => (t.entry_fee||0)+(t.exit_fee||0);
 const execOf = (t) => (t.slippage_cost||0)+(t.spread_cost||0);
 const costCells = (t) => `<td class="num">${pnl(t.gross_pnl)}</td>`+
   `<td class="num">${fmt(feesOf(t))}</td><td class="num">${fmt(execOf(t))}</td>`+
-  `<td class="num ${cls(t.funding)}">${pnl(t.funding)}</td>`;
+  `<td class="num ${cls(-t.funding)}">${fmt(t.funding)}</td>`;
 const excursionCells = (t) => `<td class="num pos">${fmt(t.mfe)}</td>`+
   `<td class="num neg">${fmt(t.mae)}</td>`+
   `<td class="num ${cls(t.return_pct)}">${fmt(t.return_pct)}%</td>`;
@@ -1437,7 +1437,7 @@ const pnlRow=(t)=>`<tr>
     <td class="num ${cls(t.gross_pnl)}">${pnl(t.gross_pnl)}</td>
     <td class="num">${fmt(t.entry_fee)}</td><td class="num">${fmt(t.exit_fee)}</td>
     <td class="num">${fmt(t.slippage_cost)}</td><td class="num">${fmt(t.spread_cost)}</td>
-    <td class="num ${cls(t.funding)}">${pnl(t.funding)}</td>
+    <td class="num ${cls(-t.funding)}">${fmt(t.funding)}</td>
     <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>
     <td class="num ${cls(t.return_pct)}">${fmt(t.return_pct)}%</td></tr>`;
 
@@ -1465,7 +1465,7 @@ async function loadPnL(){
     ['Exit fees −', fmt(T.exit_fees), fmt(A.exit_fees), 'neg', 'neg'],
     ['Slippage −', fmt(T.slippage), fmt(A.slippage), 'neg', 'neg'],
     ['Spread −', fmt(T.spread), fmt(A.spread), 'neg', 'neg'],
-    ['Funding ±', pnl(T.funding), pnl(A.funding), cls(T.funding), cls(A.funding)],
+    ['Funding ±', fmt(T.funding), fmt(A.funding), cls(-T.funding), cls(-A.funding)],
     ['Total charges −', fmt(T.total_cost), fmt(A.total_cost), 'neg', 'neg'],
     ['Net PnL (= gross − charges)', pnl(T.net_pnl), pnl(A.net_pnl), cls(T.net_pnl), cls(A.net_pnl)],
   ].map(([l,t,a,kt,ka])=>`<tr><td class="reason">${l}</td>`+
