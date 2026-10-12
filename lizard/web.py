@@ -708,7 +708,7 @@ td.num{font-variant-numeric:tabular-nums}
         <input class="input" id="otSearch" placeholder="Search symbol / strategy / reason">
       </div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Closed</th><th>Opened</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Closed</th><th>Opened</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th>Reason</th><th>Life</th></tr></thead>
         <tbody id="otBody"></tbody>
       </table></div>
       <div class="pager">
@@ -716,6 +716,10 @@ td.num{font-variant-numeric:tabular-nums}
         <span id="otPage"></span>
         <button class="btn" id="otNext">Next &#8594;</button>
       </div>
+    </div>
+    <div class="section">
+      <div class="section-head">Order lifecycle <span class="count" id="lifeCount"></span></div>
+      <div id="lifeBox"><div class="empty">Click a Life button to load an archived order's journal trail</div></div>
     </div>
   </section>
 
@@ -1450,13 +1454,25 @@ async function loadTrades(reset){
     <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
     <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td><td class="num">${fmt(t.notional)}</td>
     ${costCells(t)}
-    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>${excursionCells(t)}<td>${reasonBadge(t.reason)}</td></tr>`).join('');
-  document.getElementById('otBody').innerHTML=rows||'<tr><td colspan="18" class="empty">No trades match</td></tr>';
+    <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>${excursionCells(t)}<td>${reasonBadge(t.reason)}</td>
+    <td><button class="btn" style="padding:2px 8px" onclick="showLife('${esc(t.client_id||'')}')">Life</button></td></tr>`).join('');
+  document.getElementById('otBody').innerHTML=rows||'<tr><td colspan="19" class="empty">No trades match</td></tr>';
   document.getElementById('otCount').textContent=tradeTotal+' trades';
   const from=tradeTotal?tradeOffset+1:0, to=Math.min(tradeOffset+tradeLimit,tradeTotal);
   document.getElementById('otPage').textContent=from+'–'+to+' of '+tradeTotal;
   document.getElementById('otPrev').disabled=tradeOffset<=0;
   document.getElementById('otNext').disabled=to>=tradeTotal;
+}
+
+async function showLife(cid){
+  const box=document.getElementById('lifeBox'); const cnt=document.getElementById('lifeCount');
+  if(!cid){ box.innerHTML='<div class="empty">This trade has no client id recorded</div>'; return; }
+  box.innerHTML='<div class="empty">Loading…</div>';
+  let d={}; try{ d=await (await fetch('/api/lifecycle?client_id='+encodeURIComponent(cid))).json(); }catch(e){ box.innerHTML='<div class="empty">failed</div>'; return; }
+  const ev=d.events||[];
+  box.innerHTML='<div class="controls"><span class="logpath">'+esc(cid)+'</span></div>'+
+    (ev.map(e=>`<div class="logline"><span class="lt">${esc(e.at||'')}</span> <span class="ll">${esc(e.state||'')}</span> <span class="lm">${esc(e.detail||'')}</span></div>`).join('')||'<div class="empty">no events recorded</div>');
+  if(cnt) cnt.textContent=ev.length+' events';
 }
 
 async function loadExits(){
