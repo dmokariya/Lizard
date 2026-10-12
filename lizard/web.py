@@ -210,7 +210,7 @@ class Dashboard:
                 "fwd_15m", "fwd_30m", "fwd_1h", "fwd_4h", "mfe_pct", "mae_pct", "rel_rank",
                 "trend_sign", "funding_z", "ob_imbalance", "spread_bps", "atr_pct", "vol_dir",
                 "sweep_state", "families_aligned", "families_present", "resolved",
-                "resolution_status", "execution_spec")
+                "resolution_status")
         return {"summary": store.candidate_summary(), "resolved": resolved, "limit": limit,
                 "strategies": list(STRATEGIES.keys()),
                 "rows": [{k: r.get(k) for k in keys} for r in rows]}
