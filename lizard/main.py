@@ -16,9 +16,11 @@ log = logging.getLogger(__name__)
 
 
 def setup_logging(debug: bool, log_path: str) -> None:
+    from logging.handlers import RotatingFileHandler
     handlers: list[logging.Handler] = [logging.StreamHandler()]
     try:
-        handlers.append(logging.FileHandler(log_path, encoding="utf-8"))
+        handlers.append(RotatingFileHandler(log_path, maxBytes=5_000_000, backupCount=5,
+                                            encoding="utf-8"))
     except OSError:
         pass
     logging.basicConfig(

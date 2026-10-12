@@ -967,7 +967,7 @@ const excursionCells = (t) => `<td class="num pos">${fmt(t.mfe)}</td>`+
 const INITIAL_TRADING=__TRADING__;
 let currentView='overview';
 let questionsOpen=false;
-let lastSnapshot=null;
+let lastRenderKey=null;
 let tradeOffset=0;
 const tradeLimit=100;
 const tradeFilters={strategy:'',reason:'',q:''};
@@ -1061,7 +1061,13 @@ async function poll(){
   let d={};
   try{ const r=await fetch('/api/snapshot'); d=await r.json(); }catch(e){ setOffline(); return; }
   setRunning(!!d.trading, d.venue);
-  if(currentView==='overview') renderOverview(d);
+  if(currentView==='overview'){
+    // Only rebuild the (large) overview DOM when engine state actually changed;
+    // the 3s tick then costs a JSON parse, not a full table re-render.
+    const key=[d.last_pass_at,d.trading,d.open_positions,d.total_equity,d.realized,d.unrealized,
+               (d.positions||[]).length,(d.trades||[]).length,(d.questions||[]).length].join('|');
+    if(key!==lastRenderKey){ lastRenderKey=key; renderOverview(d); }
+  }
   else if(currentView==='notrade') loadFunnel();
 }
 
@@ -1230,7 +1236,6 @@ function renderHealth(h, fn, d){
 }
 
 function renderOverview(d){
-  lastSnapshot=d;
   renderHealth(d.health||{}, d.funnel||{}, d);
   document.getElementById('c_equity').textContent='$'+fmt(d.total_equity);
   document.getElementById('c_equitySub').textContent='base $'+fmt(d.equity);
@@ -2110,16 +2115,32 @@ document.getElementById('otPrev').addEventListener('click',()=>{tradeOffset=Math
 document.getElementById('otNext').addEventListener('click',()=>{tradeOffset+=tradeLimit;loadTrades();});
 
 setRunning(INITIAL_TRADING);
-poll();
-setInterval(poll,3000);
-setInterval(()=>{
-  if(currentView==='exits') loadExits();
-  else if(currentView==='learning') loadLearning();
-  else if(currentView==='decisions') loadDecisions();
-  else if(currentView==='feed') loadFeed();
-  else if(currentView==='logs') loadLogs('all');
-  else if(currentView==='errors') loadLogs('error');
-},5000);
+
+// Polling only while the tab is visible: a hidden dashboard tab does no browser
+// or server work, so leaving it open in the background is effectively free.
+let pollTimer=null, tabTimer=null;
+function startTimers(){
+  if(pollTimer) return;
+  poll();
+  pollTimer=setInterval(poll,3000);
+  tabTimer=setInterval(()=>{
+    if(currentView==='exits') loadExits();
+    else if(currentView==='learning') loadLearning();
+    else if(currentView==='decisions') loadDecisions();
+    else if(currentView==='feed') loadFeed();
+    else if(currentView==='logs') loadLogs('all');
+    else if(currentView==='errors') loadLogs('error');
+  },5000);
+}
+function stopTimers(){
+  clearInterval(pollTimer); clearInterval(tabTimer);
+  pollTimer=null; tabTimer=null;
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden) stopTimers();
+  else { lastRenderKey=null; startTimers(); }
+});
+if(document.hidden) stopTimers(); else startTimers();
 </script>
 </body>
 </html>

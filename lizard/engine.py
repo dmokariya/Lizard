@@ -2417,7 +2417,9 @@ class Engine:
             "excursions": excursions,
             "pnl_day": self.store.today_summary(self.s.pnl_day_offset_hours),
             "strategies": strategies,
-            "edges": self._edge_view,
+            # The edge view is served on demand by /api/edges (the Edge tab); it
+            # is not embedded in the 3s snapshot, which keeps the polled payload
+            # small (it was ~half the response).
             "regime": self._regime,
             "regime_confidence": round(self._regime_confidence, 3),
             "regime_stats": {f"{k[0]}||{k[1]}": v for k, v in self._regime_stats.items()},

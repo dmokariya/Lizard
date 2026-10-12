@@ -311,7 +311,7 @@ class EngineResearchTests(unittest.TestCase):
         view = e.edge_view()
         self.assertTrue(view["enabled"])
         self.assertEqual(len(view["strategies"]), len(research.FAMILY_BY_STRATEGY))
-        self.assertIn("edges", e.snapshot())
+        self.assertIn("strategies", e.snapshot())
 
     def test_resolution_waits_until_4h_price_exists(self):
         now = datetime.now(timezone.utc)
