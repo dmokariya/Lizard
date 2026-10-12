@@ -452,6 +452,8 @@ td.num{font-variant-numeric:tabular-nums}
 .badge.disabled{background:#3a1518;color:#f87171}
 .badge.probation{background:#3a2f10;color:#fbbf24}
 .badge.benched{background:#3a1518;color:#f87171}
+.badge.baseline{background:#1b2430;color:#8b98a9}
+.badge.unknown{background:#1b2430;color:#8b98a9}
 .rb{display:inline-block;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:700}
 .rb.stop{background:#3a1518;color:#f87171}
 .rb.target{background:#0f3a24;color:#4ade80}
@@ -940,7 +942,14 @@ const fmtInt = (n) => (n==null||isNaN(n)) ? '—' : Number(n).toLocaleString('en
 const pnl = (n) => n==null?'—':(n>=0?'+':'')+Number(n).toLocaleString('en-US',{maximumFractionDigits:2});
 const cls = (n) => n>0?'pos':(n<0?'neg':'');
 const lcBadge = (s) => ({OPEN:'active',FILLED:'active',CLOSED:'disabled',REJECTED:'disabled',SUBMITTED:'learning',ACKNOWLEDGED:'learning',INTENT:'probation',EXIT_SUBMITTED:'probation',UNKNOWN:'benched'}[s]||'learning');
-const kindBadge = (k) => ({EDGE:'active',LEARNING:'learning',EXPLORATION:'probation'}[k]||'learning');
+const strategyName = (name) => esc(name) + (name==='RandomScout' ? ' <span class="badge baseline" title="random baseline control (not a graded strategy)">baseline</span>' : '');
+const KIND_CLASS = {EDGE:'active',LEARNING:'learning',EXPLORATION:'probation'};
+const kindBadge = (k, strategy) => {
+  if(strategy==='RandomScout') return '<span class="badge baseline" title="random baseline control (not a graded strategy)">baseline</span>';
+  const label = k || '—';
+  const klass = KIND_CLASS[k] || 'unknown';
+  return '<span class="badge '+klass+'" title="trade purpose (how a fill is used), not the research edge state">'+esc(label)+'</span>';
+};
 const esc = (s) => String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const dt = (s) => s ? String(s).replace('T',' ').slice(0,19) : '—';
 const dur = (sec) => {
@@ -1317,7 +1326,7 @@ function renderOverview(d){
   const ps=(d.positions||[]).map(p=>`<tr>
     <td>${esc(p.symbol)}</td><td>${esc(p.strategy)}</td>
     <td><span class="badge ${lcBadge(p.state)}">${esc(p.state||'OPEN')}</span></td>
-    <td><span class="badge ${kindBadge(p.kind)}">${esc(p.kind||'EDGE')}</span>${p.learning_eligible===false?' <span class="badge benched" title="already open at the learning reset; excluded from learning">pre-epoch</span>':''}</td>
+    <td>${kindBadge(p.kind, p.strategy)}${p.learning_eligible===false?' <span class="badge benched" title="already open at the learning reset; excluded from learning">pre-epoch</span>':''}</td>
     <td class="${p.side==='long'?'side-l':'side-s'}">${esc(p.side)}</td>
     <td class="num">${fmtInt(p.qty)}</td><td class="num">${fmt(p.notional)}</td>
     <td class="num">${(d.equity?(p.notional/d.equity):0).toFixed(2)}x</td>
@@ -1338,7 +1347,7 @@ function renderOverview(d){
   document.getElementById('pendingCount').textContent=(d.pending_orders||[]).length+' in flight';
 
   const ss=(d.strategies||[]).map(s=>`<tr>
-    <td>${esc(s.name)}</td>
+    <td>${strategyName(s.name)}</td>
     <td class="reason">${esc((s.endpoints||[]).join(', '))}</td>
     <td><span class="badge ${s.benched?'benched':s.state}">${s.benched?'benched':s.state}</span></td>
     <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'}">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td><td class="num">${s.wins}</td>
@@ -1353,7 +1362,7 @@ function renderOverview(d){
   const ts=(d.trades||[]).map(t=>`<tr>
     <td class="reason">${dt(t.closed_at)}</td>
     <td>${esc(t.strategy)}</td>
-    <td><span class="badge ${kindBadge(t.kind)}">${esc(t.kind||'EDGE')}</span>${t.learning_eligible===0||t.learning_eligible===false?' <span class="badge benched">pre-epoch</span>':''}</td>
+    <td>${kindBadge(t.kind, t.strategy)}${t.learning_eligible===0||t.learning_eligible===false?' <span class="badge benched" title="closed before the learning epoch; audit only">pre-epoch</span>':''}</td>
     <td>${esc(t.symbol)}</td>
     <td class="${t.side==='long'?'side-l':'side-s'}">${esc(t.side)}</td>
     <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td><td class="num">${fmt(t.notional)}</td>
@@ -1496,7 +1505,7 @@ async function loadLearning(){
     const pctDays=Math.min(100,((s.learning_days||0)/needDays)*100);
     const ep=(s.endpoints||[]).join(', ');
     return `<tr>
-      <td>${esc(s.name)}</td>
+      <td>${strategyName(s.name)}</td>
       <td class="reason">${esc(ep)} · ${esc(s.learning_regime)} · ${esc(s.evidence_model)}</td>
       <td><span class="badge ${s.benched?'benched':s.state}">${s.benched?'benched':s.state}</span></td>
       <td style="min-width:170px"><div class="bar"><div style="width:${pct}%;background:var(--amber)"></div></div>
@@ -1532,7 +1541,7 @@ async function loadDecisions(){
   try{ d=await (await fetch('/api/decisions')).json(); }catch(e){ return; }
   const list=d.strategies||[];
   const rows=list.map(s=>`<tr>
-    <td>${esc(s.name)}</td>
+    <td>${strategyName(s.name)}</td>
     <td class="reason">${esc((s.endpoints||[]).join(', '))}</td>
     <td><span class="badge ${s.benched?'benched':s.state}">${s.benched?'benched':s.state}</span></td>
     <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'}">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td>
@@ -1546,7 +1555,7 @@ async function loadDecisions(){
 }
 
 const EDGE_BADGE={EDGE:'active',VALIDATING:'learning',PROMISING:'probation',UNPROVEN:'learning',DEGRADED:'benched',REJECTED:'disabled'};
-function edgeBadge(s){return '<span class="badge '+(EDGE_BADGE[s]||'learning')+'">'+esc(s||'—')+'</span>';}
+function edgeBadge(s){return '<span class="badge '+(EDGE_BADGE[s]||'learning')+'" title="research evidence state from forward outcomes (distinct from a trade\'s kind)">'+esc(s||'—')+'</span>';}
 async function loadEdges(){
   let d={};
   try{ d=await (await fetch('/api/edges')).json(); }catch(e){ return; }
