@@ -18,7 +18,7 @@ from .feed import DeltaFeed
 from .exits import excursions, scan_bars, scan_exit
 from .execution import MODEL_VERSION, RES_SECONDS, geometry, round_trip_cost, complete_bars, covers, reserved_notional
 from . import funnel
-from .learning import apply_backtest_prior, plan, tuned_exits
+from .learning import apply_backtest_prior, plan, timeframe_multipliers, tuned_exits
 from .lifecycle import (
     ACKNOWLEDGED,
     CLOSED,
@@ -66,6 +66,13 @@ class Engine:
         self.feed = DeltaFeed(self.client, settings)
         self.execution_model = "exchange" if settings.live_trading else f"{settings.fill_mode}_sim"
         self.store = Store(settings.db_path, execution_model=self.execution_model)
+        drift = self.store.model_drift()
+        if drift:
+            log.warning(
+                "evidence model changed since the learning run started: learning "
+                "accumulated under %s but the live model is %s — learning restarts "
+                "from zero. Restore the original FILL_MODE or reset learning.",
+                drift, self.execution_model)
         self.broker: PaperBroker | LiveBroker = self._make_broker(settings)
         self.last_pass_at: datetime | None = None
         self.trading_enabled = self._load_trading_enabled()
@@ -86,7 +93,9 @@ class Engine:
         self._regime: str = "neutral"
         self._regime_confidence: float = 0.0
         self._regime_stats: dict[tuple[str, str], dict] = {}
-        self._tuning: dict[str, dict] = {}
+        self._timeframe_stats: dict[tuple[str, str], dict] = {}
+        self._tf_weights: dict[tuple[str, str], float] = {}
+        self._tuning: dict[object, dict] = {}
         self._live_positions: list[dict] = []
         self._reconcile_status: dict = {"enabled": False, "ok": False, "at": None,
                                         "balance": None, "positions": 0,
@@ -190,6 +199,7 @@ class Engine:
             reason=row["reason"] or "", half_spread=row["half_spread"],
             funding_rate=row["funding_rate"], entry_ref=row["entry_ref"],
             entry_slippage=row["entry_slippage"], regime=row["regime"],
+            timeframe=row.get("timeframe"),
             client_id=row["client_id"], state=row["state"], venue=row["venue"],
             exchange_order_id=row["exchange_order_id"],
             exit_order_id=row["exit_order_id"], exit_client_id=row["exit_client_id"],
@@ -297,6 +307,17 @@ class Engine:
         bt = self._backtest_latest or {}
         return bt.get("walk_forward")
 
+    def _backtest_bars(self, symbols: list[str]):
+        """History for the replay: one resolution, or every configured timeframe
+        for a multi-timeframe replay that matches the live decision path.
+        Returns `(bars_by_sym, bars_by_tf | None)`."""
+        tfs = self.s.backtest_timeframes
+        if not tfs:
+            bars = self.market.history_candles(symbols, self.s.backtest_resolution, self.s.backtest_days)
+            return bars, None
+        bars_by_tf = {tf: self.market.history_candles(symbols, tf, self.s.backtest_days) for tf in tfs}
+        return bars_by_tf.get(tfs[0], {}), bars_by_tf
+
     def run_walk_forward(self) -> dict:
         """Real-data multi-fold walk-forward on its own (no maker/taker replay);
         blocks while it runs and persists the result for the dashboard."""
@@ -310,11 +331,13 @@ class Engine:
             if not symbols:
                 return {"ok": False, "error": "empty universe"}
             specs = self.market.product_specs()
-            bars = self.market.history_candles(symbols, self.s.backtest_resolution, self.s.backtest_days)
+            bars, bars_by_tf = self._backtest_bars(symbols)
             funding = self.market.funding_history_deep(symbols, self.s.backtest_days)
             wfo = run_walk_forward(self.s, symbols, bars, specs, funding_by_sym=funding,
                                    folds=self.s.wfo_folds, fill_mode="taker",
-                                   null_seeds=self.s.wfo_null_seeds)
+                                   null_seeds=self.s.wfo_null_seeds,
+                                   timeframes=self.s.backtest_timeframes or None,
+                                   bars_by_tf=bars_by_tf)
             if self.store.learning_epoch() != epoch:
                 log.warning("walk-forward discarded: learning epoch changed mid-run")
                 return {"ok": False, "error": "learning epoch changed mid-run"}
@@ -344,14 +367,15 @@ class Engine:
             if not symbols:
                 return {"ok": False, "error": "empty universe"}
             specs = self.market.product_specs()
-            bars = self.market.history_candles(symbols, self.s.backtest_resolution, self.s.backtest_days)
+            bars, bars_by_tf = self._backtest_bars(symbols)
             funding_by_sym = self.market.funding_history_deep(symbols, self.s.backtest_days)
+            bt_tfs = self.s.backtest_timeframes or None
             # The maker book is theoretical (fill probability is a prior, not a
             # certainty); always produce the conservative taker book beside it.
             result = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
-                                  fill_mode="maker")
+                                  fill_mode="maker", timeframes=bt_tfs, bars_by_tf=bars_by_tf)
             taker = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
-                                 fill_mode="taker")
+                                 fill_mode="taker", timeframes=bt_tfs, bars_by_tf=bars_by_tf)
             result["execution_model"] = "maker_sim"
             result["theoretical"] = True
             taker["execution_model"] = "taker_sim"
@@ -369,11 +393,12 @@ class Engine:
                 result["walk_forward"] = run_walk_forward(
                     self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
                     folds=self.s.wfo_folds, fill_mode="taker",
-                    null_seeds=self.s.wfo_null_seeds)
+                    null_seeds=self.s.wfo_null_seeds, timeframes=bt_tfs, bars_by_tf=bars_by_tf)
             except Exception as exc:  # noqa: BLE001
                 log.warning("walk-forward failed: %s", exc)
             self.store.save_backtest(
                 result, {"days": self.s.backtest_days, "resolution": self.s.backtest_resolution,
+                         "timeframes": list(self.s.backtest_timeframes),
                          "symbols": len(symbols), "notional": self.s.backtest_notional}
             )
             if self.store.learning_epoch() != self._backtest_epoch:
@@ -731,12 +756,12 @@ class Engine:
         if not self._regime_allows(cls):
             return None, "regime_rejected"
         context = self._context(cls, sym, ticker, funding or {})
-        tuned = self._tuned_settings(name)
         first = None
         for tf in self.s.timeframes:
             bars = bars_by_tf.get(tf, {}).get(sym)
             if not bars:
                 continue
+            tuned = self._tuned_settings(name, tf)
             try:
                 signals = cls().generate(sym, bars, tuned, context=context)
             except Exception as exc:  # noqa: BLE001
@@ -856,7 +881,8 @@ class Engine:
         import numpy as np
 
         s = self.s
-        bars_map = bars_by_tf.get(s.timeframes[-1], {}) or {}
+        feat_tf = s.context_timeframe if s.context_timeframe in bars_by_tf else s.timeframes[-1]
+        bars_map = bars_by_tf.get(feat_tf, {}) or {}
         lb = max(2, s.cross_sectional_lookback)
         rets: dict[str, float] = {}
         for sym in symbols:
@@ -1206,33 +1232,49 @@ class Engine:
             (name, sym), datetime.min.replace(tzinfo=timezone.utc)
         )
 
-    def _tuned_settings(self, name: str) -> Settings:
-        overrides = self._tuning.get(name)
+    def _tuned_settings(self, name: str, tf: str = "") -> Settings:
+        overrides = self._tuning.get((name, tf)) if tf else None
+        if not overrides:
+            overrides = self._tuning.get(name)
         if not overrides:
             return self.s
         return dataclasses.replace(self.s, **overrides)
 
-    def _recompute_tuning(self, aggregate_stats: dict[str, dict]) -> None:
+    def _recompute_tuning(self, aggregate_stats: dict[str, dict],
+                          timeframe_stats: dict | None = None) -> None:
         self._tuning = {}
+        timeframe_stats = timeframe_stats or {}
         for name in STRATEGIES:
             if STRATEGIES[name].baseline:
                 continue  # RandomScout is the unmodified control
             st = aggregate_stats.get(name)
-            capture = st.get("avg_capture", 0.0) if st else 0.0
-            trades = st.get("trades", 0) if st else 0
-            span = st.get("span_days", 0.0) if st else 0.0
-            expectancy = st.get("expectancy", 0.0) if st else 0.0
-            pf = st.get("profit_factor", 0.0) if st else 0.0
-            overrides = tuned_exits(capture, trades, span, expectancy, pf, self.s)
-            keep = {k: v for k, v in overrides.items() if abs(v - getattr(self.s, k)) > 1e-9}
-            if keep:
-                self._tuning[name] = keep
+            if st:
+                overrides = tuned_exits(st.get("avg_capture", 0.0), st.get("trades", 0),
+                                        st.get("span_days", 0.0), st.get("expectancy", 0.0),
+                                        st.get("profit_factor", 0.0), self.s)
+                keep = {k: v for k, v in overrides.items() if abs(v - getattr(self.s, k)) > 1e-9}
+                if keep:
+                    self._tuning[name] = keep
+            # Per-timeframe override: a strategy can keep its winners on one bar
+            # size and its looser stops on another; the engine looks it up by the
+            # bar that actually fired and falls back to the name-level tuning.
+            for tf in self.s.timeframes:
+                tst = timeframe_stats.get((name, tf))
+                if not tst:
+                    continue
+                overrides = tuned_exits(tst.get("avg_capture", 0.0), tst.get("trades", 0),
+                                        tst.get("span_days", 0.0), tst.get("expectancy", 0.0),
+                                        tst.get("profit_factor", 0.0), self.s)
+                keep = {k: v for k, v in overrides.items() if abs(v - getattr(self.s, k)) > 1e-9}
+                if keep:
+                    self._tuning[(name, tf)] = keep
 
     def _detect_regime(self, bars_by_tf: dict[str, dict[str, list[dict]]]) -> tuple[str, float]:
         # Breadth vote across the universe rather than one reference symbol, so a
         # BTC trend does not suppress every mean-reversion strategy market-wide.
-        # Shortest timeframe: it has the longest history window for the trend MA.
-        tf = self.s.timeframes[0]
+        # Pinned to `regime_timeframe` so a very short bar size (5m spans only
+        # ~25h at `bar_limit`) cannot starve the regime's trend-MA window.
+        tf = self.s.regime_timeframe if self.s.regime_timeframe in bars_by_tf else self.s.timeframes[0]
         bars_map = bars_by_tf.get(tf, {})
         symbols = self.market.symbols()
         if not symbols:
@@ -1320,6 +1362,8 @@ class Engine:
         regime_stats = self.store.regime_stats()
         self._regime_stats = regime_stats
         aggregate_stats = self.store.strategy_stats()
+        self._timeframe_stats = self.store.timeframe_stats()
+        self._tf_weights = timeframe_multipliers(self._timeframe_stats, s)
         allocations = self._allocations(regime_stats, aggregate_stats)
 
         open_positions = self.broker.positions
@@ -1359,7 +1403,7 @@ class Engine:
             universe_names = [n for n in strategy_names
                               if STRATEGIES[n].generate_universe is not BaseStrategy.generate_universe]
             symbol_names = [n for n in strategy_names if n not in universe_names]
-            self._recompute_tuning(aggregate_stats)
+            self._recompute_tuning(aggregate_stats, self._timeframe_stats)
             per_strategy: dict[str, int] = {n: 0 for n in strategy_names}
             lifetime: dict[str, int] = {n: int(aggregate_stats.get(n, {}).get("trades", 0) or 0) for n in STRATEGIES}
             open_by_strategy: dict[str, int] = {n: 0 for n in STRATEGIES}
@@ -1397,6 +1441,8 @@ class Engine:
                 self._bump("strategy_evaluations")
                 self._bump("signals", len(universe_sigs))
                 for sig in universe_sigs:
+                    sig.timeframe = (s.context_timeframe if s.context_timeframe in bars_by_tf
+                                     else s.timeframes[-1])
                     usym = sig.symbol
                     uticker = tickers.get(usym)
                     ukind = "EDGE" if allocations[name]["state"] == "active" else "LEARNING"
@@ -1540,7 +1586,8 @@ class Engine:
         self._bump("closed")
         # Trade insert + position delete are one transaction: a crash cannot
         # leave the close recorded while the position still looks open.
-        self.store.record_trade(fill, regime=pos.regime, delete_position=pos.client_id)
+        self.store.record_trade(fill, regime=pos.regime, delete_position=pos.client_id,
+                                timeframe=getattr(pos, "timeframe", None))
         if pos.venue == "paper":
             self.store.log_event(pos.client_id, EXIT_SUBMITTED, fill.reason)
         self.store.log_event(pos.client_id, CLOSED, fill.reason)
@@ -1775,6 +1822,10 @@ class Engine:
             self._record_rejection("risk_rejected", name, sig, detail=str(exc))
             note(False, "risk_rejected")
             return False
+        # Timeframe overlay: throttle a bar size whose own settled evidence is
+        # poor, without benching the strategy on its other timeframes.
+        sig_tf = getattr(sig, "timeframe", "") or ""
+        weight *= self._tf_weights.get((name, sig_tf), 1.0)
         # Exploration is always sized at the small exploration weight.
         if kind == "EXPLORATION":
             weight = min(weight, s.explore_weight)
@@ -1811,7 +1862,7 @@ class Engine:
             stop_price=stop, target_price=target, contract_value=cv,
             notional=qty * cv * ref, entry_fee=0.0, opened_at=now, reason=sig.reason,
             half_spread=half_spread, funding_rate=funding_rate, entry_ref=ref,
-            regime=regime or "neutral", client_id=client_id, state=INTENT,
+            regime=regime or "neutral", timeframe=sig_tf or None, client_id=client_id, state=INTENT,
             venue=self.broker.venue, updated_at=now, kind=kind, execution_model=self.execution_model,
         )
         self.store.save_position(intent)
@@ -1821,6 +1872,7 @@ class Engine:
             sym, name, sig.side, qty, ref, stop, target, cv, sig.reason,
             half_spread=half_spread, funding_rate=funding_rate,
             client_id=client_id, regime=regime or "neutral", kind=kind,
+            timeframe=sig_tf or None,
         )
         if pos is None:
             self._bump("rejected")
@@ -2088,6 +2140,24 @@ class Engine:
             st = aggregate_stats.get(name, {"trades": 0, "wins": 0, "losses": 0, "gross_pnl": 0.0, "gross_win": 0.0, "gross_loss": 0.0, "win_rate": 0.0, "expectancy": 0.0, "profit_factor": 0.0})
             alloc = allocations[name]
             pf = st.get("profit_factor", 0.0)
+            tf_rows = []
+            for tf in self.s.timeframes:
+                tst = self._timeframe_stats.get((name, tf))
+                if not tst:
+                    continue
+                tf_rows.append({
+                    "timeframe": tf,
+                    "trades": tst.get("trades", 0),
+                    "days": tst.get("active_days", 0),
+                    "wins": tst.get("wins", 0),
+                    "win_rate": round(tst.get("win_rate", 0.0), 3),
+                    "expectancy": round(tst.get("expectancy", 0.0), 2),
+                    "profit_factor": None if tst.get("profit_factor", 0.0) == float("inf")
+                                      else round(tst.get("profit_factor", 0.0), 2),
+                    "avg_capture": round(tst.get("avg_capture", 0.0), 3),
+                    "weight_mult": round(self._tf_weights.get((name, tf), 1.0), 3),
+                    "tuned": (name, tf) in self._tuning,
+                })
             benched = name in self.s.bench_strategies
             strategies.append({
                 "name": name,
@@ -2128,6 +2198,7 @@ class Engine:
                 "reason": alloc["reason"] + (" · benched: worse than random-entry null" if benched else ""),
                 "atr_stop_mult": round(self._tuning.get(name, {}).get("atr_stop_mult", self.s.atr_stop_mult), 3),
                 "tuned": name in self._tuning,
+                "timeframes": tf_rows,
                 "min_sample_size": self.s.min_sample_size,
                 "required_days": self.s.promotion_days,
             })
@@ -2236,6 +2307,9 @@ class Engine:
             "delta": self.desk.summary(),
             "universe": len(self.market.symbols()),
             "evidence_model": self.execution_model,
+            "learning_model": self.store.learning_model(),
+            "model_drift": self.store.model_drift(),
+            "explore_epsilon": self.s.explore_epsilon,
             "isolated_positions": [r for r in self.store.load_positions(_RECOVERABLE)
                                    if r["venue"] != self.broker.venue or r["execution_model"] != self.execution_model],
             "learning_epoch": self.store.learning_epoch(),
@@ -2393,6 +2467,8 @@ class Engine:
             "trading": self.trading_enabled,
             "venue": "LIVE" if self.s.live_trading else "PAPER",
             "evidence_model": self.execution_model,
+            "learning_model": self.store.learning_model(),
+            "model_drift": self.store.model_drift(),
             "actions": self.actions_view(),
             "isolated_positions": [r for r in self.store.load_positions(_RECOVERABLE)
                                    if r["venue"] != self.broker.venue or r["execution_model"] != self.execution_model],

@@ -197,14 +197,14 @@ class LiveBroker:
              stop_price: float, target_price: float, contract_value: float, reason: str,
              half_spread: float = 0.0, funding_rate: float = 0.0,
              client_id: str | None = None, regime: str | None = None,
-             kind: str = "EDGE") -> Position:
+             kind: str = "EDGE", timeframe: str | None = None) -> Position:
         now = _iso()
         pos = Position(
             symbol=symbol, strategy=strategy, side=side, qty=qty, entry_price=entry_price,
             stop_price=stop_price, target_price=target_price, contract_value=contract_value,
             notional=qty * contract_value * entry_price, entry_fee=0.0, opened_at=now,
             reason=reason, half_spread=half_spread, funding_rate=funding_rate,
-            entry_ref=entry_price, entry_slippage=0.0, regime=regime,
+            entry_ref=entry_price, entry_slippage=0.0, regime=regime, timeframe=timeframe,
             client_id=client_id or new_client_id(self.s.order_prefix),
             state=SUBMITTED, venue="live", updated_at=now,
             kind=kind, execution_model="exchange",
@@ -714,7 +714,7 @@ class LiveBroker:
             symbol=pos.symbol, strategy=pos.strategy, side=pos.side, qty=original_qty,
             entry_price=pos.entry_price, exit_price=average_exit, stop_price=pos.stop_price,
             target_price=pos.target_price, pnl=net, reason=pos.exit_reason or "exit",
-            opened_at=pos.opened_at, closed_at=now, regime=pos.regime,
+            opened_at=pos.opened_at, closed_at=now, regime=pos.regime, timeframe=pos.timeframe,
             entry_fee=pos.entry_fee, exit_fee=exit_fee, funding=funding, gross_pnl=gross,
             notional=original_notional, mfe=pos.mfe, mae=pos.mae,
             funding_source=pos.funding_source, timestamp_source=timestamp_source,

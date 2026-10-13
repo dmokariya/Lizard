@@ -31,6 +31,7 @@ class Position:
     entry_ref: float = 0.0
     entry_slippage: float = 0.0
     regime: str | None = None
+    timeframe: str | None = None
     # Durable lifecycle identity, shared by the paper and live adapters.
     client_id: str = ""
     state: str = "OPEN"
@@ -87,6 +88,7 @@ class Fill:
     opened_at: str
     closed_at: str
     regime: str | None = None
+    timeframe: str | None = None
     funding: float = 0.0
     entry_fee: float = 0.0
     exit_fee: float = 0.0
@@ -165,6 +167,7 @@ class PaperBroker:
         regime: str | None = None,
         kind: str = "EDGE",
         opened_at: str | None = None,
+        timeframe: str | None = None,
     ) -> Position:
         slip = self.slippage(entry_price)
         adverse = slip + half_spread
@@ -196,6 +199,7 @@ class PaperBroker:
             entry_ref=entry_price,
             entry_slippage=slip,
             regime=regime,
+            timeframe=timeframe,
             client_id=client_id or new_client_id(self.s.order_prefix),
             state=OPEN,
             venue="paper",
@@ -301,6 +305,7 @@ class PaperBroker:
             reason=reason,
             opened_at=pos.opened_at,
             closed_at=closed_at,
+            timeframe=pos.timeframe,
             funding=funding_cost,
             entry_fee=pos.entry_fee,
             exit_fee=exit_fee,

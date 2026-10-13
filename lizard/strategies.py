@@ -18,6 +18,7 @@ class Signal:
     stop_price: float
     target_price: float
     reason: str
+    timeframe: str = ""  # set by the engine to the bar timeframe that fired
 
 
 def _arrays(bars: list[dict]) -> dict[str, np.ndarray]:
@@ -333,7 +334,7 @@ class CrossSection(BaseStrategy):
 
     def generate_universe(self, symbols: list[str], bars_by_tf: dict[str, dict[str, list[dict]]],
                           settings: Settings, context: dict | None = None) -> list[Signal]:
-        tf = settings.timeframes[-1]
+        tf = settings.context_timeframe if settings.context_timeframe in bars_by_tf else settings.timeframes[-1]
         bars_map = bars_by_tf.get(tf, {})
         lb = settings.cross_sectional_lookback
         scored: list[tuple[float, str, float, float]] = []

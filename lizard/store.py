@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS trades (
     opened_at TEXT NOT NULL,
     closed_at TEXT NOT NULL,
     regime TEXT,
+    timeframe TEXT,
     entry_fee REAL NOT NULL DEFAULT 0,
     exit_fee REAL NOT NULL DEFAULT 0,
     slippage_cost REAL NOT NULL DEFAULT 0,
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS positions (
     opened_at TEXT,
     reason TEXT,
     regime TEXT,
+    timeframe TEXT,
     state TEXT NOT NULL,
     exchange_order_id TEXT,
     exit_order_id TEXT,
@@ -217,6 +219,7 @@ _COST_COLUMNS: dict[str, str] = {
     "funding_source": "TEXT NOT NULL DEFAULT 'legacy_unknown'",
     "timestamp_source": "TEXT NOT NULL DEFAULT 'legacy_unknown'",
     "regime": "TEXT",
+    "timeframe": "TEXT",
     "entry_fee": "REAL NOT NULL DEFAULT 0",
     "exit_fee": "REAL NOT NULL DEFAULT 0",
     "slippage_cost": "REAL NOT NULL DEFAULT 0",
@@ -265,6 +268,7 @@ _POSITION_MIGRATIONS: dict[str, str] = {
     "execution_model": "TEXT",
     "learning_eligible": "INTEGER NOT NULL DEFAULT 1",
     "partial_exit_pnl": "REAL NOT NULL DEFAULT 0",
+    "timeframe": "TEXT",
 }
 
 # Order of the durable positions journal columns. Kept explicit so the journal
@@ -273,7 +277,7 @@ _POSITION_FIELDS: tuple[str, ...] = (
     "client_id", "venue", "strategy", "symbol", "side", "qty", "entry_price",
     "entry_ref", "stop_price", "target_price", "contract_value", "notional",
     "entry_fee", "half_spread", "funding_rate", "entry_slippage", "opened_at",
-    "reason", "regime", "state", "exchange_order_id", "exit_order_id",
+    "reason", "regime", "timeframe", "state", "exchange_order_id", "exit_order_id",
     "exit_client_id", "exit_ref", "exit_price", "exit_fee", "exit_reason",
     "pnl", "closed_at", "updated_at", "kind", "execution_model", "learning_eligible",
     "partial_exit_pnl",
@@ -370,6 +374,17 @@ class Store:
         self._epoch: str | None = (row["value"] if row else None)
         self._fix_funding_scale()
         self._backfill_learning_eligibility()
+        self._ensure_learning_model()
+
+    def _ensure_learning_model(self) -> None:
+        """Pin the evidence model the current learning run accumulates under.
+
+        Learning reads only trades tagged with `execution_model`, so changing
+        FILL_MODE (taker <-> maker) silently restarts every strategy from zero
+        while the old rows stay orphaned. Pinning the model lets the engine
+        detect and warn on that instead of losing a run without noticing."""
+        if self.get_meta("learning_model") is None:
+            self.set_meta("learning_model", self.execution_model or "unknown")
 
     def _fix_funding_scale(self) -> None:
         """One-time correction for trades recorded before the funding unit fix.
@@ -449,6 +464,20 @@ class Store:
 
     def learning_epoch(self) -> str | None:
         return self._epoch
+
+    def learning_model(self) -> str | None:
+        """The evidence model pinned for the current learning run."""
+        return self.get_meta("learning_model")
+
+    def model_drift(self) -> str | None:
+        """Return the pinned model when the live evidence model differs from the
+        one this learning run started on (its evidence would restart from zero),
+        else None. Read-only: never mutates state, so it is safe to poll."""
+        pinned = self.learning_model()
+        current = self.execution_model or "unknown"
+        if pinned and pinned != current:
+            return pinned
+        return None
 
     def learning_sample(self) -> dict:
         """Size of the post-epoch sample every learning decision rests on, so
@@ -535,6 +564,12 @@ class Store:
                 " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (at,),
             )
+            # A new run legitimately starts under whatever model is live now.
+            self.conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('learning_model', ?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (self.execution_model or "unknown",),
+            )
             self.conn.commit()
             self._epoch = at
         log.warning("learning epoch reset to %s (%d audit trades kept, %d open positions marked pre-epoch)",
@@ -543,7 +578,7 @@ class Store:
                 "positions_preserved": positions, "positions_marked_pre_epoch": positions}
 
     def record_trade(self, fill, regime: str | None = None, verified: bool = True,
-                     delete_position: str | None = None) -> None:
+                     delete_position: str | None = None, timeframe: str | None = None) -> None:
         """Archive a closed trade. `verified` is forced False unless the fill is
         complete (positive qty and entry/exit) and carries real strategy
         provenance, so learning can never be poisoned by a partial record.
@@ -570,9 +605,9 @@ class Store:
                     return
             self.conn.execute(
                 "INSERT INTO trades (strategy, symbol, side, qty, entry_price, exit_price, pnl, reason,"
-                " opened_at, closed_at, regime, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl,"
+                " opened_at, closed_at, regime, timeframe, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl,"
                 " notional, mfe, mae, return_pct, verified, client_id, kind, execution_model, learning_eligible, funding_source, timestamp_source)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     fill.strategy,
                     fill.symbol,
@@ -585,6 +620,7 @@ class Store:
                     fill.opened_at,
                     fill.closed_at,
                     regime,
+                    timeframe or getattr(fill, "timeframe", None),
                     getattr(fill, "entry_fee", 0.0),
                     getattr(fill, "exit_fee", 0.0),
                     getattr(fill, "slippage_cost", 0.0),
@@ -895,6 +931,60 @@ class Store:
             out[(r["strategy"], regime)] = {
                 "strategy": r["strategy"],
                 "regime": regime,
+                "trades": trades,
+                "wins": wins,
+                "win_rate": (wins / trades) if trades else 0.0,
+                "gross_pnl": gross_pnl,
+                "expectancy": (gross_pnl / trades) if trades else 0.0,
+                "profit_factor": (abs(gross_win) / abs(gross_loss)) if gross_loss < 0 else float("inf"),
+                "active_days": r["active_days"] or 0,
+                "consecutive_days": self._consecutive_days(r["calendar_days"]),
+                "span_days": r["span_days"] or 0.0,
+                "avg_mfe": r["avg_mfe"] or 0.0,
+                "avg_mae": r["avg_mae"] or 0.0,
+                "avg_return_pct": r["avg_return_pct"] or 0.0,
+                "avg_capture": r["avg_capture"] or 0.0,
+            }
+        return out
+
+    def timeframe_stats(self) -> dict[tuple[str, str], dict]:
+        """Per-(strategy, timeframe) aggregates so learning can tell whether a
+        strategy's edge actually lives on the bar size it fired on. Only trades
+        stamped with a timeframe contribute."""
+        where, params = self._learning_clause(
+            "timeframe IS NOT NULL AND (kind != 'EXPLORATION' OR strategy = 'RandomScout')")
+        with self._lock:
+            rows = self.conn.execute(
+                f"""
+                SELECT strategy, timeframe,
+                       COUNT(*) AS trades,
+                       SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
+                       SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END) AS gross_win,
+                       SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END) AS gross_loss,
+                       SUM(pnl) AS gross_pnl,
+                       COUNT(DISTINCT date(closed_at)) AS active_days,
+                       GROUP_CONCAT(DISTINCT date(closed_at)) AS calendar_days,
+                       COALESCE((julianday(MAX(closed_at)) - julianday(MIN(closed_at))), 0.0) AS span_days,
+                       COALESCE(AVG(mfe), 0.0) AS avg_mfe,
+                       COALESCE(AVG(mae), 0.0) AS avg_mae,
+                       COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
+                       COALESCE(SUM(CASE WHEN mfe > 0 THEN pnl ELSE 0 END)
+                                / NULLIF(SUM(CASE WHEN mfe > 0 THEN mfe ELSE 0 END), 0), 0.0) AS avg_capture
+                FROM trades WHERE {where}
+                GROUP BY strategy, timeframe
+                """, params
+            ).fetchall()
+        out: dict[tuple[str, str], dict] = {}
+        for r in rows:
+            timeframe = r["timeframe"] or "unknown"
+            trades = r["trades"] or 0
+            wins = r["wins"] or 0
+            gross_win = r["gross_win"] or 0.0
+            gross_loss = r["gross_loss"] or 0.0
+            gross_pnl = r["gross_pnl"] or 0.0
+            out[(r["strategy"], timeframe)] = {
+                "strategy": r["strategy"],
+                "timeframe": timeframe,
                 "trades": trades,
                 "wins": wins,
                 "win_rate": (wins / trades) if trades else 0.0,

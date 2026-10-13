@@ -135,8 +135,11 @@ class Dashboard:
             "min_sample_size": self.engine.s.min_sample_size,
             "promotion_days": self.engine.s.promotion_days,
             "regime": self.engine._regime,
+            "timeframes": list(self.engine.s.timeframes),
             "bench_strategies": list(self.engine.s.bench_strategies),
             "regime_stats": {f"{k[0]}||{k[1]}": v for k, v in self.engine._regime_stats.items()},
+            "timeframe_stats": {f"{k[0]}||{k[1]}": v for k, v in self.engine._timeframe_stats.items()},
+            "timeframe_weights": {f"{k[0]}||{k[1]}": v for k, v in self.engine._tf_weights.items()},
             "strategies": strategies,
         }
 
@@ -750,6 +753,14 @@ td.num{font-variant-numeric:tabular-nums}
         <tbody id="lnRegimeBody"></tbody>
       </table></div>
     </div>
+    <div class="section">
+      <div class="section-head">Per-timeframe evidence — the bar size each strategy fired on <span class="count" id="lnTfCount"></span></div>
+      <div class="controls"><span class="logpath" id="lnTfNote"></span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Strategy</th><th>Timeframe</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Capture</th><th>Risk</th></tr></thead>
+        <tbody id="lnTfBody"></tbody>
+      </table></div>
+    </div>
   </section>
 
   <section id="view-decisions" class="view">
@@ -860,7 +871,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Per-strategy (whole window) <span class="count" id="btCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">OOS Exp</th><th class="num">OOS PF</th><th class="num">Avg Capture</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th>Exit mix</th><th class="num">W/L</th><th class="num">Gross</th><th class="num">Net (maker)</th><th class="num">Net (taker)</th></tr></thead>
+        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">OOS Exp</th><th class="num">OOS PF</th><th class="num">Avg Capture</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th>TF mix</th><th>Exit mix</th><th class="num">W/L</th><th class="num">Gross</th><th class="num">Net (maker)</th><th class="num">Net (taker)</th></tr></thead>
         <tbody id="btBody"></tbody>
       </table></div>
     </div>
@@ -1266,7 +1277,15 @@ function renderHealth(h, fn, d){
       h.broker_last_error?'neg':'pos'],
     ['Isolated journal', String((h.isolated_positions||[]).length),
       (h.isolated_positions||[]).map(p=>p.symbol+' '+p.venue+'/'+(p.execution_model||'unknown')).join(' | ')||'no foreign model positions', (h.isolated_positions||[]).length?'warn':'pos'],
-    ['Learning evidence', h.evidence_model||'unknown', 'only this execution model contributes to learning and paper PnL', ''],
+    ['Learning evidence', h.evidence_model||'unknown',
+      h.model_drift
+        ? ('CHANGED since the run started ('+esc(h.learning_model||'?')+') — learning restarted from zero. Restore FILL_MODE or reset learning.')
+        : 'only this execution model contributes to learning and paper PnL',
+      h.model_drift?'neg':''],
+    ['Learning model (pinned)', h.learning_model||'unknown',
+      'the execution model this learning run accumulates under; changing FILL_MODE resets it', ''],
+    ['Exploration rate', Math.round((h.explore_epsilon||0)*100)+'%',
+      'of unproven strategies\' entries are coin-flips excluded from their own sample', ''],
     ['Learning epoch', h.learning_epoch?dt(h.learning_epoch):'none',
       (h.learning_epoch?'trades before this are audit only':'all history feeds learning')+
       ' · '+(sample.trades||0)+' trade(s)/'+(sample.days||0)+' day(s) in sample', ''],
@@ -1603,6 +1622,25 @@ async function loadLearning(){
       `<td class="num ${cls(v.avg_capture)}">${((v.avg_capture||0)*100).toFixed(1)}%</td></tr>`;
   }).join('');
   document.getElementById('lnRegimeBody').innerHTML=rrows||'<tr><td colspan="9" class="empty">No regime-specific evidence yet</td></tr>';
+  const ts=d.timeframe_stats||{};
+  const tfw=d.timeframe_weights||{};
+  const tkeys=Object.keys(ts).sort();
+  const trows=tkeys.map(k=>{
+    const [name,tf]=k.split('||');
+    const v=ts[k];
+    const mult=tfw[k];
+    const throttled=mult!=null && mult<1;
+    return `<tr><td>${strategyName(name)}</td><td><span class="badge learning">${esc(tf)}</span></td>`+
+      `<td class="num">${v.trades||0}</td><td class="num">${v.consecutive_days||0}</td><td class="num">${v.wins||0}</td>`+
+      `<td class="num">${((v.win_rate||0)*100).toFixed(1)}%</td>`+
+      `<td class="num ${cls(v.expectancy)}">${pnl(v.expectancy)}</td>`+
+      `<td class="num ${v.profit_factor>1?'pos':(v.profit_factor<1?'neg':'')}">${v.profit_factor==null?'∞':Number(v.profit_factor).toFixed(2)}</td>`+
+      `<td class="num ${cls(v.avg_capture)}">${((v.avg_capture||0)*100).toFixed(1)}%</td>`+
+      `<td>${throttled?'<span class="badge probation" title="throttled: this bar size is losing on its own sample">×'+mult+'</span>':'full'}</td></tr>`;
+  }).join('');
+  document.getElementById('lnTfBody').innerHTML=trows||'<tr><td colspan="10" class="empty">No timeframe-stamped evidence yet</td></tr>';
+  document.getElementById('lnTfCount').textContent=tkeys.length+' buckets';
+  document.getElementById('lnTfNote').textContent='Active bar sizes: '+((d.timeframes||[]).join(', ')||'—')+'. A losing bar size is throttled toward exploration weight; the strategy-level gate still promotes or demotes.';
 }
 
 async function loadDecisions(){
@@ -1812,6 +1850,7 @@ function btRow(s,takerNet){
   const oosPf=s.oos_profit_factor==null?'—':Number(s.oos_profit_factor).toFixed(2);
   const r=s.reasons||{};
   const mix=`stop ${r.stop||0} · trail ${r.trail||0} · target ${r.target||0} · time ${r.time||0}`;
+  const tfm=s.timeframes?Object.entries(s.timeframes).filter(([,v])=>v.trades>0).map(([tf,v])=>esc(tf)+' '+v.trades).join(' · '):'';
   const wl=s.win_loss_ratio==null?'—':Number(s.win_loss_ratio).toFixed(2);
   return `<tr><td>${esc(s.name)}</td><td class="num">${fmtInt(s.trades)}</td>`+
     `<td class="num">${(s.win_rate*100).toFixed(1)}%</td>`+
@@ -1821,6 +1860,7 @@ function btRow(s,takerNet){
     `<td class="num ${s.oos_profit_factor==null?'':(s.oos_profit_factor>1?'pos':(s.oos_profit_factor<1?'neg':''))}">${oosPf}</td>`+
     `<td class="num ${cls(s.avg_capture)}">${(s.avg_capture*100).toFixed(1)}%</td>`+
     `<td class="num pos">${fmt(s.avg_mfe)}</td><td class="num neg">${fmt(s.avg_mae)}</td>`+
+    `<td class="reason">${tfm||'—'}</td>`+
     `<td class="reason">${mix}</td>`+
     `<td class="num ${(s.win_loss_ratio||0)>=1?'pos':'neg'}">${wl}</td>`+
     `<td class="num ${cls(s.gross_pnl)}">${fmt(s.gross_pnl)}</td>`+
@@ -1841,7 +1881,7 @@ function renderBacktest(d){
   if(!bt){
     document.getElementById('btMeta').textContent='No backtest run yet — click "Run Backtest" to replay recent history.';
     document.getElementById('btCards').innerHTML='';
-    document.getElementById('btBody').innerHTML='<tr><td colspan="15" class="empty">No backtest yet</td></tr>';
+    document.getElementById('btBody').innerHTML='<tr><td colspan="16" class="empty">No backtest yet</td></tr>';
     document.getElementById('btCount').textContent='';
     document.getElementById('btRegimeBody').innerHTML='<tr><td colspan="5" class="empty">No backtest yet</td></tr>';
     document.getElementById('btRegimeNote').textContent='';
@@ -1863,7 +1903,7 @@ function renderBacktest(d){
      cc.maker_net==null?'realistic fills':'maker $'+fmt(cc.maker_net)+' is optimistic', cls(cc.taker_net)],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
   document.getElementById('btCards').innerHTML=cards;
-  document.getElementById('btBody').innerHTML=order.map(([name,s])=>btRow({name,...s}, taker[name]?taker[name].net_pnl:null)).join('')||'<tr><td colspan="15" class="empty">No trades</td></tr>';
+  document.getElementById('btBody').innerHTML=order.map(([name,s])=>btRow({name,...s}, taker[name]?taker[name].net_pnl:null)).join('')||'<tr><td colspan="16" class="empty">No trades</td></tr>';
   document.getElementById('btCount').textContent=Object.keys(strats).length+' strategies';
   const regs=bt.regimes||{};
   const regRows=[];

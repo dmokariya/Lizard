@@ -119,8 +119,15 @@ class Settings:
     min_turnover_usd: float = 1_000_000.0
     contract_types: tuple[str, ...] = ("perpetual_futures",)
 
-    # Timeframes / bars.
-    timeframes: tuple[str, ...] = ("15m", "1h")
+    # Timeframes / bars. A strategy runs its generator on every timeframe here
+    # and the engine takes the first signal that clears the cost gate, so a
+    # too-tight short-timeframe signal falls through to the next one.
+    timeframes: tuple[str, ...] = ("5m", "15m", "30m", "1h", "2h")
+    # Regime detection and contextual features used to be positional
+    # (`timeframes[0]` / `timeframes[-1]`). Pin them by name so adding 5m (whose
+    # 300 bars span only ~25h) cannot silently starve the trend-MA window.
+    regime_timeframe: str = "1h"
+    context_timeframe: str = "1h"
     bar_limit: int = 300
     # Signal candles are re-fetched every pass today; they barely change at
     # 15m/1h, so cache them per (resolution, symbol). 0 = auto (a quarter of the
@@ -145,8 +152,9 @@ class Settings:
     # samples the market before committing to its own signal. Exploration is
     # tagged EXPLORATION, sized at `explore_weight`, isolated from the owning
     # strategy's performance, and disabled on live capital unless explicitly
-    # enabled.
-    explore_epsilon: float = 0.2
+    # enabled. Kept small: every exploration trade is excluded from the
+    # strategy's own sample, so a high epsilon directly slows promotion.
+    explore_epsilon: float = 0.05
     exploration_live_enabled: bool = False
     # Null-prior bench: strategies whose backtest expectancy is reliably worse
     # than random coin-flip entries with the same exits/sizing/regime gates
@@ -243,6 +251,11 @@ class Settings:
     backtest_days: int = 30
     backtest_notional: float = 1000.0
     backtest_resolution: str = "15m"  # override to "4h"/"1d" for longer-horizon replays
+    # Optional multi-timeframe replay that mirrors the live decision path (each
+    # symbol evaluated on every bar size, first signal past the cost gate wins).
+    # Empty = single-resolution replay at `backtest_resolution`. Set to
+    # `timeframes` to validate exactly what live trades.
+    backtest_timeframes: tuple[str, ...] = ()
     # Multi-fold walk-forward over the same real history: the window is split
     # into contiguous time segments scored independently (consistency across
     # periods), each compared against a random-entry null baseline.
@@ -320,6 +333,7 @@ def load_settings() -> Settings:
         universe_size=_env_int("LIZARD_UNIVERSE_SIZE", 50),
         min_turnover_usd=_env_float("LIZARD_MIN_TURNOVER_USD", 1_000_000.0),
         exploration_live_enabled=_env_bool("LIZARD_EXPLORATION_LIVE", False),
+        explore_epsilon=_env_float("LIZARD_EXPLORE_EPSILON", base_default("explore_epsilon")),
         # Risk / book sizing, exits and the daily PnL boundary are documented
         # knobs, so they are overridable from the environment too.
         risk_pct=_env_float("LIZARD_RISK_PCT", base_default("risk_pct")),

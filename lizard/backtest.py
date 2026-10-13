@@ -129,49 +129,80 @@ def _stats(rows: list[dict]) -> dict:
     }
 
 
-def _walk_strategy(name: str, cls, sym: str, bars: list[dict], settings: Settings, specs: dict,
+def _walk_strategy(name: str, cls, sym: str, bars_by_tf: dict, settings: Settings, specs: dict,
                    regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker,
                    spread_bps_by_sym: dict[str, float] | None = None,
-                   signal_fn=None, funding_series=None) -> None:
-    if not bars:
+                   signal_fn=None, timeframes: tuple[str, ...] | None = None,
+                   per_timeframe: dict | None = None) -> None:
+    """Replay one strategy for one symbol, mirroring the live `_evaluate` loop.
+
+    The clock is the shortest timeframe; at each closed bar the timeframes are
+    tried in order and the first signal that clears the cost gate fires, exactly
+    as the live engine picks between bar sizes. Exits are scanned on the clock
+    bars (the finest available), and each trade is tagged with its timeframe.
+    """
+    timeframes = tuple(timeframes) if timeframes else (settings.backtest_resolution,)
+    clock_tf = timeframes[0]
+    clock = bars_by_tf.get(clock_tf) or []
+    if not clock:
         return
     cv = (specs.get(sym) or {}).get("contract_value", 1.0) or 1.0
     sym_bps = (spread_bps_by_sym or {}).get(sym)
     bl = settings.bar_limit
+    tf_bars = {tf: (bars_by_tf.get(tf) or []) for tf in timeframes}
+    tf_times = {tf: [float(b.get("time", 0)) for b in tf_bars[tf]] for tf in timeframes}
+    tf_secs = {tf: RES_SECONDS[tf] for tf in timeframes}
     free_after = float("-inf")
-    for i in range(len(bars)):
-        t = float(bars[i].get("time", 0)) + RES_SECONDS[settings.backtest_resolution]
+    for i in range(len(clock)):
+        t = float(clock[i].get("time", 0)) + tf_secs[clock_tf]
         if t <= free_after:
             continue
         reg = regime_at(t)
         if cls.regimes and reg != "neutral" and reg not in cls.regimes:
             continue
-        window = bars[max(0, i + 1 - bl):i + 1]
-        try:
-            if signal_fn is not None:
-                sigs = signal_fn(name, sym, window, settings)
-            else:
-                sigs = cls().generate(sym, window, settings, context=None)
-        except Exception:  # noqa: BLE001
+        fired = None
+        for tf in timeframes:
+            times = tf_times[tf]
+            if not times:
+                continue
+            j = bisect.bisect_right(times, t - tf_secs[tf]) - 1
+            if j < 0:
+                continue
+            window = tf_bars[tf][max(0, j + 1 - bl):j + 1]
+            if not window:
+                continue
+            try:
+                if signal_fn is not None:
+                    sigs = signal_fn(name, sym, window, settings)
+                else:
+                    sigs = cls().generate(sym, window, settings, context=None)
+            except Exception:  # noqa: BLE001
+                continue
+            if not sigs:
+                continue
+            sig = sigs[0]
+            entry = float(sig.entry_price)
+            stop = float(sig.stop_price)
+            if entry <= 0 or stop <= 0 or entry == stop:
+                continue
+            dist = abs(entry - stop)
+            if settings.min_risk_cost_mult > 0 and dist / entry < settings.min_risk_cost_mult * _round_trip(settings, sym_bps):
+                continue
+            fired = (tf, sig)
+            break
+        if fired is None:
             continue
-        if not sigs:
-            continue
-        sig = sigs[0]
+        tf, sig = fired
         entry = float(sig.entry_price)
         stop = float(sig.stop_price)
-        if entry <= 0 or stop <= 0 or entry == stop:
-            continue
-        dist = abs(entry - stop)
-        if settings.min_risk_cost_mult > 0 and dist / entry < settings.min_risk_cost_mult * _round_trip(settings, sym_bps):
-            continue
         qty = int(settings.backtest_notional / (cv * entry))
         if qty < 1:
             continue
         half_spread = _half_spread(entry, settings, sym_bps)
         pos = broker.open(sym, name, sig.side, qty, entry, stop, sig.target_price, cv, sig.reason,
-                          half_spread=half_spread, funding_rate=0.0)
+                          half_spread=half_spread, funding_rate=0.0, timeframe=tf)
         pos.opened_at = datetime.fromtimestamp(t, timezone.utc).isoformat()
-        exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars, t, settings, settings.max_holding_hours)
+        exit_ref, reason, best, worst, exit_t = _scan_exit(pos, clock, t, settings, settings.max_holding_hours)
         free_after = exit_t if exit_t is not None else float("inf")
         if exit_ref is None:
             continue
@@ -183,9 +214,12 @@ def _walk_strategy(name: str, cls, sym: str, bars: list[dict], settings: Setting
         fill.mfe, fill.mae = excursions(pos, best, worst)
         row = {"symbol": sym, "side": pos.side, "pnl": fill.pnl, "gross_pnl": fill.gross_pnl,
                "mfe": fill.mfe, "mae": fill.mae, "return_pct": fill.return_pct,
-               "notional": fill.notional, "reason": reason, "regime": reg, "opened_at": t, "closed_at": exit_t}
+               "notional": fill.notional, "reason": reason, "regime": reg,
+               "timeframe": tf, "opened_at": t, "closed_at": exit_t}
         per_strategy.setdefault(name, []).append(row)
         per_regime.setdefault((name, reg), []).append(row)
+        if per_timeframe is not None:
+            per_timeframe.setdefault((name, tf), []).append(row)
 
 
 def _atr_series(bars: list[dict], period: int) -> list[float]:
@@ -279,16 +313,17 @@ def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: lis
                   funding_rates: list[float], settings: Settings, specs: dict, regime_at,
                   per_strategy: dict, per_regime: dict, broker: PaperBroker,
                   spread_bps_by_sym: dict[str, float] | None = None,
-                  signal_fn=None) -> None:
+                  signal_fn=None, resolution: str | None = None) -> None:
     """Backtest FundingFarmer against historical funding rates (carry)."""
     if not bars or not funding_rates:
         return
+    res = resolution or settings.backtest_resolution
     cv = (specs.get(sym) or {}).get("contract_value", 1.0) or 1.0
     sym_bps = (spread_bps_by_sym or {}).get(sym)
     bl = settings.bar_limit
     free_after = float("-inf")
     for i in range(len(bars)):
-        t = float(bars[i].get("time", 0)) + RES_SECONDS[settings.backtest_resolution]
+        t = float(bars[i].get("time", 0)) + RES_SECONDS[res]
         if t <= free_after:
             continue
         reg = regime_at(t)
@@ -321,7 +356,7 @@ def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: lis
             continue
         half_spread = _half_spread(entry, settings, sym_bps)
         pos = broker.open(sym, name, sig.side, qty, entry, stop, sig.target_price, cv, sig.reason,
-                          half_spread=half_spread, funding_rate=funding_rates[j - 1])
+                          half_spread=half_spread, funding_rate=funding_rates[j - 1], timeframe=res)
         pos.opened_at = datetime.fromtimestamp(t, timezone.utc).isoformat()
         exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars, t, settings, settings.funding_holding_hours)
         free_after = exit_t if exit_t is not None else float("inf")
@@ -335,7 +370,8 @@ def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: lis
         fill.mfe, fill.mae = excursions(pos, best, worst)
         row = {"symbol": sym, "side": pos.side, "pnl": fill.pnl, "gross_pnl": fill.gross_pnl,
                "mfe": fill.mfe, "mae": fill.mae, "return_pct": fill.return_pct,
-               "notional": fill.notional, "reason": reason, "regime": reg, "opened_at": t, "closed_at": exit_t}
+               "notional": fill.notional, "reason": reason, "regime": reg,
+               "timeframe": res, "opened_at": t, "closed_at": exit_t}
         per_strategy.setdefault(name, []).append(row)
         per_regime.setdefault((name, reg), []).append(row)
 
@@ -346,7 +382,9 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
             _regimes: list[str] | None = None, fill_mode: str | None = None,
             spread_bps_by_sym: dict[str, float] | None = None,
             null: bool = False, seed: int | None = None,
-            broker_out: dict | None = None, broker_factory=None):
+            broker_out: dict | None = None, broker_factory=None,
+            bars_by_tf: dict | None = None,
+            timeframes: tuple[str, ...] | None = None):
     """One full candle+funding replay returning raw per-strategy/per-regime rows.
 
     Shared by `run_backtest` and `run_walk_forward`. With `null=True` every
@@ -354,17 +392,30 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
     stop/target geometry and regime gates (`sweep._null_signal`), so the result
     is the random-entry baseline that a real strategy must beat.
 
+    `bars_by_tf` (symbol -> timeframe -> bars) enables the live multi-timeframe
+    decision path: the shortest configured timeframe is the clock and the rest
+    are tried in order, first signal past the cost gate wins. When omitted the
+    single-resolution `bars_by_sym` is wrapped under `backtest_resolution`, so
+    existing callers keep their behaviour.
+
     Thread-safe: the null override is threaded through as a callable and never
     mutates the strategy classes, so a background replay can run beside the live
     engine without changing what the engine calls.
     """
+    timeframes = tuple(timeframes) if timeframes else (settings.backtest_resolution,)
+    if bars_by_tf is None:
+        bars_by_tf = {sym: {settings.backtest_resolution: (bars_by_sym.get(sym) or [])}
+                      for sym in symbols}
+
+    regime_tf = settings.regime_timeframe if settings.regime_timeframe in timeframes else timeframes[0]
+    regime_bars_by_sym = {sym: (bars_by_tf.get(sym) or {}).get(regime_tf) or [] for sym in symbols}
     ref = regime_ref or (symbols[0] if symbols else "BTCUSD")
-    ref_bars = bars_by_sym.get(ref) or []
+    ref_bars = regime_bars_by_sym.get(ref) or bars_by_sym.get(ref) or []
     ref_times = [float(b["time"]) for b in ref_bars]
     if _regimes is not None:
         regimes = _regimes
     else:
-        regimes = _breadth_regimes(symbols, bars_by_sym, settings, ref)
+        regimes = _breadth_regimes(symbols, regime_bars_by_sym, settings, ref)
 
     def regime_at(t: float) -> str:
         j = bisect.bisect_right(ref_times, t) - 1
@@ -372,6 +423,7 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
 
     per_strategy: dict[str, list[dict]] = {}
     per_regime: dict[tuple[str, str], list[dict]] = {}
+    per_timeframe: dict[tuple[str, str], list[dict]] = {}
     # `fill_mode` lets one run produce the optimistic maker and realistic taker
     # books so the UI can show both; strategies ignore it, only fills/costs differ.
     broker_settings = dataclasses.replace(settings, fill_mode=fill_mode) if fill_mode else settings
@@ -392,20 +444,23 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
     for name in _BACKTEST_STRATEGIES:
         cls = STRATEGIES[name]
         for sym in symbols:
-            _walk_strategy(name, cls, sym, bars_by_sym.get(sym) or [], settings, specs,
+            _walk_strategy(name, cls, sym, bars_by_tf.get(sym) or {}, settings, specs,
                            regime_at, per_strategy, per_regime, broker, spread_bps_by_sym,
-                           signal_fn=signal_fn)
-    cross_fn(symbols, bars_by_sym, settings, specs, regime_at, per_strategy,
+                           signal_fn=signal_fn, timeframes=timeframes, per_timeframe=per_timeframe)
+    ctx_tf = settings.context_timeframe if settings.context_timeframe in timeframes else timeframes[-1]
+    cross_bars = {sym: (bars_by_tf.get(sym) or {}).get(ctx_tf) or [] for sym in symbols}
+    cross_fn(symbols, cross_bars, settings, specs, regime_at, per_strategy,
              per_regime, broker, spread_bps_by_sym)
     if funding_by_sym:
         cls = STRATEGIES["FundingFarmer"]
+        clock_tf = timeframes[0]
         for sym in symbols:
             series = funding_by_sym.get(sym) or []
-            _walk_funding("FundingFarmer", cls, sym, bars_by_sym.get(sym) or [],
+            _walk_funding("FundingFarmer", cls, sym, (bars_by_tf.get(sym) or {}).get(clock_tf) or [],
                           [x[0] for x in series], [x[1] for x in series],
                           settings, specs, regime_at, per_strategy, per_regime, broker,
-                          spread_bps_by_sym, signal_fn=signal_fn)
-    return per_strategy, per_regime, ref_times, regimes
+                          spread_bps_by_sym, signal_fn=signal_fn, resolution=clock_tf)
+    return per_strategy, per_regime, per_timeframe, ref_times, regimes
 
 
 def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
@@ -415,21 +470,28 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
                   fill_mode: str | None = None,
                   spread_bps_by_sym: dict[str, float] | None = None,
                   broker_out: dict | None = None, broker_factory=None,
-                  null: bool = False, seed: int | None = None) -> dict:
+                  null: bool = False, seed: int | None = None,
+                  timeframes: tuple[str, ...] | None = None,
+                  bars_by_tf: dict | None = None) -> dict:
     """Walk-forward replay of the candle + funding strategies over historical bars.
 
     Reuses the same signal, exit (`scan_bars`) and cost (`PaperBroker`) logic as
-    the live engine so the results are comparable, and returns per-strategy and
-    per-regime statistics.
+    the live engine so the results are comparable, and returns per-strategy,
+    per-regime and per-timeframe statistics. Pass `bars_by_tf` (symbol ->
+    timeframe -> bars) with `timeframes` to replay the live multi-timeframe
+    selection; otherwise the single-resolution `bars_by_sym` is used.
     """
+    tf_order = tuple(timeframes) if timeframes else (settings.backtest_resolution,)
     ref = regime_ref or (symbols[0] if symbols else "BTCUSD")
-    per_strategy, per_regime, _ref_times, _regimes_out = _replay(
+    per_strategy, per_regime, per_timeframe, _ref_times, _regimes_out = _replay(
         settings, symbols, bars_by_sym, specs, regime_ref, funding_by_sym, _regimes,
         fill_mode, spread_bps_by_sym, broker_out=broker_out, broker_factory=broker_factory,
-        null=null, seed=seed)
+        null=null, seed=seed, bars_by_tf=bars_by_tf, timeframes=tf_order)
 
     all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer")
     strategy_out = {n: _stats(per_strategy.get(n, [])) for n in all_names}
+    for n in all_names:
+        strategy_out[n]["timeframes"] = {tf: _stats(per_timeframe.get((n, tf), [])) for tf in tf_order}
     # Walk-forward split per strategy: the earlier half (in-sample) discovers
     # the effect, the later half (out-of-sample) evaluates it without changing
     # any parameter. A positive in-sample number alone is never evidence.
@@ -457,6 +519,7 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
         "scope": "independent fixed-notional strategy replay; not a shared portfolio",
         "at": datetime.now(timezone.utc).isoformat(),
         "resolution": settings.backtest_resolution,
+        "timeframes": list(tf_order),
         "days": settings.backtest_days,
         "symbols": len(symbols),
         "regime_ref": ref,
@@ -470,7 +533,9 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
                      funding_by_sym: dict[str, list[tuple[float, float]]] | None = None,
                      folds: int = 3, fill_mode: str = "taker",
                      spread_bps_by_sym: dict[str, float] | None = None,
-                     null_seeds: int = 1, _regimes: list[str] | None = None) -> dict:
+                     null_seeds: int = 1, _regimes: list[str] | None = None,
+                     timeframes: tuple[str, ...] | None = None,
+                     bars_by_tf: dict | None = None) -> dict:
     """Real-data multi-fold walk-forward over the fetched history.
 
     The window is split into `folds` contiguous time segments. Every trade is
@@ -482,14 +547,16 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
     strategy is only interesting if it beats its random-entry baseline.
     """
     folds = max(2, int(folds))
-    per_strategy, _per_regime, _times, _regimes_out = _replay(
+    tf_order = tuple(timeframes) if timeframes else (settings.backtest_resolution,)
+    per_strategy, _per_regime, per_timeframe, _times, _regimes_out = _replay(
         settings, symbols, bars_by_sym, specs, regime_ref, funding_by_sym, _regimes,
-        fill_mode, spread_bps_by_sym)
+        fill_mode, spread_bps_by_sym, bars_by_tf=bars_by_tf, timeframes=tf_order)
     null_runs: list[dict] = []
     for i in range(max(0, int(null_seeds))):
-        null_per, _pr, _t, _r = _replay(
+        null_per, _pr, _pt, _t, _r = _replay(
             settings, symbols, bars_by_sym, specs, regime_ref, funding_by_sym, _regimes,
-            fill_mode, spread_bps_by_sym, null=True, seed=1000 + i)
+            fill_mode, spread_bps_by_sym, null=True, seed=1000 + i,
+            bars_by_tf=bars_by_tf, timeframes=tf_order)
         null_runs.append(null_per)
 
     all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer")
@@ -535,6 +602,10 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
         null_exps = [_stats(run.get(name, []))["expectancy"] for run in null_runs]
         null_mean = (sum(null_exps) / len(null_exps)) if null_exps else None
         null_best = max(null_exps) if null_exps else None
+        tf_out: dict[str, dict] = {}
+        for tf in tf_order:
+            st_tf = _stats(per_timeframe.get((name, tf), []))
+            tf_out[tf] = {"trades": st_tf["trades"], "expectancy": round(st_tf["expectancy"], 4)}
         out[name] = {
             "trades": agg["trades"],
             "purged_trades": purged,
@@ -550,6 +621,7 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
             "null_expectancy": None if null_mean is None else round(null_mean, 4),
             "null_best": None if null_best is None else round(null_best, 4),
             "beats_null": None if null_best is None else bool(agg["expectancy"] > null_best),
+            "timeframes": tf_out,
         }
 
     return {
@@ -558,6 +630,7 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
         "at": datetime.now(timezone.utc).isoformat(),
         "folds": folds,
         "resolution": settings.backtest_resolution,
+        "timeframes": list(tf_order),
         "days": settings.backtest_days,
         "symbols": len(symbols),
         "fill_mode": fill_mode,

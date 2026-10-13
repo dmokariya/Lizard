@@ -87,6 +87,28 @@ def plan(strategy_names: list[str], regime_stats: dict[tuple[str, str], dict],
     return out
 
 
+def timeframe_multipliers(tf_stats: dict[tuple[str, str], dict],
+                          settings: Settings) -> dict[tuple[str, str], float]:
+    """Risk multiplier per (strategy, timeframe), derived from its own settled
+    evidence.
+
+    Splitting the *promotion* gate across every timeframe would starve each
+    bucket (``min_sample_size`` trades over ``promotion_days`` days), so the
+    strategy-level gate still governs. This is a lighter overlay: a timeframe
+    that has produced an adequate sample yet is losing, or barely capturing its
+    favourable moves, is throttled to the exploration weight. A timeframe with
+    no (or thin) evidence stays at 1.0, and a weak timeframe never benches the
+    strategy across the others.
+    """
+    out: dict[tuple[str, str], float] = {}
+    for key, st in tf_stats.items():
+        if not has_sample(st, settings):
+            continue
+        if st.get("expectancy", 0.0) <= 0.0 or st.get("avg_capture", 0.0) < 0.30:
+            out[key] = settings.explore_weight
+    return out
+
+
 def tuned_exits(capture: float, trades: int, span_days: float, expectancy: float,
                 profit_factor: float, settings: Settings) -> dict:
     """One adaptation, one sample gate: derive the exit-shape overrides from

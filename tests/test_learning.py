@@ -42,6 +42,13 @@ class TuningGateTests(unittest.TestCase):
         self.assertGreaterEqual(out["atr_stop_mult"], self.s.tune_min_mult)
 
 
+class ExploreEpsilonTests(unittest.TestCase):
+    def test_default_is_small_enough_to_not_starve_learning(self):
+        # Every exploration entry is excluded from the owning strategy's sample,
+        # so a high epsilon directly slows promotion.
+        self.assertLessEqual(Settings().explore_epsilon, 0.05)
+
+
 class PlanTests(unittest.TestCase):
     def setUp(self):
         self.s = Settings(min_sample_size=10, promotion_days=10,

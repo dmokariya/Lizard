@@ -103,5 +103,38 @@ class LearningVerificationTests(unittest.TestCase):
         self.assertEqual(self.store.pnl_breakdown()["all"]["trades"], 1)
 
 
+class EvidenceModelPinTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "m.db")
+
+    def test_pins_current_model_with_no_drift(self):
+        s = Store(self.path, execution_model="taker_sim")
+        self.assertEqual(s.learning_model(), "taker_sim")
+        self.assertIsNone(s.model_drift())
+        s.close()
+
+    def test_detects_a_model_change_as_drift(self):
+        Store(self.path, execution_model="taker_sim").close()
+        s = Store(self.path, execution_model="maker_sim")
+        self.assertEqual(s.learning_model(), "taker_sim")
+        self.assertEqual(s.model_drift(), "taker_sim")
+        s.close()
+
+    def test_reset_repins_the_current_model(self):
+        Store(self.path, execution_model="taker_sim").close()
+        s = Store(self.path, execution_model="maker_sim")
+        s.reset_learning()
+        self.assertEqual(s.learning_model(), "maker_sim")
+        self.assertIsNone(s.model_drift())
+        s.close()
+
+    def test_same_model_after_restart_is_not_drift(self):
+        Store(self.path, execution_model="taker_sim").close()
+        s = Store(self.path, execution_model="taker_sim")
+        self.assertIsNone(s.model_drift())
+        s.close()
+
+
 if __name__ == "__main__":
     unittest.main()
