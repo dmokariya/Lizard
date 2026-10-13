@@ -33,6 +33,8 @@ class Channel:
     description: str
 
 
+CANDLE_RESOLUTIONS = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "1w")
+
 _PUBLIC = (
     Channel("ticker", "Ticker", True, "list", "24h rolling price/OHLC/quote, every 5s."),
     Channel("ob_l1", "Order book L1", True, "list", "Best bid/ask (top of book)."),
@@ -40,12 +42,18 @@ _PUBLIC = (
     Channel("ob_updates", "Order book updates", True, "list", "Snapshot + incremental order book with checksum."),
     Channel("trades", "Public trades", True, "all", "Real-time public trades/fills."),
     Channel("mark_price", "Mark price", True, "list", "Mark price updates (prefix MARK: for options)."),
-    Channel("candlesticks", "Candlesticks", True, "list", "Last OHLC candle per resolution (candlestick_5m, ...)."),
     Channel("spot_price", "Spot price", True, "index", "Underlying spot index price."),
     Channel("spot_30mtwap_price", "Spot 30m TWAP", True, "index", "30-minute TWAP of the underlying index."),
     Channel("funding_rate", "Funding rate", True, "all", "Real-time perpetual funding rates."),
     Channel("product_updates", "Product updates", True, "none", "Market disruption / auction lifecycle events."),
     Channel("system_status", "System status", True, "none", "Platform maintenance and health events."),
+) + tuple(
+    # Delta names the candlestick channel per resolution (`candlestick_<res>`),
+    # not a single `candlesticks` channel, and requires an explicit symbol list.
+    # Registered per resolution so `DEFAULT_PUBLIC` names actually subscribe.
+    Channel(f"candlestick_{r}", f"Candles {r}", True, "list",
+            "Last OHLC candle per bar; subscribe per resolution with symbols.")
+    for r in CANDLE_RESOLUTIONS
 )
 _PRIVATE = (
     Channel("margins", "Margins", False, "none", "Wallet balance / margin updates per asset."),
@@ -57,8 +65,6 @@ _PRIVATE = (
     Channel("mmp_trigger", "MMP trigger", False, "none", "Fires when market-maker protection triggers."),
 )
 CHANNELS: dict[str, Channel] = {c.name: c for c in (*_PUBLIC, *_PRIVATE)}
-
-CANDLE_RESOLUTIONS = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "1w")
 
 DEFAULT_PUBLIC = (
     "ticker", "ob_l1", "trades", "mark_price", "funding_rate",

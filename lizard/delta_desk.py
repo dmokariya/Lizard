@@ -30,7 +30,8 @@ _READ_SECTIONS: tuple[tuple[str, str, dict[str, Any] | None], ...] = (
     ("positions", "positions_margined", None),
     ("orders", "orders", {"states": "open,pending", "page_size": 100}),
     ("fills", "fills", {"page_size": 50}),
-    ("order_history", "order_history", {"page_size": 100}),
+    # Order history and fills are capped at page_size 50 by Delta (Jan 2026).
+    ("order_history", "order_history", {"page_size": 50}),
     ("wallet_transactions", "wallet_transactions", {"page_size": 100}),
     ("trading_preferences", "trading_preferences", None),
     ("subaccounts", "subaccounts", None),

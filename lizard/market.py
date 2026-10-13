@@ -89,7 +89,8 @@ class Market:
             return self._universe
 
         tickers = self._raw_tickers(force=True)
-        products = self.client.call_endpoint("products", query={"page_size": 1000}) or []
+        # Cursor-paginate so a server-side page cap cannot truncate the universe.
+        products = self.client.products_all(page_size=100)
         if not isinstance(products, list):
             raise ValueError("invalid products registry")
         self._products = {p["symbol"]: p for p in products if p.get("symbol")}

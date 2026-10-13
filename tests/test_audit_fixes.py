@@ -12,7 +12,7 @@ from lizard.engine import Engine
 from lizard.execution import MODEL_VERSION
 from lizard import indicators as ind
 from lizard.exits import scan_bars
-from lizard.feed import DeltaFeed
+from lizard.feed import CHANNELS, DEFAULT_PRIVATE, DEFAULT_PUBLIC, DeltaFeed
 from lizard.paper import Fill, Position
 from lizard.regime import detect, detect_series
 from lizard.risk import drawdown_pause
@@ -319,6 +319,34 @@ class FeedSubscriptionTests(unittest.TestCase):
         self.assertEqual(channels["trades"].get("symbols"), ["BTCUSD", "ETHUSD"])
         self.assertEqual(channels["funding_rate"].get("symbols"), ["BTCUSD", "ETHUSD"])
         self.assertNotIn("symbols", channels["system_status"])
+
+    def test_default_channels_are_all_registered(self):
+        # A name in DEFAULT_PUBLIC/PRIVATE that is absent from CHANNELS is
+        # silently dropped by the subscriber (this hid the candlestick feed).
+        for name in (*DEFAULT_PUBLIC, *DEFAULT_PRIVATE):
+            self.assertIn(name, CHANNELS, f"{name} is not a registered channel")
+
+    def test_candlestick_channels_are_per_resolution(self):
+        # Delta names the channel `candlestick_<resolution>`, not `candlesticks`.
+        self.assertNotIn("candlesticks", CHANNELS)
+        self.assertIn("candlestick_5m", CHANNELS)
+        self.assertIn("candlestick_15m", CHANNELS)
+        self.assertEqual(CHANNELS["candlestick_5m"].symbols, "list")
+
+    def test_candlestick_subscription_includes_symbols(self):
+        tmp = tempfile.mkdtemp()
+        feed = DeltaFeed(None, settings_for(tmp))
+        feed.set_symbols(["BTCUSD"])
+        sent: list = []
+
+        class WS:
+            def send(self, message):
+                sent.append(json.loads(message))
+
+        feed._subscribe_public(WS())
+        channels = {c["name"]: c for c in sent[0]["payload"]["channels"]}
+        self.assertEqual(channels["candlestick_5m"].get("symbols"), ["BTCUSD"])
+        self.assertEqual(channels["candlestick_15m"].get("symbols"), ["BTCUSD"])
 
 
 class EvidenceRetentionConfigTests(unittest.TestCase):

@@ -412,6 +412,31 @@ class DeltaClient:
     def products(self, **params: Any) -> list[dict]:
         return self.unwrap(self._request("GET", "/v2/products", params=params)) or []
 
+    def products_all(self, page_size: int = 100, **params: Any) -> list[dict]:
+        """Every product, following the `meta.after` cursor.
+
+        A single large `page_size` can be silently capped by Delta, which would
+        truncate the universe, so page through instead. Stops on an empty page,
+        a missing cursor, or a cursor that fails to advance (loop guard)."""
+        out: list[dict] = []
+        after: str | None = None
+        while True:
+            query = {"page_size": page_size, **params}
+            if after:
+                query["after"] = after
+            payload = self._request("GET", "/v2/products", params=query)
+            if not isinstance(payload, dict):
+                break
+            result = payload.get("result")
+            if not isinstance(result, list) or not result:
+                break
+            out.extend(result)
+            next_after = (payload.get("meta") or {}).get("after")
+            if not next_after or next_after == after:
+                break
+            after = next_after
+        return out
+
     def product(self, symbol: str) -> dict:
         return self.call_endpoint("product", path_params={"symbol": symbol}) or {}
 
