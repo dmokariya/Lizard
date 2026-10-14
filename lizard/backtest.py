@@ -590,8 +590,8 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
 
     Reuses the same signal, exit (`scan_bars`) and cost (`PaperBroker`) logic as
     the live engine so the results are comparable, and returns per-strategy,
-    per-regime and per-timeframe statistics. Pass `bars_by_tf` (symbol ->
-    timeframe -> bars) with `timeframes` to replay the live multi-timeframe
+    per-regime and per-timeframe statistics. Pass `bars_by_tf` (timeframe ->
+    symbol -> bars) with `timeframes` to replay the live multi-timeframe
     selection; otherwise the single-resolution `bars_by_sym` is used.
     """
     tf_order = tuple(timeframes) if timeframes else (settings.backtest_resolution,)

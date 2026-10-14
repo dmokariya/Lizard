@@ -44,6 +44,14 @@ class HistoryCacheTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             H.load(EmptyMarket(), ["BTCUSD", "ETHUSD"], ("15m",), 30, cache_dir=tmp)
 
+    def test_stale_cache_is_refetched(self):
+        tmp = tempfile.mkdtemp()
+        m = FakeMarket()
+        H.load(m, ["BTCUSD"], ("15m",), 30, cache_dir=tmp, ttl_hours=0.0)
+        self.assertEqual(m.calls, 1)
+        H.load(m, ["BTCUSD"], ("15m",), 30, cache_dir=tmp, ttl_hours=0.0)
+        self.assertEqual(m.calls, 2)                 # TTL expired -> refetched
+
 
 class LabEvaluateTests(unittest.TestCase):
     def setUp(self):

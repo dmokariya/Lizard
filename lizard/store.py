@@ -387,9 +387,17 @@ class Store:
         # under the per-pass write load.
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
+        # Bound the WAL file: without a size limit a checkpoint advances the
+        # write position but never shrinks the -wal file, so it grows to the
+        # high-water mark and stays there.
+        self.conn.execute("PRAGMA journal_size_limit=33554432")
         self.conn.executescript(_SCHEMA)
         self._migrate()
         self.conn.commit()
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.OperationalError:
+            pass
         row = self.conn.execute("SELECT value FROM meta WHERE key='learning_epoch'").fetchone()
         self._epoch: str | None = (row["value"] if row else None)
         self._fix_funding_scale()
@@ -538,10 +546,10 @@ class Store:
             return pinned
         return None
 
-    def learning_sample(self) -> dict:
+    def learning_sample(self, execution_model: str | None = None) -> dict:
         """Size of the post-epoch sample every learning decision rests on, so
         the dashboard can show whether a strategy has any evidence at all."""
-        where, params = self._learning_clause()
+        where, params = self._learning_clause(execution_model=execution_model)
         try:
             with self._lock:
                 row = self.conn.execute(
@@ -557,8 +565,13 @@ class Store:
             return {"trades": 0, "days": 0, "strategies": 0, "epoch": self._epoch,
                     "error": str(exc)}
 
-    def _learning_clause(self, extra: str | None = None) -> tuple[str, list]:
+    def _learning_clause(self, extra: str | None = None,
+                         execution_model: str | None = None) -> tuple[str, list]:
         """WHERE fragment for learning/performance aggregates.
+
+        `execution_model` overrides the store's own model, so the go-live gate
+        can read the paper evidence that justified arming live capital even once
+        the live run is accumulating rows under a different model.
 
         A trade counts towards the current learning run only when it is verified,
         marked learning-eligible, both timestamps parse as real dates with
@@ -574,9 +587,10 @@ class Store:
         clauses = ["verified = 1", "learning_eligible = 1",
                    "(kind != 'EXPLORATION' OR strategy = 'RandomScout')"]
         params: list = []
-        if self.execution_model:
+        model = execution_model if execution_model is not None else self.execution_model
+        if model:
             clauses.append("execution_model = ?")
-            params.append(self.execution_model)
+            params.append(model)
         if extra:
             clauses.append(extra)
         clauses.append("julianday(opened_at) IS NOT NULL")
@@ -790,11 +804,14 @@ class Store:
                 (client_id, at, state, detail),
             )
             if limit > 0:
-                self.conn.execute(
-                    "DELETE FROM order_events WHERE id NOT IN"
-                    " (SELECT id FROM order_events ORDER BY id DESC LIMIT ?)",
+                # Delete by id range using the primary-key index (O(limit)) rather
+                # than a NOT IN scan of the whole table on every insert.
+                row = self.conn.execute(
+                    "SELECT id FROM order_events ORDER BY id DESC LIMIT 1 OFFSET ?",
                     (limit,),
-                )
+                ).fetchone()
+                if row:
+                    self.conn.execute("DELETE FROM order_events WHERE id <= ?", (row["id"],))
             self.conn.commit()
 
     def order_events(self, client_id: str | None = None, limit: int = 200) -> list[dict]:
@@ -922,9 +939,10 @@ class Store:
             previous = day
         return longest
 
-    def strategy_stats(self) -> dict[str, dict]:
+    def strategy_stats(self, execution_model: str | None = None) -> dict[str, dict]:
         where, params = self._learning_clause(
-            "(kind != 'EXPLORATION' OR strategy = 'RandomScout')")
+            "(kind != 'EXPLORATION' OR strategy = 'RandomScout')",
+            execution_model=execution_model)
         with self._lock:
             rows = self.conn.execute(
                 f"""
@@ -990,10 +1008,11 @@ class Store:
             }
         return out
 
-    def regime_stats(self) -> dict[tuple[str, str], dict]:
+    def regime_stats(self, execution_model: str | None = None) -> dict[tuple[str, str], dict]:
         """Per-(strategy, regime) aggregates for regime-strategy learning."""
         where, params = self._learning_clause(
-            "regime IS NOT NULL AND (kind != 'EXPLORATION' OR strategy = 'RandomScout')")
+            "regime IS NOT NULL AND (kind != 'EXPLORATION' OR strategy = 'RandomScout')",
+            execution_model=execution_model)
         with self._lock:
             rows = self.conn.execute(
                 f"""
@@ -1003,6 +1022,9 @@ class Store:
                        SUM(CASE WHEN pnl > 0 THEN pnl ELSE 0 END) AS gross_win,
                        SUM(CASE WHEN pnl < 0 THEN pnl ELSE 0 END) AS gross_loss,
                        SUM(pnl) AS gross_pnl,
+                       COALESCE(SUM(gross_pnl), 0.0) AS gross_before_cost,
+                       COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost,
+                       COALESCE(AVG(notional), 0.0) AS avg_notional,
                        COUNT(DISTINCT date(closed_at)) AS active_days,
                        GROUP_CONCAT(DISTINCT date(closed_at)) AS calendar_days,
                        COALESCE((julianday(MAX(closed_at)) - julianday(MIN(closed_at))), 0.0) AS span_days,
@@ -1030,6 +1052,9 @@ class Store:
                 "wins": wins,
                 "win_rate": (wins / trades) if trades else 0.0,
                 "gross_pnl": gross_pnl,
+                "gross_before_cost": r["gross_before_cost"] or 0.0,
+                "total_cost": r["total_cost"] or 0.0,
+                "avg_notional": r["avg_notional"] or 0.0,
                 "expectancy": (gross_pnl / trades) if trades else 0.0,
                 "profit_factor": (abs(gross_win) / abs(gross_loss)) if gross_loss < 0 else float("inf"),
                 "active_days": r["active_days"] or 0,
@@ -1340,16 +1365,42 @@ class Store:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def realized_pnl(self, execution_model: str | None = None) -> float:
+    def realized_pnl(self, execution_model: str | None = None,
+                     since_epoch: bool = False) -> float:
         """Realized cash PnL for one execution model (defaults to the store's
         own model). This is the wallet truth the balance is rebuilt from, so it
-        includes exploration and pre-epoch trades."""
-        where, params = self._realized_clause(execution_model=execution_model)
+        includes exploration and pre-epoch trades. `since_epoch` bounds it to the
+        current learning run, matching the Day-0 card."""
+        where, params = self._realized_clause(execution_model=execution_model,
+                                              since_epoch=since_epoch)
         with self._lock:
             row = self.conn.execute(
                 f"SELECT COALESCE(SUM(pnl), 0.0) AS v FROM trades WHERE {where}", params
             ).fetchone()
         return float(row["v"] or 0.0)
+
+    def realized_cash_summary(self, execution_model: str | None = None,
+                              since_epoch: bool = False) -> dict:
+        """Cash gross/cost/net over the same rows `realized_pnl` sums, so a card
+        value and its breakdown always reconcile (both include exploration)."""
+        where, params = self._realized_clause(execution_model=execution_model,
+                                              since_epoch=since_epoch)
+        with self._lock:
+            r = self.conn.execute(
+                f"""
+                SELECT COUNT(*) AS trades,
+                       COALESCE(SUM(gross_pnl), 0.0) AS gross_pnl,
+                       COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0) AS total_cost,
+                       COALESCE(SUM(pnl), 0.0) AS net_pnl
+                FROM trades WHERE {where}
+                """, params
+            ).fetchone()
+        return {
+            "trades": r["trades"] or 0,
+            "gross_pnl": r["gross_pnl"] or 0.0,
+            "total_cost": r["total_cost"] or 0.0,
+            "net_pnl": r["net_pnl"] or 0.0,
+        }
 
     def wallet_summary(self, starting_equity: float, execution_model: str | None = None) -> dict:
         with self._lock:

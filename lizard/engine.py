@@ -110,6 +110,10 @@ class Engine:
         self._timeframe_stats: dict[tuple[str, str], dict] = {}
         self._tf_weights: dict[tuple[str, str], float] = {}
         self._tuning: dict[object, dict] = {}
+        # When the cost-aware edge gate refuses a strategy, remember when, so it
+        # can re-probe at the exploration weight after a cooldown instead of being
+        # benched forever (the gate's own input can only refresh if it trades).
+        self._edge_bench_at: dict[str, datetime] = {}
         self._live_positions: list[dict] = []
         self._reconcile_status: dict = {"enabled": False, "ok": False, "at": None,
                                         "balance": None, "positions": 0,
@@ -1939,10 +1943,22 @@ class Engine:
         if name != "RandomScout" and kind != "EXPLORATION":
             ok_edge, why_edge = self._edge_covers_cost(name)
             if not ok_edge:
-                self._bump("edge_cost_rejected")
-                self._record_rejection("edge_cost_rejected", name, sig, detail=why_edge)
-                note(False, "edge_cost_rejected")
-                return False
+                if self._edge_probe_due(name):
+                    # Sampled re-probe: keep a trickle of evidence flowing at the
+                    # floor weight so the gate can re-open if the edge recovers.
+                    self._edge_bench_at[name] = datetime.now(timezone.utc)
+                    weight = min(weight, s.explore_weight)
+                    self._bump("edge_cost_probe")
+                    log.info("edge gate probe %s %s: %s — sampling @ %.3f",
+                             name, sym, why_edge, weight)
+                else:
+                    self._edge_bench_at.setdefault(name, datetime.now(timezone.utc))
+                    self._bump("edge_cost_rejected")
+                    self._record_rejection("edge_cost_rejected", name, sig, detail=why_edge)
+                    note(False, "edge_cost_rejected")
+                    return False
+            else:
+                self._edge_bench_at.pop(name, None)
         try:
             stop, target = geometry(sig, ref)
         except ValueError as exc:
@@ -2261,11 +2277,12 @@ class Engine:
             else:
                 self._journal(pos, reason)
 
-    def strategy_view(self) -> list[dict]:
+    def strategy_view(self, execution_model: str | None = None) -> list[dict]:
         """Per-strategy metrics plus the learning allocation decision for the
-        current regime."""
-        aggregate_stats = self.store.strategy_stats()
-        regime_stats = self.store.regime_stats()
+        current regime. `execution_model` reads evidence from another model (the
+        go-live gate reads the paper book while live rows accrue under exchange)."""
+        aggregate_stats = self.store.strategy_stats(execution_model=execution_model)
+        regime_stats = self.store.regime_stats(execution_model=execution_model)
         allocations = self._allocations(regime_stats, aggregate_stats)
         open_by_strategy: dict[str, int] = {}
         for p in self.broker.positions.values():
@@ -2301,7 +2318,7 @@ class Engine:
                 "max_open": self.s.max_open_per_strategy,
                 "learning_trades": alloc.get("trades", 0),
                 "learning_days": alloc.get("active_days", 0),
-                "learning_regime": self._regime, "evidence_model": self.execution_model,
+                "learning_regime": self._regime, "evidence_model": execution_model or self.execution_model,
                 "consecutive_days": st.get("consecutive_days", 0),
                 "trail_trigger_r": self._tuning.get(name, {}).get("trail_trigger_r", self.s.trail_trigger_r),
                 "trail_distance_r": self._tuning.get(name, {}).get("trail_distance_r", self.s.trail_distance_r),
@@ -2329,8 +2346,13 @@ class Engine:
                 "weight": alloc["weight"],
                 "edge_state": self._edge_states.get(name, {}).get("state", "UNPROVEN"),
                 "edge_cap": alloc.get("edge_cap", 1.0),
+                "edge_bench_at": (bench_at.isoformat() if (bench_at := self._edge_bench_at.get(name)) else None),
+                "edge_rebench_minutes": self.s.edge_rebench_minutes,
                 "benched": benched,
-                "reason": alloc["reason"] + (" · benched: worse than random-entry null" if benched else ""),
+                "reason": alloc["reason"]
+                          + (" · benched: worse than random-entry null" if benched else "")
+                          + (f" · edge gate: re-probing every {self.s.edge_rebench_minutes:g}m"
+                             if self._edge_bench_at.get(name) else ""),
                 "atr_stop_mult": round(self._tuning.get(name, {}).get("atr_stop_mult", self.s.atr_stop_mult), 3),
                 "tuned": name in self._tuning,
                 "timeframes": tf_rows,
@@ -2360,6 +2382,16 @@ class Engine:
         if gross_frac <= k * cost_frac:
             return False, f"edge {gross_frac * 100:.3f}% <= {k:g}x cost {cost_frac * 100:.3f}%"
         return True, ""
+
+    def _edge_probe_due(self, name: str, now: datetime | None = None) -> bool:
+        """True when a strategy previously refused by the cost gate may re-probe.
+        Without this the gate deadlocks: refusing entries freezes the aggregate
+        stats it reads, so the strategy could never earn its way back."""
+        at = self._edge_bench_at.get(name)
+        if at is None:
+            return False
+        now = now or datetime.now(timezone.utc)
+        return (now - at).total_seconds() >= self.s.edge_rebench_minutes * 60
 
     def slippage_calibration(self) -> dict:
         """Configured vs measured execution cost. `optimistic` means the sim is
@@ -2470,15 +2502,19 @@ class Engine:
                     "markout": mo, "symbols": {}}
         if ev.get("ok"):
             fill = (ev.get("buy_fill_prob", 0.0) + ev.get("sell_fill_prob", 0.0)) / 2.0
+            buy_fill = ev.get("buy_fill_prob", 0.0)
+            sell_fill = ev.get("sell_fill_prob", 0.0)
         else:
-            fill = self.s.maker_fill_prob
+            # No touch archive: the fill side falls back to the configured prior,
+            # so report that rather than 0.0 (which reads as "never fills").
+            fill = buy_fill = sell_fill = self.s.maker_fill_prob
         adverse = (mo.get("adverse_selection_bps") if mo.get("ok")
                    else ev.get("adverse_selection_bps", self.s.maker_adverse_selection_bps))
         return {
-            "ok": True, "source": "measured",
+            "ok": True, "source": "measured" if ev.get("ok") else "markout-only",
             "fill_prob": round(fill, 4),
-            "buy_fill_prob": ev.get("buy_fill_prob", 0.0),
-            "sell_fill_prob": ev.get("sell_fill_prob", 0.0),
+            "buy_fill_prob": buy_fill,
+            "sell_fill_prob": sell_fill,
             "adverse_selection_bps": round(adverse, 2),
             "adverse_selection_source": "markout" if mo.get("ok") else "touch",
             "snapshots": ev.get("snapshots", 0),
@@ -2488,15 +2524,29 @@ class Engine:
             "symbols": ev.get("symbols", {}),
         }
 
+    def _paper_evidence_model(self) -> str:
+        """The simulated model paper evidence accrues under. Live execution is
+        stamped `exchange`, which is empty until a live trade closes, so the
+        go-live gate must read the paper book that justified arming live at all."""
+        return f"{self.s.fill_mode}_sim"
+
     def go_live_status(self) -> dict:
         """Evidence criteria that must hold before live capital is armed. Each
         is a hard requirement; the engine blocks new live entries while any is
         unmet (exits still run). Surfaced on the dashboard so it is never a
-        mystery why live is quiet."""
-        strategies = self.strategy_view()
+        mystery why live is quiet. In live mode the strategy/PnL criteria are
+        evaluated against the paper evidence model, not `exchange` (which cannot
+        have closed trades yet because the gate is blocking them)."""
+        evidence_model = self._paper_evidence_model() if self.s.live_trading else self.execution_model
+        if evidence_model == self.store.execution_model:
+            strategies = self.strategy_view()
+            sample = self.store.learning_sample()
+            regime_stats = self.store.regime_stats()
+        else:
+            strategies = self.strategy_view(execution_model=evidence_model)
+            sample = self.store.learning_sample(execution_model=evidence_model)
+            regime_stats = self.store.regime_stats(execution_model=evidence_model)
         active = [s["name"] for s in strategies if s["state"] == "active" and not s["benched"]]
-        sample = self.store.learning_sample()
-        regime_stats = self.store.regime_stats()
         regimes_covered = len({reg for (_n, reg), st in regime_stats.items()
                                if (st.get("trades") or 0) >= self.s.min_sample_size})
         wfo = self.walk_forward_latest() or {}
@@ -2504,7 +2554,7 @@ class Engine:
                          for st in (wfo.get("strategies") or {}).values())
         best_dsr = max(((st or {}).get("multiple_testing") or {}).get("deflated_sharpe", 0.0)
                        for st in (wfo.get("strategies") or {}).values()) if wfo.get("strategies") else 0.0
-        realized = self.store.realized_pnl(self.execution_model)
+        realized = self.store.realized_pnl(evidence_model)
         criteria = {
             "active_strategy": bool(active),
             "sample_days": (sample.get("days") or 0) >= self.s.promotion_days,
@@ -2518,6 +2568,7 @@ class Engine:
         return {
             "ready": all(criteria.values()),
             "criteria": criteria,
+            "evidence_model": evidence_model,
             "active_strategies": active,
             "regimes_covered": regimes_covered,
             "realized_pnl": round(realized, 2),
@@ -2813,7 +2864,8 @@ class Engine:
             "rejection_counts": self.store.rejection_counts(),
             "health": self.health(),
             "equity": round(self.broker.equity, 2),
-            "realized": round(self.store.realized_pnl(self.execution_model), 2),
+            "realized": round(self.store.realized_pnl(self.execution_model, since_epoch=True), 2),
+            "realized_cash": self.store.realized_cash_summary(self.execution_model, since_epoch=True),
             "unrealized": round(unrealized_total, 2),
             "total_equity": round(self.broker.equity + unrealized_total, 2),
             "open_positions": len(positions),

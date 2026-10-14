@@ -141,6 +141,28 @@ class PnlCashVsLearningTests(unittest.TestCase):
         self.assertAlmostEqual(s.pnl_breakdown()["all"]["net_pnl"], 5.0)
         s.close()
 
+    def test_realized_cash_summary_reconciles_with_realized_pnl(self):
+        s = Store(self.path)
+        s.record_trade(fill(client_id="a", pnl=3.0))
+        s.record_trade(fill(client_id="b", pnl=-7.0))
+        cash = s.realized_cash_summary()
+        self.assertEqual(cash["trades"], 2)
+        self.assertAlmostEqual(cash["net_pnl"], s.realized_pnl())
+        self.assertAlmostEqual(cash["net_pnl"], -4.0)
+        s.close()
+
+    def test_evidence_reads_honor_model_override(self):
+        # The go-live gate reads the paper model while live is stamped exchange.
+        s = Store(self.path, execution_model="exchange")
+        taker = fill(client_id="t1", pnl=5.0)
+        taker.execution_model = "taker_sim"
+        s.record_trade(taker)
+        self.assertEqual(s.learning_sample()["trades"], 0)
+        self.assertEqual(s.learning_sample("taker_sim")["trades"], 1)
+        self.assertEqual(s.strategy_stats(), {})
+        self.assertEqual(s.strategy_stats("taker_sim")["MomentumRider"]["trades"], 1)
+        s.close()
+
 
 class AuditRetentionTests(unittest.TestCase):
     def setUp(self):

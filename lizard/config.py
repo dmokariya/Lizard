@@ -117,6 +117,10 @@ class Settings:
     # show a realised gross edge per trade that clears its own realised
     # round-trip cost by this multiple, or it is refused new entries. 0 = off.
     min_edge_cost_mult: float = 1.5
+    # A strategy refused by the edge gate is re-sampled one entry at a time every
+    # this many minutes (at the exploration weight), so a recovery in the market
+    # or a strategy tweak can re-open the gate instead of a permanent bench.
+    edge_rebench_minutes: float = 360.0
     # Go-live gate: refuse new LIVE entries until the evidence criteria are met
     # (see Engine.go_live_status). Paper/live-shared management is unaffected.
     require_go_live_gate: bool = True
@@ -359,6 +363,7 @@ def load_settings() -> Settings:
         trail_distance_r=_env_float("LIZARD_TRAIL_DISTANCE_R", base_default("trail_distance_r")),
         min_risk_cost_mult=_env_float("LIZARD_MIN_RISK_COST_MULT", base_default("min_risk_cost_mult")),
         min_edge_cost_mult=_env_float("LIZARD_MIN_EDGE_COST_MULT", base_default("min_edge_cost_mult")),
+        edge_rebench_minutes=_env_float("LIZARD_EDGE_REBENCH_MINUTES", base_default("edge_rebench_minutes")),
         require_go_live_gate=_env_bool("LIZARD_REQUIRE_GO_LIVE_GATE", base_default("require_go_live_gate")),
         go_live_min_dsr=_env_float("LIZARD_GO_LIVE_MIN_DSR", base_default("go_live_min_dsr")),
         live_risk_scale=_env_float("LIZARD_LIVE_RISK_SCALE", base_default("live_risk_scale")),

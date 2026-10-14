@@ -3,7 +3,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from lizard.config import load_settings
 from lizard.engine import Engine
@@ -139,6 +139,19 @@ class EdgeCostGateTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertGreaterEqual(self.e._funnel.get("edge_cost_rejected", 0), 1)
 
+    def test_benched_edge_is_reprobed_after_cooldown(self):
+        self.e._aggregate_stats = {"MomentumRider": {
+            "trades": 10, "avg_notional": 100.0, "gross_before_cost": 0.1, "total_cost": 20.0}}
+        self.assertFalse(self.e._edge_probe_due("MomentumRider"))
+        self.e._edge_bench_at["MomentumRider"] = (
+            datetime.now(timezone.utc) - timedelta(minutes=self.e.s.edge_rebench_minutes + 1))
+        self.assertTrue(self.e._edge_probe_due("MomentumRider"))
+        sig = Signal("MomentumRider", "BTCUSD", "long", 100.0, 95.0, 110.0, "m")
+        ok = self.e._open("BTCUSD", "MomentumRider", sig,
+                          {"best_bid": 99.9, "best_ask": 100.1}, 1.0, 1.0, regime="trend")
+        self.assertTrue(ok)
+        self.assertGreaterEqual(self.e._funnel.get("edge_cost_probe", 0), 1)
+
 
 class GoLiveGateTests(unittest.TestCase):
     def test_not_ready_without_evidence(self):
@@ -165,6 +178,32 @@ class GoLiveGateTests(unittest.TestCase):
                 "beats_null": True, "multiple_testing": {"deflated_sharpe": 0.99}}}}
             e.store.realized_pnl = lambda *a, **k: 5.0
             self.assertTrue(e.go_live_status()["ready"])
+        finally:
+            e.close()
+
+    def test_live_gate_reads_paper_evidence_model(self):
+        """The gate must not evaluate against `exchange` (empty until a live
+        trade closes, which the gate itself blocks) — it reads the paper book."""
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp, live_trading=True)
+        try:
+            seen = {}
+            e.strategy_view = lambda **k: (seen.setdefault("view", k.get("execution_model")),
+                                           [{"name": "X", "state": "active", "benched": False}])[1]
+            e.store.learning_sample = lambda **k: (seen.setdefault("sample", k.get("execution_model")),
+                                                   {"days": 10})[1]
+            e.store.regime_stats = lambda **k: {("X", "trend"): {"trades": 12},
+                                                ("X", "mean_reversion"): {"trades": 12}}
+            e.store.realized_pnl = lambda model, **k: (seen.setdefault("pnl", model), 5.0)[1]
+            e.walk_forward_latest = lambda: {"strategies": {"X": {
+                "beats_null": True, "multiple_testing": {"deflated_sharpe": 0.99}}}}
+            st = e.go_live_status()
+            paper = e._paper_evidence_model()
+            self.assertEqual(st["evidence_model"], paper)
+            self.assertEqual(seen.get("sample"), paper)
+            self.assertEqual(seen.get("pnl"), paper)
+            self.assertTrue(st["criteria"]["paper_pnl_positive"])
+            self.assertTrue(st["criteria"]["active_strategy"])
         finally:
             e.close()
 

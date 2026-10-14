@@ -200,7 +200,11 @@ class Dashboard:
         }
 
     def _maker_payload(self) -> dict:
-        return self.engine.maker_evidence()
+        out = dict(self.engine.maker_evidence())
+        # The calibration the lab's maker book actually used is already measured
+        # and persisted; recomputing markout here would block the dashboard.
+        out["calibration"] = (self.engine.lab_latest() or {}).get("maker_calibration")
+        return out
 
     def _edges_payload(self) -> dict:
         view = self.engine.edge_view()
@@ -565,7 +569,7 @@ td.num{font-variant-numeric:tabular-nums}
   <section id="view-overview" class="view active">
     <div class="cards">
       <div class="card"><div class="label">Total Equity</div><div class="val" id="c_equity">—</div><div class="sub" id="c_equitySub">—</div></div>
-      <div class="card"><div class="label">Day 0 Realized (net)</div><div class="val" id="c_realized">—</div><div class="sub" id="c_realizedSub">since learning epoch · gross — − costs —</div></div>
+      <div class="card"><div class="label">Day 0 Realized (net)</div><div class="val" id="c_realized">—</div><div class="sub" id="c_realizedSub">since learning reset · cash (incl. exploration) · gross — − costs —</div></div>
       <div class="card"><div class="label">Unrealized PnL</div><div class="val" id="c_unrealized">—</div><div class="sub" title="Unrealized is mark vs the actual fill price; realized gross uses the signal reference price">mark vs fill</div></div>
       <div class="card"><div class="label">Today PnL (net)</div><div class="val" id="c_today">—</div><div class="sub" id="c_todaySub">closed since UTC midnight · cash (incl. exploration)</div></div>
       <div class="card"><div class="label">Open Positions</div><div class="val" id="c_open">—</div><div class="sub" id="c_openSub">—</div></div>
@@ -1374,10 +1378,10 @@ function renderOverview(d){
   document.getElementById('c_equitySub').textContent='base $'+fmt(d.equity);
   renderWallet(d.wallet||{});
   renderLive(d.reconcile||{}, d.live_positions||[]);
-  const c=d.costs||{};
+  const c=d.realized_cash||{};
   document.getElementById('c_realized').textContent='$'+pnl(d.realized);
   document.getElementById('c_realized').className='val '+cls(d.realized);
-  document.getElementById('c_realizedSub').textContent='gross $'+pnl(c.gross_pnl)+' − costs $'+fmt(c.total_cost);
+  document.getElementById('c_realizedSub').textContent='since learning reset · gross $'+pnl(c.gross_pnl)+' − costs $'+fmt(c.total_cost);
   document.getElementById('c_unrealized').textContent='$'+pnl(d.unrealized);
   document.getElementById('c_unrealized').className='val '+cls(d.unrealized);
   const td=d.pnl_day||{};
@@ -1824,6 +1828,7 @@ const FUNNEL_MEANING={
   regime_rejected:'Suppressed outside its regime', cooldown_rejected:'Signal blocked by re-entry cooldown',
   cost_rejected:'Stop too tight vs round-trip cost', risk_rejected:'Per-trade risk/position cap',
   edge_cost_rejected:'Strategy edge does not clear its cost multiple',
+  edge_cost_probe:'Strategy edge gate re-probing at the exploration weight',
   go_live_blocked:'Live entries blocked by the go-live evidence gate',
   preflight_rejected:'Live readiness gate blocked the entry',
   symbol_conflict:'Signal on a symbol already held', not_selected:'Lost symbol selection to another strategy',
@@ -1890,6 +1895,13 @@ async function loadMaker(){
       'measured adverse selection vs configured prior','warn'],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('')
    +`<div class="card" style="grid-column:1/-1"><div class="label">Note</div><div class="sub">${esc(d.note||'')}</div></div>`;
+  const cal=d.calibration;
+  if(cal){
+    const cf=(cal.fill_prob||0)*100, pri=((cal.configured_fill_prob)||0)*100;
+    cards.innerHTML+=`<div class="card" style="grid-column:1/-1"><div class="label">Calibration used by the maker book</div>`+
+      `<div class="val ${cal.ok?'pos':'warn'}">${cf.toFixed(1)}% fill · ${fmt(cal.adverse_selection_bps||0)} bps adverse</div>`+
+      `<div class="sub">source ${esc(cal.source||'')} (adverse: ${esc(cal.adverse_selection_source||'')}) · configured prior ${pri.toFixed(0)}% / ${fmt(cal.configured_adverse_selection_bps||0)} bps</div></div>`;
+  }
   mkLoaded=true;
   document.getElementById('mkCount').textContent=fmtInt(d.snapshots||0)+' snapshots · '+(Object.keys(d.symbols||{}).length)+' symbols';
 }
@@ -2130,9 +2142,21 @@ async function loadLab(){
   const extra=l.at?`<div class="card"><div class="label">Best deflated Sharpe</div>`+
     `<div class="val">${mt.best_deflated_sharpe==null?'—':Number(mt.best_deflated_sharpe).toFixed(2)}</div>`+
     `<div class="sub">${fmtInt(mt.n_trials||0)} trials · ${fmtInt(l.days||0)}d · ${esc((l.timeframes||[]).join(','))}</div></div>`:'';
-  document.getElementById('labCards').innerHTML=(cards+extra)||
+  const cal=l.maker_calibration;
+  const calCards=cal?`<div class="card"><div class="label">Maker calibration</div>`+
+    `<div class="val ${cal.ok?'':'warn'}">${cal.ok?((cal.fill_prob||0)*100).toFixed(1)+'%':'prior'}</div>`+
+    `<div class="sub">fill prob · ${esc(cal.source||'')} · vs prior ${((cal.configured_fill_prob||0)*100).toFixed(0)}%</div></div>`+
+    `<div class="card"><div class="label">Maker adverse selection</div>`+
+    `<div class="val ${((cal.adverse_selection_bps||0)>0.5)?'warn':''}">${fmt(cal.adverse_selection_bps||0)} bps</div>`+
+    `<div class="sub">${esc(cal.adverse_selection_source||'')} · vs prior ${fmt(cal.configured_adverse_selection_bps||0)} bps</div></div>`+
+    (cal.markout&&cal.markout.ok?`<div class="card"><div class="label">Markout</div>`+
+      `<div class="val">${fmt(cal.markout.adverse_selection_bps||0)} bps</div>`+
+      `<div class="sub">post-fill drift at ${esc(cal.markout.resolution||'')} · ${(cal.markout.horizons_min||[]).join(',')}m horizons</div></div>`:''):'';
+  const errCard=d.error?`<div class="card" style="grid-column:1/-1"><div class="label">Last lab run failed</div>`+
+    `<div class="val neg">error</div><div class="sub">${esc(d.error)}</div></div>`:'';
+  document.getElementById('labCards').innerHTML=(errCard+cards+extra+calCards)||
     '<div class="card"><div class="label">Edge lab</div><div class="val">no run yet</div><div class="sub">click Run edge lab</div></div>';
-  document.getElementById('labCount').textContent=l.at?('as of '+dt(l.at)):'not run';
+  document.getElementById('labCount').textContent=d.error?('failed '+dt(l.at||'')):(l.at?('as of '+dt(l.at)):'not run');
 }
 async function runLab(){
   document.getElementById('btnLab').disabled=true;
