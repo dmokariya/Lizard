@@ -165,6 +165,10 @@ class Dashboard:
     def _hypotheses_payload(self) -> dict:
         return {"hypotheses": self.engine.hypotheses_view()}
 
+    def _lab_payload(self) -> dict:
+        return {"running": self.engine._lab_running, "error": self.engine._lab_error,
+                "lab": self.engine.lab_latest(), "hypotheses": self.engine.hypotheses_view()}
+
     def _sweep_payload(self) -> dict:
         path = Path(self.engine.s.db_path).resolve().parent / ".sweep_cache" / "sweep_results.json"
         try:
@@ -304,6 +308,8 @@ class Dashboard:
                     self._json(dashboard._backtest_payload())
                 elif parsed.path == "/api/hypotheses":
                     self._json(dashboard._hypotheses_payload())
+                elif parsed.path == "/api/lab":
+                    self._json(dashboard._lab_payload())
                 elif parsed.path == "/api/sweep":
                     self._json(dashboard._sweep_payload())
                 elif parsed.path == "/api/health":
@@ -376,6 +382,12 @@ class Dashboard:
                         self._json({"ok": False, "error": "walk-forward already running"})
                     else:
                         threading.Thread(target=dashboard.engine.run_walk_forward, daemon=True).start()
+                        self._json({"ok": True, "started": True})
+                elif self.path == "/api/lab":
+                    if dashboard.engine._lab_running:
+                        self._json({"ok": False, "error": "lab already running"})
+                    else:
+                        threading.Thread(target=dashboard.engine.run_lab, daemon=True).start()
                         self._json({"ok": True, "started": True})
                 elif self.path in ("/api/wallet/deposit", "/api/wallet/withdraw"):
                     body = self._body()
@@ -903,6 +915,14 @@ td.num{font-variant-numeric:tabular-nums}
         <thead><tr><th>Hypothesis</th><th>Statement</th><th>Prediction</th><th>Test</th><th>Status</th><th>Verdict</th></tr></thead>
         <tbody id="hyBody"></tbody>
       </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Edge lab — hypotheses over cached history <span class="count" id="labCount"></span></div>
+      <div class="controls">
+        <button class="btn" id="btnLab" onclick="runLab()">Run edge lab</button>
+        <span class="logpath" id="labMeta">Loads cached history, runs the taker and (optionally measured) maker books plus a seeded random-entry null, applies the deflated-Sharpe penalty, and records verdicts. Heavy — runs on the engine in the background.</span>
+      </div>
+      <div class="cards" id="labCards"></div>
     </div>
     <div class="section">
       <div class="section-head" style="cursor:pointer" onclick="toggleSweep()">Parameter sweep results <span class="count" id="swCount">click to load</span></div>
@@ -2083,6 +2103,7 @@ async function loadBacktest(){
   try{ d=await (await fetch('/api/backtest')).json(); }catch(e){ return; }
   renderBacktest(d);
   loadHypotheses();
+  loadLab();
   if(d.running && !btPoll){ btPoll=setInterval(loadBacktest,3000); }
   else if(!d.running && btPoll){ clearInterval(btPoll); btPoll=null; }
 }
@@ -2096,6 +2117,28 @@ async function loadHypotheses(){
     <td class="reason">${esc(h.verdict||'—')}</td></tr>`).join('')
     ||'<tr><td colspan="6" class="empty">No hypotheses registered</td></tr>';
   document.getElementById('hyCount').textContent=list.length+' registered';
+}
+async function loadLab(){
+  let d={}; try{ d=await (await fetch('/api/lab')).json(); }catch(e){ return; }
+  const btn=document.getElementById('btnLab');
+  if(btn) btn.disabled=!!d.running;
+  const l=d.lab||{};
+  const res=l.results||{};
+  const cards=Object.entries(res).map(([k,v])=>`<div class="card"><div class="label">${esc(k)}</div>`+
+    `<div class="val ${v[0]==='supported'?'pos':'neg'}">${esc(v[0])}</div><div class="sub">${esc(v[1]||'')}</div></div>`).join('');
+  const mt=l.multiple_testing||{};
+  const extra=l.at?`<div class="card"><div class="label">Best deflated Sharpe</div>`+
+    `<div class="val">${mt.best_deflated_sharpe==null?'—':Number(mt.best_deflated_sharpe).toFixed(2)}</div>`+
+    `<div class="sub">${fmtInt(mt.n_trials||0)} trials · ${fmtInt(l.days||0)}d · ${esc((l.timeframes||[]).join(','))}</div></div>`:'';
+  document.getElementById('labCards').innerHTML=(cards+extra)||
+    '<div class="card"><div class="label">Edge lab</div><div class="val">no run yet</div><div class="sub">click Run edge lab</div></div>';
+  document.getElementById('labCount').textContent=l.at?('as of '+dt(l.at)):'not run';
+}
+async function runLab(){
+  document.getElementById('btnLab').disabled=true;
+  document.getElementById('labMeta').textContent='running… (heavy; runs on the engine)';
+  try{ await fetch('/api/lab',{method:'POST'}); }catch(e){}
+  loadLab();
 }
 async function runBacktest(){
   document.getElementById('btnBacktest').disabled=true;

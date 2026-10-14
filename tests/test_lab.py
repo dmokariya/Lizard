@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import tempfile
 import unittest
@@ -58,6 +59,13 @@ class LabEvaluateTests(unittest.TestCase):
             self.assertIn(key, rep["results"])
             self.assertIn(rep["results"][key][0], ("supported", "rejected"))
         self.assertIn("multiple_testing", rep)
+
+    def test_evaluate_accepts_a_measured_maker_model(self):
+        maker_settings = dataclasses.replace(self.s, maker_fill_prob=0.0,
+                                             maker_adverse_selection_bps=0.0)
+        rep = lab.evaluate(self.s, self.symbols, self.bars, self.specs, null_seeds=1,
+                           maker_settings=maker_settings)
+        self.assertIn("maker_net", rep)
 
     def test_record_writes_registry(self):
         tmp = tempfile.mkdtemp()

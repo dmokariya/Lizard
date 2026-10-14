@@ -1,4 +1,5 @@
 import dataclasses
+import json
 import os
 import tempfile
 import unittest
@@ -40,6 +41,45 @@ class SpreadCalibrationTests(unittest.TestCase):
         cal = e.slippage_calibration()
         self.assertTrue(cal["optimistic"])            # measured ~50bps > configured 1bps
         e.close()
+
+
+class LabPersistenceTests(unittest.TestCase):
+    def test_lab_latest_round_trips(self):
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp)
+        try:
+            self.assertIsNone(e.lab_latest())
+            e.store.set_meta("lab_latest", json.dumps({"at": "x", "results": {}}))
+            self.assertEqual(e.lab_latest()["at"], "x")
+        finally:
+            e.close()
+
+
+class MakerCalibrationTests(unittest.TestCase):
+    def test_falls_back_to_configured_without_archive(self):
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp)
+        try:
+            cal = e.maker_calibration()
+            self.assertFalse(cal["ok"])
+            self.assertEqual(cal["source"], "configured")
+            self.assertEqual(cal["fill_prob"], e.s.maker_fill_prob)
+        finally:
+            e.close()
+
+    def test_uses_measured_fills_when_available(self):
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp)
+        try:
+            e.maker_evidence = lambda *a, **k: {
+                "ok": True, "buy_fill_prob": 0.6, "sell_fill_prob": 0.4,
+                "adverse_selection_bps": 2.0, "snapshots": 100, "symbols": {}}
+            cal = e.maker_calibration()
+            self.assertTrue(cal["ok"])
+            self.assertAlmostEqual(cal["fill_prob"], 0.5)
+            self.assertEqual(cal["adverse_selection_bps"], 2.0)
+        finally:
+            e.close()
 
 
 class EdgeCostGateTests(unittest.TestCase):

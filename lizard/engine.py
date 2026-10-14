@@ -117,6 +117,8 @@ class Engine:
         self._backtest_latest: dict | None = self.store.backtest_latest()
         self._backtest_running: bool = False
         self._backtest_error: str | None = None
+        self._lab_running: bool = False
+        self._lab_error: str | None = None
         self._backtest_epoch: str | None = None
         self._wfo_latest: dict | None = self._load_wfo_latest()
         self._wfo_running: bool = False
@@ -379,6 +381,58 @@ class Engine:
             return {"ok": False, "error": str(exc)}
         finally:
             self._wfo_running = False
+
+    def lab_latest(self) -> dict | None:
+        raw = self.store.get_meta("lab_latest")
+        try:
+            return json.loads(raw) if raw else None
+        except (TypeError, ValueError):
+            return None
+
+    def run_lab(self, days: int = 45, timeframes: tuple[str, ...] = ("15m", "1h"),
+                top: int = 12, null_seeds: int = 3, measured_maker: bool = True,
+                min_dsr: float = 0.95) -> dict:
+        """Run the edge lab over cached history and record the verdicts. Blocks;
+        the dashboard triggers it on a background thread."""
+        if self._lab_running:
+            return {"ok": False, "error": "lab already running"}
+        self._lab_running = True
+        self._lab_error = None
+        try:
+            from . import lab as lab_mod
+            from .history import load as load_history
+            self.market.refresh_universe()
+            symbols = self.market.symbols()[:top]
+            specs = self.market.product_specs()
+            tfs = tuple(timeframes) if timeframes else tuple(self.s.timeframes)
+            maker_settings = None
+            calibration = None
+            if measured_maker:
+                calibration = self.maker_calibration()
+                if calibration.get("ok"):
+                    maker_settings = dataclasses.replace(
+                        self.s, maker_fill_prob=calibration["fill_prob"],
+                        maker_adverse_selection_bps=calibration["adverse_selection_bps"])
+            data = load_history(self.market, symbols, tfs, days, cache_dir=".lab_cache")
+            report = lab_mod.evaluate(
+                self.s, symbols, data["bars_by_sym"], specs, funding=data["funding"],
+                bars_by_tf=data["bars_by_tf"], timeframes=tfs, null_seeds=null_seeds,
+                min_dsr=min_dsr, maker_settings=maker_settings)
+            if calibration is not None:
+                report["maker_calibration"] = calibration
+            report.update(at=datetime.now(timezone.utc).isoformat(), days=days,
+                          timeframes=list(tfs), symbols=len(symbols))
+            hypotheses.seed(self.store)
+            lab_mod.record(self.store, report)
+            self.store.set_meta("lab_latest", json.dumps(report))
+            log.info("edge lab complete: %d symbols, %dd, %s", len(symbols), days, tfs)
+            return {"ok": True, "lab": report}
+        except Exception as exc:  # noqa: BLE001
+            self._lab_error = str(exc)
+            log.warning("edge lab failed: %s", exc)
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._lab_running = False
 
     def run_backtest(self) -> dict:
         """Walk-forward replay over `backtest_days` of history; blocks while it runs."""
@@ -2320,6 +2374,30 @@ class Engine:
             "measured_snapshots": snaps,
             "optimistic": bool(snaps) and self.s.spread_bps < m,
             "symbols": measured.get("symbols", {}),
+        }
+
+    def maker_calibration(self, max_snapshots: int = 2000) -> dict:
+        """Measured maker fill probability and adverse selection from the book
+        archive, to replace the configured prior with what the market showed."""
+        ev = self.maker_evidence(max_snapshots)
+        if not ev.get("ok"):
+            return {"ok": False, "error": ev.get("error"), "source": "configured",
+                    "fill_prob": self.s.maker_fill_prob,
+                    "adverse_selection_bps": self.s.maker_adverse_selection_bps,
+                    "configured_fill_prob": self.s.maker_fill_prob,
+                    "configured_adverse_selection_bps": self.s.maker_adverse_selection_bps,
+                    "symbols": {}}
+        fill = (ev.get("buy_fill_prob", 0.0) + ev.get("sell_fill_prob", 0.0)) / 2.0
+        return {
+            "ok": True, "source": "measured",
+            "fill_prob": round(fill, 4),
+            "buy_fill_prob": ev.get("buy_fill_prob", 0.0),
+            "sell_fill_prob": ev.get("sell_fill_prob", 0.0),
+            "adverse_selection_bps": ev.get("adverse_selection_bps", 0.0),
+            "snapshots": ev.get("snapshots", 0),
+            "configured_fill_prob": self.s.maker_fill_prob,
+            "configured_adverse_selection_bps": self.s.maker_adverse_selection_bps,
+            "symbols": ev.get("symbols", {}),
         }
 
     def go_live_status(self) -> dict:

@@ -7,6 +7,7 @@ lizard.db
 *.db-shm
 *.db-wal
 *.log
+*.log.*
 *.pid
 *.lock
 .DS_Store

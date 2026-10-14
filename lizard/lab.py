@@ -12,8 +12,10 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import logging
+from datetime import datetime, timezone
 
 from . import hypotheses
 from .backtest import run_backtest, run_walk_forward
@@ -27,13 +29,16 @@ SLOW_TFS = ("30m", "1h", "2h", "4h", "1d")
 
 def evaluate(settings, symbols, bars_by_sym, specs, *, funding=None, bars_by_tf=None,
              timeframes=None, spread_bps_by_sym=None, null_seeds: int = 8,
-             min_dsr: float = 0.95) -> dict:
-    """Run the standing hypotheses over the supplied history."""
+             min_dsr: float = 0.95, maker_settings=None) -> dict:
+    """Run the standing hypotheses over the supplied history. `maker_settings`
+    lets the maker book use a *measured* fill model instead of the configured
+    prior, so the maker-vs-taker verdict reflects real fills."""
     tf = tuple(timeframes) if timeframes else (settings.backtest_resolution,)
     common = dict(funding_by_sym=funding, timeframes=tf, bars_by_tf=bars_by_tf,
                   spread_bps_by_sym=spread_bps_by_sym)
     taker_bt = run_backtest(settings, symbols, bars_by_sym, specs, fill_mode="taker", **common)
-    maker_bt = run_backtest(settings, symbols, bars_by_sym, specs, fill_mode="maker", **common)
+    maker_bt = run_backtest(maker_settings or settings, symbols, bars_by_sym, specs,
+                            fill_mode="maker", **common)
     wfo = run_walk_forward(settings, symbols, bars_by_sym, specs, fill_mode="taker",
                            null_seeds=null_seeds, **common)
     return verdicts(taker_bt, maker_bt, wfo, min_dsr=min_dsr)
@@ -120,6 +125,8 @@ def main() -> int:
     ap.add_argument("--min-dsr", type=float, default=0.95)
     ap.add_argument("--cache", default=DEFAULT_CACHE)
     ap.add_argument("--record", action="store_true", help="write verdicts to the registry")
+    ap.add_argument("--measured-maker", action="store_true",
+                    help="use the measured maker fill model instead of the prior")
     args = ap.parse_args()
 
     settings = load_settings()
@@ -130,15 +137,34 @@ def main() -> int:
         symbols = engine.market.symbols()[: args.top]
         specs = engine.market.product_specs()
         timeframes = tuple(t.strip() for t in args.timeframes.split(",") if t.strip())
+        maker_settings = None
+        calibration = None
+        if args.measured_maker:
+            calibration = engine.maker_calibration()
+            if calibration.get("ok"):
+                maker_settings = dataclasses.replace(
+                    settings, maker_fill_prob=calibration["fill_prob"],
+                    maker_adverse_selection_bps=calibration["adverse_selection_bps"])
+                log.info("measured maker: fill_prob=%.3f adverse=%.1fbps over %d quotes",
+                         calibration["fill_prob"], calibration["adverse_selection_bps"],
+                         calibration.get("snapshots", 0))
+            else:
+                log.warning("measured maker unavailable (%s); using configured prior",
+                            calibration.get("error"))
         log.info("loading %dd history for %d symbols at %s", args.days, len(symbols), timeframes)
         data = load_history(engine.market, symbols, timeframes, args.days, cache_dir=args.cache)
         report = evaluate(settings, symbols, data["bars_by_sym"], specs,
                           funding=data["funding"], bars_by_tf=data["bars_by_tf"],
                           timeframes=timeframes, null_seeds=args.null_seeds,
-                          min_dsr=args.min_dsr)
+                          min_dsr=args.min_dsr, maker_settings=maker_settings)
+        if calibration is not None:
+            report["maker_calibration"] = calibration
+        report.update(at=datetime.now(timezone.utc).isoformat(), days=args.days,
+                      timeframes=list(timeframes), symbols=len(symbols))
+        hypotheses.seed(engine.store)
         if args.record:
-            hypotheses.seed(engine.store)
             record(engine.store, report)
+        engine.store.set_meta("lab_latest", json.dumps(report))
         print(json.dumps(report, indent=2))
         return 0
     finally:
