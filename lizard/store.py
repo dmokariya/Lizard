@@ -530,6 +530,35 @@ class Store:
             params.append(self._epoch)
         return " AND ".join(clauses), params
 
+    def _realized_clause(self, execution_model: str | None = None, extra: str | None = None,
+                         since_epoch: bool = False) -> tuple[str, list]:
+        """WHERE fragment for actual cash PnL, as opposed to the learning sample.
+
+        Counts complete, verified trades on one execution model including
+        exploration fills and pre-epoch closes, because those are still real
+        money. `since_epoch` optionally bounds it to the current learning run so
+        the day-reset buckets start at the reset. This is deliberately *not*
+        `_learning_clause`, which is the evidence sample (excludes exploration
+        and ineligible rows) and must never be presented as PnL.
+        """
+        model = execution_model if execution_model is not None else self.execution_model
+        clauses = ["verified = 1"]
+        params: list = []
+        if model:
+            clauses.append("execution_model = ?")
+            params.append(model)
+        if extra:
+            clauses.append(extra)
+        clauses.append("julianday(opened_at) IS NOT NULL")
+        clauses.append("julianday(closed_at) IS NOT NULL")
+        clauses.append("julianday(opened_at) <= julianday(closed_at)")
+        if since_epoch and self._epoch:
+            clauses.append("opened_at >= ?")
+            params.append(self._epoch)
+            clauses.append("closed_at >= ?")
+            params.append(self._epoch)
+        return " AND ".join(clauses), params
+
     def reset_learning(self, epoch: str | None = None) -> dict:
         """Start a new learning epoch: drop every trade-derived learning input and
         cached learning aggregate, and mark every position already open as
@@ -1047,7 +1076,7 @@ class Store:
             base["win_rate"] = (base["wins"] / base["trades"]) if base["trades"] else 0.0
             return base
 
-        base_where, base_params = self._learning_clause()
+        base_where, base_params = self._realized_clause(since_epoch=True)
         with self._lock:
             today_cond = f"{base_where} AND julianday(closed_at) >= julianday(?)"
             old_cond = f"{base_where} AND julianday(closed_at) < julianday(?)"
@@ -1068,7 +1097,7 @@ class Store:
         """Cheap aggregate for the Overview 'today' card (no trade lists)."""
         now = datetime.now(timezone.utc)
         start = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(hours=day_offset_hours)
-        where, base_params = self._learning_clause()
+        where, base_params = self._realized_clause()
         params = tuple(base_params) + (start.isoformat(),)
         with self._lock:
             r = self.conn.execute(
@@ -1246,10 +1275,14 @@ class Store:
         return [dict(r) for r in rows]
 
     def realized_pnl(self, execution_model: str | None = None) -> float:
+        """Realized cash PnL for one execution model (defaults to the store's
+        own model). This is the wallet truth the balance is rebuilt from, so it
+        includes exploration and pre-epoch trades."""
+        where, params = self._realized_clause(execution_model=execution_model)
         with self._lock:
-            where = " WHERE execution_model = ?" if execution_model else ""
-            row = self.conn.execute("SELECT COALESCE(SUM(pnl), 0.0) AS v FROM trades" + where,
-                                    (execution_model,) if execution_model else ()).fetchone()
+            row = self.conn.execute(
+                f"SELECT COALESCE(SUM(pnl), 0.0) AS v FROM trades WHERE {where}", params
+            ).fetchone()
         return float(row["v"] or 0.0)
 
     def wallet_summary(self, starting_equity: float, execution_model: str | None = None) -> dict:

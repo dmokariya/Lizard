@@ -125,7 +125,8 @@ class Dashboard:
     def _pnl_payload(self) -> dict:
         out = self.engine.store.pnl_breakdown(self.engine.s.pnl_day_offset_hours)
         # Lifetime truth is the wallet, not the epoch-filtered breakdown.
-        out["lifetime"] = {"net_pnl": round(self.engine.store.realized_pnl(), 2)}
+        out["lifetime"] = {"net_pnl": round(
+            self.engine.store.realized_pnl(self.engine.execution_model), 2)}
         out["learning_epoch"] = self.engine.store.learning_epoch()
         return out
 
@@ -549,7 +550,7 @@ td.num{font-variant-numeric:tabular-nums}
       <div class="card"><div class="label">Total Equity</div><div class="val" id="c_equity">—</div><div class="sub" id="c_equitySub">—</div></div>
       <div class="card"><div class="label">Day 0 Realized (net)</div><div class="val" id="c_realized">—</div><div class="sub" id="c_realizedSub">since learning epoch · gross — − costs —</div></div>
       <div class="card"><div class="label">Unrealized PnL</div><div class="val" id="c_unrealized">—</div><div class="sub" title="Unrealized is mark vs the actual fill price; realized gross uses the signal reference price">mark vs fill</div></div>
-      <div class="card"><div class="label">Today PnL (net)</div><div class="val" id="c_today">—</div><div class="sub" id="c_todaySub">since UTC midnight (epoch)</div></div>
+      <div class="card"><div class="label">Today PnL (net)</div><div class="val" id="c_today">—</div><div class="sub" id="c_todaySub">closed since UTC midnight · cash (incl. exploration)</div></div>
       <div class="card"><div class="label">Open Positions</div><div class="val" id="c_open">—</div><div class="sub" id="c_openSub">—</div></div>
       <div class="card"><div class="label">Day 0 Trades</div><div class="val" id="c_trades">—</div><div class="sub" id="c_winrate">—</div></div>
       <div class="card"><div class="label">Regime</div><div class="val" id="c_regime">—</div><div class="sub" id="c_regimeSub">drives allocation</div></div>
@@ -1543,13 +1544,13 @@ async function loadPnL(){
   try{ d=await (await fetch('/api/pnl')).json(); }catch(e){ return; }
   const T=d.today||{}, O=d.old||{}, A=d.all||{}, L=d.lifetime||{};
   const cards=[
-    ['Today Net PnL', '$'+pnl(T.net_pnl), fmtInt(T.trades)+' trades · '+((T.win_rate||0)*100).toFixed(1)+'% win', cls(T.net_pnl)],
+    ['Today Net PnL', '$'+pnl(T.net_pnl), fmtInt(T.trades)+' trades · '+((T.win_rate||0)*100).toFixed(1)+'% win · cash (incl. exploration)', cls(T.net_pnl)],
     ['Today Gross PnL', '$'+pnl(T.gross_pnl), 'before charges', cls(T.gross_pnl)],
     ['Today Total Charges', '$'+fmt(T.total_cost), 'fees $'+fmt(T.fees)+' · exec $'+fmt(T.execution_cost)+' · funding $'+fmt(T.funding), 'neg'],
-    ['Epoch (Day 0) Net PnL', '$'+pnl(A.net_pnl), fmtInt(A.trades)+' trades since epoch · '+((A.win_rate||0)*100).toFixed(1)+'% win', cls(A.net_pnl)],
-    ['Epoch Gross PnL', '$'+pnl(A.gross_pnl), 'before charges', cls(A.gross_pnl)],
-    ['Epoch Charges', '$'+fmt(A.total_cost), 'fees $'+fmt(A.fees)+' · exec $'+fmt(A.execution_cost)+' · funding $'+fmt(A.funding), 'neg'],
-    ['Lifetime Net PnL', '$'+pnl(L.net_pnl), 'all closed trades (wallet truth)', cls(L.net_pnl)],
+    ['Since-Reset Net PnL', '$'+pnl(A.net_pnl), fmtInt(A.trades)+' cash trades since the learning reset · '+((A.win_rate||0)*100).toFixed(1)+'% win', cls(A.net_pnl)],
+    ['Since-Reset Gross PnL', '$'+pnl(A.gross_pnl), 'before charges', cls(A.gross_pnl)],
+    ['Since-Reset Charges', '$'+fmt(A.total_cost), 'fees $'+fmt(A.fees)+' · exec $'+fmt(A.execution_cost)+' · funding $'+fmt(A.funding), 'neg'],
+    ['Lifetime Net PnL', '$'+pnl(L.net_pnl), 'all closed trades on this model (wallet truth)', cls(L.net_pnl)],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div>`+
     `<div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
   document.getElementById('pnlCards').innerHTML=cards;

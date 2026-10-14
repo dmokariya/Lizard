@@ -2483,7 +2483,7 @@ class Engine:
             "rejection_counts": self.store.rejection_counts(),
             "health": self.health(),
             "equity": round(self.broker.equity, 2),
-            "realized": round(costs["net_pnl"], 2),
+            "realized": round(self.store.realized_pnl(self.execution_model), 2),
             "unrealized": round(unrealized_total, 2),
             "total_equity": round(self.broker.equity + unrealized_total, 2),
             "open_positions": len(positions),

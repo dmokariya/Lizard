@@ -103,6 +103,44 @@ class LearningVerificationTests(unittest.TestCase):
         self.assertEqual(self.store.pnl_breakdown()["all"]["trades"], 1)
 
 
+class PnlCashVsLearningTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "pnl.db")
+
+    def test_pnl_breakdown_includes_exploration(self):
+        # Cash PnL must count exploration fills; the learning sample must not.
+        s = Store(self.path)
+        expl = fill(client_id="e1")
+        expl.kind = "EXPLORATION"
+        s.record_trade(expl)
+        s.record_trade(fill(client_id="n1"))
+        self.assertEqual(s.pnl_breakdown()["all"]["trades"], 2)
+        self.assertEqual(s.strategy_stats()["MomentumRider"]["trades"], 1)
+        s.close()
+
+    def test_lifetime_reconciles_with_breakdown_all(self):
+        s = Store(self.path)
+        s.record_trade(fill(client_id="a", pnl=3.0))
+        s.record_trade(fill(client_id="b", pnl=-7.0))
+        self.assertAlmostEqual(s.realized_pnl(), s.pnl_breakdown()["all"]["net_pnl"])
+        self.assertAlmostEqual(s.realized_pnl(), -4.0)
+        s.close()
+
+    def test_realized_pnl_is_scoped_to_one_model(self):
+        s = Store(self.path, execution_model="taker_sim")
+        taker = fill(client_id="t1", pnl=5.0)
+        taker.execution_model = "taker_sim"
+        maker = fill(client_id="m1", pnl=-3.0)
+        maker.execution_model = "maker_sim"
+        s.record_trade(taker)
+        s.record_trade(maker)
+        self.assertAlmostEqual(s.realized_pnl(), 5.0)                  # store's model
+        self.assertAlmostEqual(s.realized_pnl("maker_sim"), -3.0)
+        self.assertAlmostEqual(s.pnl_breakdown()["all"]["net_pnl"], 5.0)
+        s.close()
+
+
 class EvidenceModelPinTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
