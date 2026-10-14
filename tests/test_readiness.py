@@ -1,0 +1,126 @@
+import dataclasses
+import os
+import tempfile
+import unittest
+
+from lizard.config import load_settings
+from lizard.engine import Engine
+from lizard.live import LiveBroker
+from lizard.store import Store
+from lizard.strategies import Signal
+from tests.test_live_broker import FakeDesk, mark_live_ready
+
+
+def engine_for(tmp, **over):
+    s = load_settings()
+    kwargs = dict(db_path=os.path.join(tmp, "lizard.db"), live_trading=False,
+                  feed_enabled=False, starting_equity=10_000.0)
+    kwargs.update(over)
+    return Engine(dataclasses.replace(s, **kwargs))
+
+
+class SpreadCalibrationTests(unittest.TestCase):
+    def test_book_spread_stats_measures_quoted_spread(self):
+        tmp = tempfile.mkdtemp()
+        s = Store(os.path.join(tmp, "b.db"))
+        s.record_book_snapshots("2024-01-01T00:00:00+00:00", [
+            {"symbol": "BTCUSD", "best_bid": 100.0, "best_ask": 100.1,
+             "bid_size": 1, "ask_size": 1}])
+        stats = s.book_spread_stats()
+        self.assertGreater(stats["spread_bps"], 9.0)   # (0.1/100.05)*1e4 ≈ 10 bps
+        self.assertEqual(stats["symbols"]["BTCUSD"]["snapshots"], 1)
+        s.close()
+
+    def test_calibration_flags_an_optimistic_sim(self):
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp, spread_bps=1.0)
+        e.store.record_book_snapshots("2024-01-01T00:00:00+00:00", [
+            {"symbol": "BTCUSD", "best_bid": 100.0, "best_ask": 100.5,
+             "bid_size": 1, "ask_size": 1}])
+        cal = e.slippage_calibration()
+        self.assertTrue(cal["optimistic"])            # measured ~50bps > configured 1bps
+        e.close()
+
+
+class EdgeCostGateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.e = engine_for(self.tmp, min_sample_size=5, min_edge_cost_mult=1.5)
+
+    def tearDown(self):
+        self.e.close()
+
+    def test_thin_sample_is_exempt(self):
+        self.e._aggregate_stats = {"S": {"trades": 2, "avg_notional": 100.0,
+                                         "gross_before_cost": -5.0, "total_cost": 3.0}}
+        self.assertTrue(self.e._edge_covers_cost("S")[0])
+
+    def test_edge_below_cost_multiple_is_rejected(self):
+        self.e._aggregate_stats = {"S": {"trades": 10, "avg_notional": 100.0,
+                                         "gross_before_cost": 0.1, "total_cost": 20.0}}
+        ok, why = self.e._edge_covers_cost("S")
+        self.assertFalse(ok)
+        self.assertIn("edge", why)
+
+    def test_edge_above_cost_multiple_passes(self):
+        self.e._aggregate_stats = {"S": {"trades": 10, "avg_notional": 100.0,
+                                         "gross_before_cost": 50.0, "total_cost": 20.0}}
+        self.assertTrue(self.e._edge_covers_cost("S")[0])
+
+    def test_open_records_edge_cost_rejection(self):
+        self.e._aggregate_stats = {"MomentumRider": {
+            "trades": 10, "avg_notional": 100.0, "gross_before_cost": 0.1, "total_cost": 20.0}}
+        sig = Signal("MomentumRider", "BTCUSD", "long", 100.0, 95.0, 110.0, "m")
+        ok = self.e._open("BTCUSD", "MomentumRider", sig,
+                          {"best_bid": 99.9, "best_ask": 100.1}, 1.0, 1.0, regime="trend")
+        self.assertFalse(ok)
+        self.assertGreaterEqual(self.e._funnel.get("edge_cost_rejected", 0), 1)
+
+
+class GoLiveGateTests(unittest.TestCase):
+    def test_not_ready_without_evidence(self):
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp)
+        try:
+            st = e.go_live_status()
+            self.assertFalse(st["ready"])
+            self.assertTrue(st["enforced"])
+            self.assertIn("active_strategy", st["criteria"])
+            self.assertFalse(st["criteria"]["active_strategy"])
+        finally:
+            e.close()
+
+    def test_ready_when_every_criterion_holds(self):
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp)
+        try:
+            e.strategy_view = lambda: [{"name": "X", "state": "active", "benched": False}]
+            e.store.learning_sample = lambda: {"days": 10}
+            e.store.regime_stats = lambda: {("X", "trend"): {"trades": 12},
+                                            ("X", "mean_reversion"): {"trades": 12}}
+            e.walk_forward_latest = lambda: {"strategies": {"X": {"beats_null": True}}}
+            e.store.realized_pnl = lambda *a, **k: 5.0
+            self.assertTrue(e.go_live_status()["ready"])
+        finally:
+            e.close()
+
+
+class CanarySizingTests(unittest.TestCase):
+    def test_live_max_notional_caps_position_size(self):
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp, live_trading=True, live_max_notional=100.0, live_risk_scale=1.0)
+        try:
+            e.broker = LiveBroker(FakeDesk(), e.s)
+            e.broker.equity = 1_000_000.0
+            mark_live_ready(e, "BTCUSD")
+            sig = Signal("MomentumRider", "BTCUSD", "long", 100.0, 95.0, 110.0, "m")
+            ok = e._open("BTCUSD", "MomentumRider", sig,
+                         {"best_bid": 99.9, "best_ask": 100.1}, 1.0, 1.0, regime="trend")
+            self.assertTrue(ok)
+            self.assertLessEqual(e.broker.positions["BTCUSD"].notional, 100.0 * 1.05)
+        finally:
+            e.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

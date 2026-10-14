@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
+import hashlib
 import json
 import logging
 import math
@@ -45,6 +46,16 @@ from .strategies import BaseStrategy
 from .live import LiveBroker
 
 log = logging.getLogger(__name__)
+
+
+def _settings_fingerprint(settings: Settings) -> str:
+    """Short, secret-free fingerprint of a settings snapshot, so a candidate's
+    provenance can be recorded without storing the whole Settings object."""
+    payload = dataclasses.asdict(settings)
+    for secret in ("api_key", "api_secret", "proxy_url", "ws_proxy_url"):
+        payload.pop(secret, None)
+    blob = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode()).hexdigest()[:16]
 
 # Non-terminal states loaded from the durable journal on restart. INTENT is
 # always rolled back in paper (the adapter was never called); in live it is
@@ -93,6 +104,7 @@ class Engine:
         self._regime: str = "neutral"
         self._regime_confidence: float = 0.0
         self._regime_stats: dict[tuple[str, str], dict] = {}
+        self._aggregate_stats: dict[str, dict] = {}
         self._timeframe_stats: dict[tuple[str, str], dict] = {}
         self._tf_weights: dict[tuple[str, str], float] = {}
         self._tuning: dict[object, dict] = {}
@@ -307,6 +319,16 @@ class Engine:
         bt = self._backtest_latest or {}
         return bt.get("walk_forward")
 
+    def _measured_spread_by_sym(self) -> dict[str, float]:
+        """Per-symbol quoted spread (bps) from the book archive, so the replay
+        charges the market's real spread instead of the configured fallback."""
+        try:
+            stats = self.store.book_spread_stats()
+        except Exception:  # noqa: BLE001
+            return {}
+        return {s: v["spread_bps"] for s, v in (stats.get("symbols") or {}).items()
+                if v.get("spread_bps")}
+
     def _backtest_bars(self, symbols: list[str]):
         """History for the replay: one resolution, or every configured timeframe
         for a multi-timeframe replay that matches the live decision path.
@@ -337,7 +359,8 @@ class Engine:
                                    folds=self.s.wfo_folds, fill_mode="taker",
                                    null_seeds=self.s.wfo_null_seeds,
                                    timeframes=self.s.backtest_timeframes or None,
-                                   bars_by_tf=bars_by_tf)
+                                   bars_by_tf=bars_by_tf,
+                                   spread_bps_by_sym=self._measured_spread_by_sym() or None)
             if self.store.learning_epoch() != epoch:
                 log.warning("walk-forward discarded: learning epoch changed mid-run")
                 return {"ok": False, "error": "learning epoch changed mid-run"}
@@ -370,12 +393,15 @@ class Engine:
             bars, bars_by_tf = self._backtest_bars(symbols)
             funding_by_sym = self.market.funding_history_deep(symbols, self.s.backtest_days)
             bt_tfs = self.s.backtest_timeframes or None
+            spread = self._measured_spread_by_sym() or None
             # The maker book is theoretical (fill probability is a prior, not a
             # certainty); always produce the conservative taker book beside it.
             result = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
-                                  fill_mode="maker", timeframes=bt_tfs, bars_by_tf=bars_by_tf)
+                                  fill_mode="maker", timeframes=bt_tfs, bars_by_tf=bars_by_tf,
+                                  spread_bps_by_sym=spread)
             taker = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
-                                 fill_mode="taker", timeframes=bt_tfs, bars_by_tf=bars_by_tf)
+                                 fill_mode="taker", timeframes=bt_tfs, bars_by_tf=bars_by_tf,
+                                 spread_bps_by_sym=spread)
             result["execution_model"] = "maker_sim"
             result["theoretical"] = True
             taker["execution_model"] = "taker_sim"
@@ -393,7 +419,8 @@ class Engine:
                 result["walk_forward"] = run_walk_forward(
                     self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
                     folds=self.s.wfo_folds, fill_mode="taker",
-                    null_seeds=self.s.wfo_null_seeds, timeframes=bt_tfs, bars_by_tf=bars_by_tf)
+                    null_seeds=self.s.wfo_null_seeds, timeframes=bt_tfs, bars_by_tf=bars_by_tf,
+                    spread_bps_by_sym=spread)
             except Exception as exc:  # noqa: BLE001
                 log.warning("walk-forward failed: %s", exc)
             self.store.save_backtest(
@@ -962,12 +989,25 @@ class Engine:
         except ValueError:
             return
         risk_frac = abs(ref - stop) / ref if ref > 0 else 0.0
+        tuned = self._tuned_settings(name)
+        # Store only what forward scoring needs plus a settings fingerprint, not
+        # the whole Settings dump (which bloated candidates to ~3.7 KB each).
+        spec = {
+            "version": MODEL_VERSION, "model": self.execution_model,
+            "timeframe": getattr(sig, "timeframe", "universe"),
+            "exit_resolution": tuned.exit_resolution,
+            "max_holding_hours": tuned.max_holding_hours,
+            "funding_holding_hours": tuned.funding_holding_hours,
+            "funding_interval_hours": tuned.funding_interval_hours,
+            "trail_trigger_r": tuned.trail_trigger_r,
+            "trail_distance_r": tuned.trail_distance_r,
+            "settings_hash": _settings_fingerprint(tuned),
+        }
         self._pass_candidates.append({
             "at": now.isoformat(), "strategy": name, "symbol": sym, "side": side,
             "regime": regime or self._regime, "entry_ref": ref, "stop_price": stop,
             "target_price": target,
-            "execution_spec": json.dumps({"version": MODEL_VERSION, "model": self.execution_model,
-                "timeframe": getattr(sig, "timeframe", "universe"), "settings": dataclasses.asdict(self._tuned_settings(name)) | {"api_key": "", "api_secret": "", "proxy_url": "", "ws_proxy_url": ""}}),
+            "execution_spec": json.dumps(spec),
             "qty": int(qty), "notional": float(notional), "kind": kind,
             "accepted": 1 if accepted else 0,
             "reject_reason": reason or ("accepted" if accepted else ""),
@@ -1014,7 +1054,19 @@ class Engine:
         if spec.get("version") != MODEL_VERSION:
             return None, "legacy"
         try:
-            settings = Settings(**spec["settings"])
+            stored = spec.get("settings")
+            if isinstance(stored, dict):
+                settings = Settings(**stored)  # legacy full-Settings candidate
+            else:
+                settings = dataclasses.replace(
+                    self.s,
+                    exit_resolution=spec.get("exit_resolution", self.s.exit_resolution),
+                    max_holding_hours=spec.get("max_holding_hours", self.s.max_holding_hours),
+                    funding_holding_hours=spec.get("funding_holding_hours", self.s.funding_holding_hours),
+                    funding_interval_hours=spec.get("funding_interval_hours", self.s.funding_interval_hours),
+                    trail_trigger_r=spec.get("trail_trigger_r", self.s.trail_trigger_r),
+                    trail_distance_r=spec.get("trail_distance_r", self.s.trail_distance_r),
+                )
             entry = float(row["entry_ref"])
             hold = settings.funding_holding_hours if row["strategy"] == "FundingFarmer" else settings.max_holding_hours
             deadline = at + hold * 3600
@@ -1362,6 +1414,7 @@ class Engine:
         regime_stats = self.store.regime_stats()
         self._regime_stats = regime_stats
         aggregate_stats = self.store.strategy_stats()
+        self._aggregate_stats = aggregate_stats
         self._timeframe_stats = self.store.timeframe_stats()
         self._tf_weights = timeframe_multipliers(self._timeframe_stats, s)
         allocations = self._allocations(regime_stats, aggregate_stats)
@@ -1386,7 +1439,18 @@ class Engine:
             self._derisked = False
             log.info("DERISK cleared: new entries resumed")
 
-        if self.trading_enabled and not soft_breach:
+        # Live capital is gated on demonstrated, cost-surviving evidence. Exits
+        # and reconciliation keep running regardless; only new live entries stop.
+        go_live_blocked = False
+        if self.s.live_trading and self.s.require_go_live_gate:
+            gate = self.go_live_status()
+            if not gate["ready"]:
+                go_live_blocked = True
+                self._bump("go_live_blocked")
+                log.warning("GO-LIVE GATE: live entries blocked — unmet: %s",
+                            ", ".join(k for k, v in gate["criteria"].items() if not v))
+
+        if self.trading_enabled and not soft_breach and not go_live_blocked:
             # Every strategy is allowed to take trades. Learning state only scales
             # risk (`weight`); the one hard gate is the null-prior bench for
             # strategies whose backtest expectancy is reliably worse than random
@@ -1815,6 +1879,13 @@ class Engine:
                                           f"{self.s.min_risk_cost_mult}x round-trip cost")
             note(False, "cost_rejected")
             return False
+        if name != "RandomScout" and kind != "EXPLORATION":
+            ok_edge, why_edge = self._edge_covers_cost(name)
+            if not ok_edge:
+                self._bump("edge_cost_rejected")
+                self._record_rejection("edge_cost_rejected", name, sig, detail=why_edge)
+                note(False, "edge_cost_rejected")
+                return False
         try:
             stop, target = geometry(sig, ref)
         except ValueError as exc:
@@ -1829,8 +1900,15 @@ class Engine:
         # Exploration is always sized at the small exploration weight.
         if kind == "EXPLORATION":
             weight = min(weight, s.explore_weight)
+        # Canary: live capital starts at a fraction of the paper risk until live
+        # evidence matches paper (exploration is already at the floor weight and
+        # gated separately, so it is not scaled again).
+        if s.live_trading and kind != "EXPLORATION":
+            weight *= s.live_risk_scale
         risk_pct = min(max(s.risk_pct * weight, 0.0), s.risk_cap_pct)
         qty = self.broker.size_contracts(ref, stop, cv, risk_pct)
+        if s.live_trading and s.live_max_notional > 0:
+            qty = min(qty, int(s.live_max_notional / (cv * ref)) if cv * ref > 0 else 0)
         if qty <= 0:
             self._bump("capacity_rejected")
             self._record_rejection("capacity_rejected", name, sig, detail="no notional room")
@@ -2204,6 +2282,79 @@ class Engine:
             })
         return strategies
 
+    def _edge_covers_cost(self, name: str) -> tuple[bool, str]:
+        """Cost-aware entry gate: the strategy's realised gross edge per trade
+        must clear its own realised round-trip cost by `min_edge_cost_mult`.
+        Skipped until there is an adequate sample (learning must not be starved)."""
+        k = self.s.min_edge_cost_mult
+        if k <= 0:
+            return True, ""
+        st = self._aggregate_stats.get(name) or {}
+        trades = st.get("trades", 0)
+        if trades < self.s.min_sample_size:
+            return True, ""
+        avg_notional = st.get("avg_notional", 0.0) or 0.0
+        if avg_notional <= 0:
+            return True, ""
+        gross_frac = (st.get("gross_before_cost", 0.0) / trades) / avg_notional
+        cost_frac = (st.get("total_cost", 0.0) / trades) / avg_notional
+        if cost_frac <= 0:
+            return True, ""
+        if gross_frac <= k * cost_frac:
+            return False, f"edge {gross_frac * 100:.3f}% <= {k:g}x cost {cost_frac * 100:.3f}%"
+        return True, ""
+
+    def slippage_calibration(self) -> dict:
+        """Configured vs measured execution cost. `optimistic` means the sim is
+        charging a tighter spread than the market actually quoted (its PnL is
+        therefore flattering)."""
+        measured = self.store.book_spread_stats()
+        m = measured.get("spread_bps") or 0.0
+        snaps = measured.get("snapshots") or 0
+        return {
+            "configured_spread_bps": self.s.spread_bps,
+            "configured_slippage_bps": self.s.slippage_bps,
+            "measured_spread_bps": m,
+            "measured_snapshots": snaps,
+            "optimistic": bool(snaps) and self.s.spread_bps < m,
+            "symbols": measured.get("symbols", {}),
+        }
+
+    def go_live_status(self) -> dict:
+        """Evidence criteria that must hold before live capital is armed. Each
+        is a hard requirement; the engine blocks new live entries while any is
+        unmet (exits still run). Surfaced on the dashboard so it is never a
+        mystery why live is quiet."""
+        strategies = self.strategy_view()
+        active = [s["name"] for s in strategies if s["state"] == "active" and not s["benched"]]
+        sample = self.store.learning_sample()
+        regime_stats = self.store.regime_stats()
+        regimes_covered = len({reg for (_n, reg), st in regime_stats.items()
+                               if (st.get("trades") or 0) >= self.s.min_sample_size})
+        wfo = self.walk_forward_latest() or {}
+        beats_null = any(bool((st or {}).get("beats_null"))
+                         for st in (wfo.get("strategies") or {}).values())
+        realized = self.store.realized_pnl(self.execution_model)
+        criteria = {
+            "active_strategy": bool(active),
+            "sample_days": (sample.get("days") or 0) >= self.s.promotion_days,
+            "regimes_covered": regimes_covered >= 2,
+            "walk_forward_beats_null": beats_null,
+            "paper_pnl_positive": realized > 0,
+        }
+        if self.s.live_trading:
+            criteria["preflight_ok"] = bool(self.live_preflight().get("ready"))
+        return {
+            "ready": all(criteria.values()),
+            "criteria": criteria,
+            "active_strategies": active,
+            "regimes_covered": regimes_covered,
+            "realized_pnl": round(realized, 2),
+            "required_days": self.s.promotion_days,
+            "enforced": bool(self.s.require_go_live_gate),
+            "canary_risk_scale": self.s.live_risk_scale,
+        }
+
     def _questions(self, costs: dict, excursions: dict, strategies: list[dict]) -> list[dict]:
         """Open questions the user can answer to help the app improve."""
         q: list[dict] = []
@@ -2329,6 +2480,8 @@ class Engine:
             "reconcile_conflicts": conflicts,
             "external_positions": external,
             "live_preflight": self.live_preflight(),
+            "go_live": self.go_live_status(),
+            "slippage_calibration": self.slippage_calibration(),
             "equity": round(self.broker.equity, 2),
             "total_equity": round(equity, 2),
             "peak_equity": round(self._peak_equity, 2),

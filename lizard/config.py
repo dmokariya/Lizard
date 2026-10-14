@@ -113,6 +113,17 @@ class Settings:
     # (fees + slippage + spread), so trades too small to overcome costs are skipped.
     reentry_cooldown_min: int = 15
     min_risk_cost_mult: float = 8.0
+    # Cost-aware edge gate. A strategy that already has an adequate sample must
+    # show a realised gross edge per trade that clears its own realised
+    # round-trip cost by this multiple, or it is refused new entries. 0 = off.
+    min_edge_cost_mult: float = 1.5
+    # Go-live gate: refuse new LIVE entries until the evidence criteria are met
+    # (see Engine.go_live_status). Paper/live-shared management is unaffected.
+    require_go_live_gate: bool = True
+    # Canary sizing for live capital: scale live risk and cap live notional so
+    # the first live trades stay small until live evidence matches paper.
+    live_risk_scale: float = 0.05
+    live_max_notional: float = 0.0
 
     # Universe.
     universe_size: int = 50
@@ -345,6 +356,10 @@ def load_settings() -> Settings:
         trail_trigger_r=_env_float("LIZARD_TRAIL_TRIGGER_R", base_default("trail_trigger_r")),
         trail_distance_r=_env_float("LIZARD_TRAIL_DISTANCE_R", base_default("trail_distance_r")),
         min_risk_cost_mult=_env_float("LIZARD_MIN_RISK_COST_MULT", base_default("min_risk_cost_mult")),
+        min_edge_cost_mult=_env_float("LIZARD_MIN_EDGE_COST_MULT", base_default("min_edge_cost_mult")),
+        require_go_live_gate=_env_bool("LIZARD_REQUIRE_GO_LIVE_GATE", base_default("require_go_live_gate")),
+        live_risk_scale=_env_float("LIZARD_LIVE_RISK_SCALE", base_default("live_risk_scale")),
+        live_max_notional=_env_float("LIZARD_LIVE_MAX_NOTIONAL", base_default("live_max_notional")),
         reentry_cooldown_min=_env_int("LIZARD_REENTRY_COOLDOWN_MIN", base_default("reentry_cooldown_min")),
         min_sample_size=_env_int("LIZARD_MIN_SAMPLE_SIZE", base_default("min_sample_size")),
         promotion_days=_env_int("LIZARD_PROMOTION_DAYS", base_default("promotion_days")),

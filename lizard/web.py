@@ -1307,6 +1307,20 @@ function renderHealth(h, fn, d){
       d.exploration_live_enabled?'random entries would receive live capital'
         :'live random entries blocked; paper exploration still runs',
       d.exploration_live_enabled?'warn':''],
+    ['Go-live gate', (h.go_live&&h.go_live.enforced)?(h.go_live.ready?'READY':'BLOCKED'):'off',
+      (h.go_live&&h.go_live.enforced)
+        ? (h.go_live.ready
+            ? ('active: '+((h.go_live.active_strategies||[]).join(', ')||'—'))
+            : ('unmet: '+(Object.entries(h.go_live.criteria||{}).filter(x=>!x[1]).map(x=>esc(x[0])).join(', ')||'—')))
+        : 'live entries are not gated by evidence',
+      (h.go_live&&h.go_live.enforced)?(h.go_live.ready?'pos':'neg'):''],
+    ['Spread calibration', 'cfg '+fmt((h.slippage_calibration||{}).configured_spread_bps)+'bps',
+      ((h.slippage_calibration||{}).measured_snapshots)
+        ? ('measured '+fmt(h.slippage_calibration.measured_spread_bps)+'bps over '+
+           fmtInt(h.slippage_calibration.measured_snapshots)+' quotes'+
+           (h.slippage_calibration.optimistic?' — sim spread is optimistic':''))
+        : 'no book archive yet',
+      (h.slippage_calibration||{}).optimistic?'neg':''],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div>`+
     `<div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
   box.innerHTML=cards;
@@ -1776,6 +1790,8 @@ const FUNNEL_MEANING={
   evaluation_error:'Strategy generate() raised — see logs',
   regime_rejected:'Suppressed outside its regime', cooldown_rejected:'Signal blocked by re-entry cooldown',
   cost_rejected:'Stop too tight vs round-trip cost', risk_rejected:'Per-trade risk/position cap',
+  edge_cost_rejected:'Strategy edge does not clear its cost multiple',
+  go_live_blocked:'Live entries blocked by the go-live evidence gate',
   preflight_rejected:'Live readiness gate blocked the entry',
   symbol_conflict:'Signal on a symbol already held', not_selected:'Lost symbol selection to another strategy',
   capacity_rejected:'Book capacity / leverage full',
@@ -1790,7 +1806,7 @@ async function loadFunnel(){
   try{ d=await (await fetch('/api/funnel')).json(); }catch(e){ return; }
   const cur=d.current||{}, life=d.lifetime||{};
   const order=['universe_raw','universe_operational','universe_above_turnover','universe','valid_data','strategy_evaluations','signals','eligible','intents','submitted','acknowledged','filled','closed',
-    'no_signal','evaluation_error','regime_rejected','cooldown_rejected','cost_rejected','risk_rejected','preflight_rejected','symbol_conflict','not_selected','capacity_rejected','duplicate_rejected','exploration_rejected','rejected','submission_uncertain','unknown_pending'];
+    'no_signal','evaluation_error','regime_rejected','cooldown_rejected','cost_rejected','edge_cost_rejected','go_live_blocked','risk_rejected','preflight_rejected','symbol_conflict','not_selected','capacity_rejected','duplicate_rejected','exploration_rejected','rejected','submission_uncertain','unknown_pending'];
   const rows=order.map(k=>`<tr><td>${esc(k.replace(/_/g,' '))}</td>`+
     `<td class="num">${fmtInt(cur[k]||0)}</td><td class="num">${fmtInt(life[k]||0)}</td>`+
     `<td class="reason">${esc(FUNNEL_MEANING[k]||'')}</td></tr>`).join('');

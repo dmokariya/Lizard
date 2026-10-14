@@ -10,6 +10,12 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+# Bounded retention for the high-churn audit tables. Trades/positions are kept
+# forever (wallet + audit), but lifecycle events and per-strategy evidence
+# appraisals are capped so long-running operation cannot grow the DB unbounded.
+_ORDER_EVENT_LIMIT = 50000
+_EDGE_STATE_HISTORY_LIMIT = 500
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -363,10 +369,12 @@ class Store:
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
-        # WAL + FULL sync make the lifecycle journal survive a crash mid-write,
-        # which is what lets a restart reconcile rather than guess.
+        # WAL + NORMAL sync keeps the lifecycle journal consistent across an
+        # application crash (only an OS/power loss can drop the last commits, and
+        # the DB stays valid). FULL fsyncs every commit, which is much slower
+        # under the per-pass write load.
         self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=FULL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(_SCHEMA)
         self._migrate()
         self.conn.commit()
@@ -375,6 +383,45 @@ class Store:
         self._fix_funding_scale()
         self._backfill_learning_eligibility()
         self._ensure_learning_model()
+        self._compact_candidate_specs()
+
+    def _compact_candidate_specs(self) -> None:
+        """One-time: rewrite candidate execution specs that embedded the whole
+        Settings object (~3.7 KB each, ~89 MB in a day of data) down to the six
+        fields the forward scorer actually reads, plus provenance. Idempotent via
+        a meta flag; VACUUMs once to reclaim the freed pages."""
+        if self.get_meta("candidate_spec_compacted") == "1":
+            return
+        keep = ("version", "model", "timeframe")
+        slim_keys = ("exit_resolution", "max_holding_hours", "funding_holding_hours",
+                     "funding_interval_hours", "trail_trigger_r", "trail_distance_r")
+        rows = self.conn.execute(
+            "SELECT id, execution_spec FROM candidates"
+            " WHERE execution_spec LIKE '%\"settings\"%'").fetchall()
+        changed = 0
+        for r in rows:
+            try:
+                spec = json.loads(r["execution_spec"])
+            except (TypeError, ValueError):
+                continue
+            settings = spec.get("settings") if isinstance(spec, dict) else None
+            if not isinstance(settings, dict):
+                continue
+            slim = {k: spec[k] for k in keep if k in spec}
+            for k in slim_keys:
+                if k in settings:
+                    slim[k] = settings[k]
+            self.conn.execute("UPDATE candidates SET execution_spec = ? WHERE id = ?",
+                              (json.dumps(slim), r["id"]))
+            changed += 1
+        self.set_meta("candidate_spec_compacted", "1")
+        self.conn.commit()
+        if changed:
+            log.warning("compacted %d legacy candidate execution specs", changed)
+            try:
+                self.conn.execute("VACUUM")
+            except Exception as exc:  # noqa: BLE001
+                log.debug("post-compaction VACUUM skipped: %s", exc)
 
     def _ensure_learning_model(self) -> None:
         """Pin the evidence model the current learning run accumulates under.
@@ -722,13 +769,20 @@ class Store:
             ).fetchone()
         return float(row["v"] or 0.0)
 
-    def log_event(self, client_id: str, state: str, detail: str = "") -> None:
+    def log_event(self, client_id: str, state: str, detail: str = "",
+                  limit: int = _ORDER_EVENT_LIMIT) -> None:
         at = datetime.now(timezone.utc).isoformat()
         with self._lock:
             self.conn.execute(
                 "INSERT INTO order_events (client_id, at, state, detail) VALUES (?,?,?,?)",
                 (client_id, at, state, detail),
             )
+            if limit > 0:
+                self.conn.execute(
+                    "DELETE FROM order_events WHERE id NOT IN"
+                    " (SELECT id FROM order_events ORDER BY id DESC LIMIT ?)",
+                    (limit,),
+                )
             self.conn.commit()
 
     def order_events(self, client_id: str | None = None, limit: int = 200) -> list[dict]:
@@ -1361,6 +1415,28 @@ class Store:
                 ).fetchall()
         return [dict(r) for r in rows]
 
+    def book_spread_stats(self, max_snapshots: int = 5000) -> dict:
+        """Measured quoted spread (bps) from the top-of-book archive, overall and
+        per symbol. Used to check whether the configured spread/slippage the sim
+        charges is optimistic versus what the market actually quoted."""
+        rows = self.book_snapshots(limit=max_snapshots)
+        acc: dict[str, list[float]] = {}
+        for r in rows:
+            bid = float(r.get("best_bid") or 0.0)
+            ask = float(r.get("best_ask") or 0.0)
+            if bid <= 0 or ask <= bid:
+                continue
+            mid = (bid + ask) / 2.0
+            a = acc.setdefault(r["symbol"], [0.0, 0.0])
+            a[0] += (ask - bid) / mid * 10_000.0
+            a[1] += 1.0
+        symbols = {s: {"snapshots": int(v[1]), "spread_bps": round(v[0] / v[1], 2)}
+                   for s, v in acc.items() if v[1]}
+        total_n = sum(int(v[1]) for v in acc.values())
+        total_v = sum(v[0] for v in acc.values())
+        return {"snapshots": total_n, "spread_bps": round(total_v / total_n, 2) if total_n else 0.0,
+                "symbols": symbols}
+
     # ---- opportunity funnel + rejected-signal evidence ----
 
     def record_funnel(self, counts: dict, limit: int = 500) -> None:
@@ -1541,7 +1617,8 @@ class Store:
                 "SELECT COUNT(*) AS n FROM candidates WHERE accepted = 1").fetchone()["n"]
         return {"candidates": total, "resolved": resolved, "accepted": accepted}
 
-    def save_edge_state(self, strategy: str, result: dict, multiplier: float) -> None:
+    def save_edge_state(self, strategy: str, result: dict, multiplier: float,
+                        limit: int = _EDGE_STATE_HISTORY_LIMIT) -> None:
 
         with self._lock:
             row = self.conn.execute(
@@ -1559,6 +1636,12 @@ class Store:
                  float(result.get("max_drawdown") or 0.0), float(result.get("oos_expectancy") or 0.0),
                  result.get("reason"), json.dumps(result)),
             )
+            if limit > 0:
+                self.conn.execute(
+                    "DELETE FROM edge_states WHERE strategy = ? AND id NOT IN"
+                    " (SELECT id FROM edge_states WHERE strategy = ? ORDER BY id DESC LIMIT ?)",
+                    (strategy, strategy, limit),
+                )
             self.conn.commit()
 
     def edge_states(self) -> dict[str, dict]:

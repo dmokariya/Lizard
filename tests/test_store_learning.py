@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -138,6 +139,48 @@ class PnlCashVsLearningTests(unittest.TestCase):
         self.assertAlmostEqual(s.realized_pnl(), 5.0)                  # store's model
         self.assertAlmostEqual(s.realized_pnl("maker_sim"), -3.0)
         self.assertAlmostEqual(s.pnl_breakdown()["all"]["net_pnl"], 5.0)
+        s.close()
+
+
+class AuditRetentionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "ret.db")
+
+    def test_order_events_are_pruned_to_the_limit(self):
+        s = Store(self.path)
+        for i in range(5):
+            s.log_event(f"c{i}", "OPEN", limit=3)
+        ev = s.order_events(limit=100)
+        self.assertEqual(len(ev), 3)
+        self.assertEqual(ev[0]["client_id"], "c4")  # newest first
+        s.close()
+
+    def test_edge_state_history_is_pruned_per_strategy(self):
+        s = Store(self.path)
+        for i in range(5):
+            s.save_edge_state("S", {"state": "learning", "samples": i}, 1.0, limit=3)
+        self.assertEqual(len(s.edge_state_history("S", limit=100)), 3)
+        s.close()
+
+    def test_legacy_candidate_specs_are_compacted(self):
+        s = Store(self.path)
+        legacy = json.dumps({
+            "version": "execution_v2", "model": "taker_sim", "timeframe": "15m",
+            "settings": {"exit_resolution": "5m", "max_holding_hours": 8,
+                         "funding_holding_hours": 12, "funding_interval_hours": 8,
+                         "trail_trigger_r": 0.0, "trail_distance_r": 0.0,
+                         "api_key": "SECRET", "api_secret": "SECRET"}})
+        s.record_candidates([{"at": "2024-01-01T00:00:00+00:00", "strategy": "S",
+                              "symbol": "BTCUSD", "side": "long", "execution_spec": legacy}])
+        s.set_meta("candidate_spec_compacted", "0")
+        s._compact_candidate_specs()
+        raw = s.conn.execute("SELECT execution_spec FROM candidates").fetchone()["execution_spec"]
+        spec = json.loads(raw)
+        self.assertNotIn("settings", spec)
+        self.assertNotIn("SECRET", raw)
+        self.assertEqual(spec["exit_resolution"], "5m")
+        self.assertEqual(spec["max_holding_hours"], 8)
         s.close()
 
 

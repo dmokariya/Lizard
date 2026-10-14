@@ -20,6 +20,15 @@ def exec_spec(**over):
                        "timeframe": "15m", "settings": base})
 
 
+def slim_spec(**over):
+    base = {"exit_resolution": "5m", "max_holding_hours": 4.0, "funding_holding_hours": 4.0,
+            "funding_interval_hours": 8.0, "trail_trigger_r": 2.5, "trail_distance_r": 1.5,
+            "version": MODEL_VERSION, "model": "taker_sim", "timeframe": "15m",
+            "settings_hash": "deadbeef"}
+    base.update(over)
+    return json.dumps(base)
+
+
 def five_min_bars(start_ts, n=48, price=100.0, step=0.0):
     return [{"time": start_ts + 300 * (i + 1), "open": price + i * step,
              "high": price + i * step + 0.5, "low": price + i * step - 0.5,
@@ -262,6 +271,21 @@ class EngineResearchTests(unittest.TestCase):
                                     True, "accepted")
         self.engine._flush_candidates()
         self.assertEqual(self.engine.store.candidate_summary()["candidates"], 1)
+        stored = self.engine.store.conn.execute(
+            "SELECT execution_spec FROM candidates ORDER BY id DESC LIMIT 1").fetchone()
+        spec = json.loads(stored["execution_spec"])
+        self.assertNotIn("settings", spec)          # slim, not the whole Settings dump
+        self.assertIn("settings_hash", spec)
+
+    def test_forward_outcome_resolves_slim_spec(self):
+        at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        bars = five_min_bars(at.timestamp(), price=100.0, step=0.5)
+        row = {"at": at.isoformat(), "strategy": "MomentumRider", "symbol": "BTCUSD",
+               "side": "long", "entry_ref": 100.0, "stop_price": 90.0, "target_price": 110.0,
+               "cost_frac": 0.001, "funding_rate": 0.0, "execution_spec": slim_spec()}
+        out, status = self.engine._forward_outcome(row, bars)
+        self.assertEqual(status, "resolved")
+        self.assertGreater(out["fwd_1h"], 0)
 
     def test_forward_outcome_is_direction_adjusted(self):
         at = datetime(2026, 1, 1, tzinfo=timezone.utc)
