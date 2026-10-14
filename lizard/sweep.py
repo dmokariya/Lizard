@@ -234,7 +234,8 @@ def _null_signal(name: str, symbol: str, bars: list[dict], settings, rng=None) -
 
 def _null_walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at,
                              per_strategy, per_regime, broker,
-                             spread_bps_by_sym: dict[str, float] | None = None) -> None:
+                             spread_bps_by_sym: dict[str, float] | None = None,
+                             resolution: str | None = None) -> None:
     """Copy of bt._walk_cross_section with the momentum ranks shuffled: identical
     sizing, exits and regime gates, zero information in the picks."""
     name = "CrossSection"
@@ -244,6 +245,7 @@ def _null_walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at,
     ref_bars = bars_by_sym.get(ref_sym) if ref_sym else []
     if not ref_bars:
         return
+    tf_secs = bt.RES_SECONDS.get(resolution or settings.context_timeframe, 3600)
     idx: dict[str, dict[float, int]] = {}
     closes: dict[str, list[float]] = {}
     atrs: dict[str, list[float]] = {}
@@ -256,7 +258,8 @@ def _null_walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at,
     free_after: dict[str, float] = {}
     for b in ref_bars:
         t = float(b["time"])
-        reg = regime_at(t)
+        entry_ts = t + tf_secs
+        reg = regime_at(entry_ts)
         if reg == "neutral" or reg not in cls.regimes:
             continue
         scored: list[tuple[float, str, float, float, float]] = []
@@ -279,7 +282,7 @@ def _null_walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at,
                 [(sym, "short", entry, entry + settings.atr_stop_mult * a, cv)
                  for _, sym, entry, a, cv in scored[-k:]]
         for sym, side, entry, stop, cv in picks:
-            if t <= free_after.get(sym, float("-inf")):
+            if entry_ts <= free_after.get(sym, float("-inf")):
                 continue
             if entry <= 0 or stop <= 0 or entry == stop:
                 continue
@@ -292,7 +295,7 @@ def _null_walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at,
             bars_sym = bars_by_sym.get(sym) or []
             pos = broker.open(sym, name, side, qty, entry, stop, target, cv, "null random",
                               half_spread=half_spread, funding_rate=0.0)
-            exit_ref, reason, best, worst, exit_t = bt._scan_exit(pos, bars_sym, t, settings,
+            exit_ref, reason, best, worst, exit_t = bt._scan_exit(pos, bars_sym, entry_ts, settings,
                                                                   settings.max_holding_hours)
             free_after[sym] = exit_t if exit_t is not None else float("inf")
             if exit_ref is None:

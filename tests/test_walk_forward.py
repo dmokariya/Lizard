@@ -89,6 +89,47 @@ class WalkForwardTests(unittest.TestCase):
         self.assertNotIn("per_fold", mr)
 
 
+class EntryTimingTests(unittest.TestCase):
+    def test_cross_section_does_not_exit_on_the_entry_bar(self):
+        # The decision is made on the context bar's close, so the entry bar's
+        # own range (which may pierce the stop) must not be scanned for exits.
+        # Regression: _walk_cross_section used the bar's OPEN time as the entry
+        # timestamp, letting the same bar stop the trade out with hindsight.
+        t0 = 1_700_000_000
+        base = 100.0
+
+        def bars_for(closes):
+            out = []
+            for i, c in enumerate(closes):
+                out.append({"time": t0 + i * 3600, "open": c, "high": c + 0.5,
+                            "low": c - 0.5, "close": c, "volume": 1.0})
+            # Entry bar (index 4) pierces a stop placed just below its close.
+            out[4]["high"] = base + 0.5
+            out[4]["low"] = base - 1.5
+            return out
+
+        a = bars_for([100, 100, 105, 105, base, base, base, base, base, base, base, base])
+        b = bars_for([100, 100, 95, 95, base, base, base, base, base, base, base, base])
+        s = dataclasses.replace(
+            load_settings(), cross_sectional_k=1, cross_sectional_lookback=2,
+            atr_period=3, atr_stop_mult=1.0, min_risk_cost_mult=0.0,
+            context_timeframe="1h", max_holding_hours=2.0)
+        specs = {"A": {"contract_value": 1.0}, "B": {"contract_value": 1.0}}
+        per_strategy, per_regime = {}, {}
+        broker = backtest.PaperBroker(dataclasses.replace(s, fill_mode="taker"),
+                                      starting_equity=1_000_000.0)
+        broker.funding_by_sym = {}
+        backtest._walk_cross_section(
+            ["A", "B"], {"A": a, "B": b}, s, specs,
+            lambda t: "mean_reversion", per_strategy, per_regime, broker,
+            resolution="1h")
+        rows = [r for r in per_strategy.get("CrossSection", []) if r["symbol"] == "A"]
+        self.assertTrue(rows, "expected a long-A candidate to trade")
+        for r in rows:
+            self.assertGreater(r["closed_at"], r["opened_at"])
+            self.assertNotEqual(r["reason"], "stop")
+
+
 class EngineWalkForwardTests(unittest.TestCase):
     def test_run_walk_forward_persists_and_survives_restart(self):
         tmp = tempfile.mkdtemp()

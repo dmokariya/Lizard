@@ -236,7 +236,8 @@ def _atr_series(bars: list[dict], period: int) -> list[float]:
 
 def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Settings, specs: dict,
                         regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker,
-                        spread_bps_by_sym: dict[str, float] | None = None) -> None:
+                        spread_bps_by_sym: dict[str, float] | None = None,
+                        resolution: str | None = None) -> None:
     name = "CrossSection"
     cls = STRATEGIES[name]
     lb = settings.cross_sectional_lookback
@@ -244,6 +245,7 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
     ref_bars = bars_by_sym.get(ref_sym) if ref_sym else []
     if not ref_bars:
         return
+    tf_secs = RES_SECONDS.get(resolution or settings.context_timeframe, 3600)
     idx: dict[str, dict[float, int]] = {}
     closes: dict[str, list[float]] = {}
     atrs: dict[str, list[float]] = {}
@@ -256,7 +258,11 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
     free_after: dict[str, float] = {}
     for b in ref_bars:
         t = float(b["time"])
-        reg = regime_at(t)
+        # The decision is made on this bar's close (t + tf_secs); the entry bar
+        # must then be excluded from the exit scan or its own range would be
+        # read before the fill could have happened.
+        entry_ts = t + tf_secs
+        reg = regime_at(entry_ts)
         if reg == "neutral" or reg not in cls.regimes:
             continue
         scored: list[tuple[float, str, float, float, float]] = []
@@ -280,21 +286,24 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
                 [(sym, "short", entry, entry + settings.atr_stop_mult * a, cv)
                  for _, sym, entry, a, cv in scored[-k:]]
         for sym, side, entry, stop, cv in picks:
-            if t <= free_after.get(sym, float("-inf")):
+            if entry_ts <= free_after.get(sym, float("-inf")):
                 continue
             if entry <= 0 or stop <= 0 or entry == stop:
+                continue
+            dist = abs(entry - stop)
+            if settings.min_risk_cost_mult > 0 and \
+                    dist / entry < settings.min_risk_cost_mult * _round_trip(settings, (spread_bps_by_sym or {}).get(sym)):
                 continue
             qty = int(settings.backtest_notional / (cv * entry))
             if qty < 1:
                 continue
-            dist = abs(entry - stop)
             target = entry + settings.reward_risk * dist if side == "long" else entry - settings.reward_risk * dist
             half_spread = _half_spread(entry, settings, (spread_bps_by_sym or {}).get(sym))
             bars_sym = bars_by_sym.get(sym) or []
             pos = broker.open(sym, name, side, qty, entry, stop, target, cv, "relative momentum",
                               half_spread=half_spread, funding_rate=0.0)
-            pos.opened_at = datetime.fromtimestamp(t, timezone.utc).isoformat()
-            exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars_sym, t, settings, settings.max_holding_hours)
+            pos.opened_at = datetime.fromtimestamp(entry_ts, timezone.utc).isoformat()
+            exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars_sym, entry_ts, settings, settings.max_holding_hours)
             free_after[sym] = exit_t if exit_t is not None else float("inf")
             if exit_ref is None:
                 continue
@@ -314,7 +323,7 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
 def _walk_funding_carry(symbols: list[str], bars_by_sym: dict, funding_by_sym: dict, settings: Settings,
                         specs: dict, regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker,
                         spread_bps_by_sym: dict[str, float] | None = None,
-                        null: bool = False, rng=None) -> None:
+                        null: bool = False, rng=None, resolution: str | None = None) -> None:
     """Market-neutral funding carry: rank the universe by funding as of each bar,
     short the highest and long the lowest, hold to the max horizon."""
     name = "FundingCarry"
@@ -323,6 +332,7 @@ def _walk_funding_carry(symbols: list[str], bars_by_sym: dict, funding_by_sym: d
     ref_bars = bars_by_sym.get(ref_sym) if ref_sym else []
     if not ref_bars or not funding_by_sym:
         return
+    tf_secs = RES_SECONDS.get(resolution or settings.context_timeframe, 3600)
     f_times = {s: [float(t) for t, _ in (funding_by_sym.get(s) or [])] for s in symbols}
     f_rates = {s: [float(r) for _, r in (funding_by_sym.get(s) or [])] for s in symbols}
     idx: dict[str, dict[float, int]] = {}
@@ -337,7 +347,8 @@ def _walk_funding_carry(symbols: list[str], bars_by_sym: dict, funding_by_sym: d
     free_after: dict[str, float] = {}
     for b in ref_bars:
         t = float(b["time"])
-        reg = regime_at(t)
+        entry_ts = t + tf_secs
+        reg = regime_at(entry_ts)
         if cls.regimes and reg != "neutral" and reg not in cls.regimes:
             continue
         scored: list[tuple[float, str, float, float, float]] = []
@@ -345,7 +356,7 @@ def _walk_funding_carry(symbols: list[str], bars_by_sym: dict, funding_by_sym: d
             ft = f_times.get(sym) or []
             if not ft:
                 continue
-            jf = bisect.bisect_right(ft, t) - 1
+            jf = bisect.bisect_right(ft, entry_ts) - 1
             if jf < 0:
                 continue
             j = idx[sym].get(t)
@@ -358,41 +369,48 @@ def _walk_funding_carry(symbols: list[str], bars_by_sym: dict, funding_by_sym: d
             scored.append((f_rates[sym][jf], sym, closes[sym][j], atr_val, cv))
         if len(scored) < 2 * settings.cross_sectional_k:
             continue
-        scored.sort(key=lambda x: x[0])
+        if null and rng is not None:
+            # Zero-information control: randomise which symbols are picked before
+            # the rank slice, mirroring the CrossSection null. Shuffling `picks`
+            # after the fact leaves the funding ranking intact.
+            rng.shuffle(scored)
+        else:
+            scored.sort(key=lambda x: x[0])
         k = settings.cross_sectional_k
         picks = [(sym, "long", entry, entry - settings.atr_stop_mult * a, cv)
                  for _, sym, entry, a, cv in scored[:k]] + \
                 [(sym, "short", entry, entry + settings.atr_stop_mult * a, cv)
                  for _, sym, entry, a, cv in scored[-k:]]
-        if null and rng is not None:
-            rng.shuffle(picks)
         for sym, side, entry, stop, cv in picks:
-            if t <= free_after.get(sym, float("-inf")) or entry <= 0 or stop <= 0 or entry == stop:
+            if entry_ts <= free_after.get(sym, float("-inf")) or entry <= 0 or stop <= 0 or entry == stop:
+                continue
+            dist = abs(entry - stop)
+            if settings.min_risk_cost_mult > 0 and \
+                    dist / entry < settings.min_risk_cost_mult * _round_trip(settings, (spread_bps_by_sym or {}).get(sym)):
                 continue
             qty = int(settings.backtest_notional / (cv * entry))
             if qty < 1:
                 continue
-            dist = abs(entry - stop)
             target = entry + settings.reward_risk * dist if side == "long" else entry - settings.reward_risk * dist
             half_spread = _half_spread(entry, settings, (spread_bps_by_sym or {}).get(sym))
             bars_sym = bars_by_sym.get(sym) or []
             pos = broker.open(sym, name, side, qty, entry, stop, target, cv, "funding carry",
                               half_spread=half_spread, funding_rate=0.0)
-            pos.opened_at = datetime.fromtimestamp(t, timezone.utc).isoformat()
-            exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars_sym, t, settings, settings.max_holding_hours)
+            pos.opened_at = datetime.fromtimestamp(entry_ts, timezone.utc).isoformat()
+            exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars_sym, entry_ts, settings, settings.max_holding_hours)
             free_after[sym] = exit_t if exit_t is not None else float("inf")
             if exit_ref is None:
                 continue
             fill = broker.close(sym, exit_ref, reason,
                                 closed_at=datetime.fromtimestamp(exit_t, timezone.utc).isoformat(),
-                                funding_cost=_funding_cost(pos, getattr(broker, "funding_by_sym", {}).get(sym), t, exit_t, settings))
+                                funding_cost=_funding_cost(pos, getattr(broker, "funding_by_sym", {}).get(sym), entry_ts, exit_t, settings))
             if fill is None:
                 continue
             fill.mfe, fill.mae = excursions(pos, best, worst)
             row = {"symbol": sym, "side": side, "pnl": fill.pnl, "gross_pnl": fill.gross_pnl,
                    "mfe": fill.mfe, "mae": fill.mae, "return_pct": fill.return_pct,
                    "notional": fill.notional, "reason": reason, "regime": reg,
-                   "opened_at": t, "closed_at": exit_t}
+                   "opened_at": entry_ts, "closed_at": exit_t}
             per_strategy.setdefault(name, []).append(row)
             per_regime.setdefault((name, reg), []).append(row)
 
@@ -542,7 +560,7 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
     ctx_tf = settings.context_timeframe if settings.context_timeframe in timeframes else timeframes[-1]
     cross_bars = {sym: (bars_by_tf.get(ctx_tf) or {}).get(sym) or [] for sym in symbols}
     cross_fn(symbols, cross_bars, settings, specs, regime_at, per_strategy,
-             per_regime, broker, spread_bps_by_sym)
+             per_regime, broker, spread_bps_by_sym, resolution=ctx_tf)
     if funding_by_sym:
         cls = STRATEGIES["FundingFarmer"]
         clock_tf = timeframes[0]
@@ -554,7 +572,7 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
                           spread_bps_by_sym, signal_fn=signal_fn, resolution=clock_tf)
         _walk_funding_carry(symbols, cross_bars, funding_by_sym, settings, specs, regime_at,
                             per_strategy, per_regime, broker, spread_bps_by_sym,
-                            null=null, rng=rng)
+                            null=null, rng=rng, resolution=ctx_tf)
     return per_strategy, per_regime, per_timeframe, ref_times, regimes
 
 
