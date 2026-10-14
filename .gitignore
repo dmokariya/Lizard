@@ -12,4 +12,5 @@ lizard.db
 .DS_Store
 *.db.bak-*
 .sweep_cache/
+.lab_cache/
 

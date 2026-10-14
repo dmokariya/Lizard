@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from . import backup
+from . import hypotheses
 from .backtest import run_backtest, run_walk_forward
 from .config import Settings
 from .delta_client import DeltaClient
@@ -84,6 +85,7 @@ class Engine:
                 "accumulated under %s but the live model is %s — learning restarts "
                 "from zero. Restore the original FILL_MODE or reset learning.",
                 drift, self.execution_model)
+        hypotheses.seed(self.store)
         self.broker: PaperBroker | LiveBroker = self._make_broker(settings)
         self.last_pass_at: datetime | None = None
         self.trading_enabled = self._load_trading_enabled()
@@ -2334,12 +2336,15 @@ class Engine:
         wfo = self.walk_forward_latest() or {}
         beats_null = any(bool((st or {}).get("beats_null"))
                          for st in (wfo.get("strategies") or {}).values())
+        best_dsr = max(((st or {}).get("multiple_testing") or {}).get("deflated_sharpe", 0.0)
+                       for st in (wfo.get("strategies") or {}).values()) if wfo.get("strategies") else 0.0
         realized = self.store.realized_pnl(self.execution_model)
         criteria = {
             "active_strategy": bool(active),
             "sample_days": (sample.get("days") or 0) >= self.s.promotion_days,
             "regimes_covered": regimes_covered >= 2,
             "walk_forward_beats_null": beats_null,
+            "deflated_sharpe": best_dsr >= self.s.go_live_min_dsr,
             "paper_pnl_positive": realized > 0,
         }
         if self.s.live_trading:
@@ -2350,10 +2355,16 @@ class Engine:
             "active_strategies": active,
             "regimes_covered": regimes_covered,
             "realized_pnl": round(realized, 2),
+            "best_deflated_sharpe": round(best_dsr, 4),
+            "min_deflated_sharpe": self.s.go_live_min_dsr,
             "required_days": self.s.promotion_days,
             "enforced": bool(self.s.require_go_live_gate),
             "canary_risk_scale": self.s.live_risk_scale,
         }
+
+    def hypotheses_view(self) -> list[dict]:
+        """Pre-registered research claims and their current verdicts."""
+        return self.store.hypotheses()
 
     def _questions(self, costs: dict, excursions: dict, strategies: list[dict]) -> list[dict]:
         """Open questions the user can answer to help the app improve."""
@@ -2671,6 +2682,7 @@ class Engine:
             "excursions": excursions,
             "pnl_day": self.store.today_summary(self.s.pnl_day_offset_hours),
             "strategies": strategies,
+            "hypotheses": self.hypotheses_view(),
             # The edge view is served on demand by /api/edges (the Edge tab); it
             # is not embedded in the 3s snapshot, which keeps the polled payload
             # small (it was ~half the response).

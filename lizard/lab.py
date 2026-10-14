@@ -1,0 +1,149 @@
+"""Offline edge lab: run hypotheses against history and record verdicts.
+
+Ties the existing replay (`run_backtest`), the purged walk-forward with seeded
+random-entry nulls (`run_walk_forward`) and the multiple-testing statistics
+(`stats.py`) into one reproducible run, then writes a supported/rejected verdict
+back into the pre-registered hypothesis registry.
+
+CLI:
+    uv run python -m lizard.lab --days 120 --timeframes 15m,1h --top 20
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+
+from . import hypotheses
+from .backtest import run_backtest, run_walk_forward
+from .config import load_settings
+from .history import DEFAULT_CACHE, load as load_history
+
+log = logging.getLogger(__name__)
+
+SLOW_TFS = ("30m", "1h", "2h", "4h", "1d")
+
+
+def evaluate(settings, symbols, bars_by_sym, specs, *, funding=None, bars_by_tf=None,
+             timeframes=None, spread_bps_by_sym=None, null_seeds: int = 8,
+             min_dsr: float = 0.95) -> dict:
+    """Run the standing hypotheses over the supplied history."""
+    tf = tuple(timeframes) if timeframes else (settings.backtest_resolution,)
+    common = dict(funding_by_sym=funding, timeframes=tf, bars_by_tf=bars_by_tf,
+                  spread_bps_by_sym=spread_bps_by_sym)
+    taker_bt = run_backtest(settings, symbols, bars_by_sym, specs, fill_mode="taker", **common)
+    maker_bt = run_backtest(settings, symbols, bars_by_sym, specs, fill_mode="maker", **common)
+    wfo = run_walk_forward(settings, symbols, bars_by_sym, specs, fill_mode="taker",
+                           null_seeds=null_seeds, **common)
+    return verdicts(taker_bt, maker_bt, wfo, min_dsr=min_dsr)
+
+
+def _net(book: dict) -> dict[str, float]:
+    return {n: (s or {}).get("net_pnl", 0.0) for n, s in (book.get("strategies") or {}).items()}
+
+
+def verdicts(taker_bt: dict, maker_bt: dict, wfo: dict, min_dsr: float = 0.95) -> dict:
+    """Turn the three books into supported/rejected verdicts per hypothesis."""
+    strats = wfo.get("strategies") or {}
+
+    def exp(name: str) -> float:
+        return (strats.get(name) or {}).get("expectancy", 0.0)
+
+    def dsr(name: str) -> float:
+        return ((strats.get(name) or {}).get("multiple_testing") or {}).get("deflated_sharpe", 0.0)
+
+    def beats(name: str) -> bool:
+        return bool((strats.get(name) or {}).get("beats_null"))
+
+    def credible(name: str) -> bool:
+        return beats(name) and exp(name) > 0 and dsr(name) >= min_dsr
+
+    funding_ok = credible("FundingFarmer")
+    cross_ok = credible("CrossSection")
+
+    taker_net, maker_net = _net(taker_bt), _net(maker_bt)
+    deltas = {n: maker_net[n] - taker_net.get(n, 0.0) for n in maker_net}
+    maker_ok = any(maker_net[n] > 0 and deltas[n] > 0 for n in maker_net)
+
+    slow_ok = False
+    for st in strats.values():
+        tfs = st.get("timeframes") or {}
+        slow = [v["expectancy"] for k, v in tfs.items() if k in SLOW_TFS and v.get("trades")]
+        fast = [v["expectancy"] for k, v in tfs.items() if k == "5m" and v.get("trades")]
+        # Only meaningful when both a slow and a 5m bucket exist: the claim is
+        # that slow survives where 5m does not, so 5m must have traded.
+        if slow and fast and max(slow) > 0 and max(slow) > max(fast):
+            slow_ok = True
+            break
+
+    results = {
+        "funding_carry_edge": (
+            "supported" if funding_ok else "rejected",
+            f"FundFarmer exp {exp('FundingFarmer'):+.4f}, DSR {dsr('FundingFarmer'):.2f}, "
+            f"beats_null {beats('FundingFarmer')}"),
+        "maker_beats_taker": (
+            "supported" if maker_ok else "rejected",
+            "; ".join(f"{n}: maker {maker_net[n]:+.1f} vs taker {taker_net.get(n, 0.0):+.1f}"
+                      for n in sorted(deltas, key=deltas.get, reverse=True)[:4]) or "no maker book"),
+        "low_frequency_edge": (
+            "supported" if slow_ok else "rejected",
+            "a slow timeframe is positive and beats 5m" if slow_ok else "no slow-TF edge over 5m"),
+        "cross_sectional_relative_value": (
+            "supported" if cross_ok else "rejected",
+            f"CrossSection exp {exp('CrossSection'):+.4f}, DSR {dsr('CrossSection'):.2f}, "
+            f"beats_null {beats('CrossSection')}"),
+    }
+    return {
+        "min_dsr": min_dsr,
+        "null_seeds": wfo.get("null_seeds"),
+        "multiple_testing": wfo.get("multiple_testing"),
+        "results": results,
+        "taker_net": {k: round(v, 2) for k, v in taker_net.items()},
+        "maker_net": {k: round(v, 2) for k, v in maker_net.items()},
+    }
+
+
+def record(store, report: dict) -> None:
+    """Write verdicts back into the pre-registered registry."""
+    for name, (status, verdict) in report["results"].items():
+        store.record_hypothesis(name, status, verdict=verdict)
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    ap = argparse.ArgumentParser(description="Run the offline edge lab over cached history")
+    ap.add_argument("--days", type=int, default=120)
+    ap.add_argument("--timeframes", default="15m,1h")
+    ap.add_argument("--top", type=int, default=20, help="universe size (by turnover)")
+    ap.add_argument("--null-seeds", type=int, default=8)
+    ap.add_argument("--min-dsr", type=float, default=0.95)
+    ap.add_argument("--cache", default=DEFAULT_CACHE)
+    ap.add_argument("--record", action="store_true", help="write verdicts to the registry")
+    args = ap.parse_args()
+
+    settings = load_settings()
+    from .engine import Engine  # local import keeps the CLI out of the import cycle
+    engine = Engine(settings)
+    try:
+        engine.market.refresh_universe()
+        symbols = engine.market.symbols()[: args.top]
+        specs = engine.market.product_specs()
+        timeframes = tuple(t.strip() for t in args.timeframes.split(",") if t.strip())
+        log.info("loading %dd history for %d symbols at %s", args.days, len(symbols), timeframes)
+        data = load_history(engine.market, symbols, timeframes, args.days, cache_dir=args.cache)
+        report = evaluate(settings, symbols, data["bars_by_sym"], specs,
+                          funding=data["funding"], bars_by_tf=data["bars_by_tf"],
+                          timeframes=timeframes, null_seeds=args.null_seeds,
+                          min_dsr=args.min_dsr)
+        if args.record:
+            hypotheses.seed(engine.store)
+            record(engine.store, report)
+        print(json.dumps(report, indent=2))
+        return 0
+    finally:
+        engine.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -162,6 +162,9 @@ class Dashboard:
                 "error": self.engine._backtest_error,
                 "backtest": self.engine.backtest_latest()}
 
+    def _hypotheses_payload(self) -> dict:
+        return {"hypotheses": self.engine.hypotheses_view()}
+
     def _sweep_payload(self) -> dict:
         path = Path(self.engine.s.db_path).resolve().parent / ".sweep_cache" / "sweep_results.json"
         try:
@@ -299,6 +302,8 @@ class Dashboard:
                     self._json(dashboard._feed_payload())
                 elif parsed.path == "/api/backtest":
                     self._json(dashboard._backtest_payload())
+                elif parsed.path == "/api/hypotheses":
+                    self._json(dashboard._hypotheses_payload())
                 elif parsed.path == "/api/sweep":
                     self._json(dashboard._sweep_payload())
                 elif parsed.path == "/api/health":
@@ -889,6 +894,14 @@ td.num{font-variant-numeric:tabular-nums}
       <div style="overflow-x:auto"><table>
         <thead><tr><th>Regime</th><th>Strategy</th><th class="num">Trades</th><th class="num">Win %</th><th class="num">Profit Factor</th><th class="num">Expectancy</th></tr></thead>
         <tbody id="btRegimeBody"></tbody>
+      </table></div>
+    </div>
+    <div class="section">
+      <div class="section-head">Pre-registered research hypotheses <span class="count" id="hyCount"></span></div>
+      <div class="controls"><span class="logpath">Claims are registered before testing and cannot be reworded afterward; verdicts are written back once a test resolves. This is the discipline that keeps edge discovery honest.</span></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Hypothesis</th><th>Statement</th><th>Prediction</th><th>Test</th><th>Status</th><th>Verdict</th></tr></thead>
+        <tbody id="hyBody"></tbody>
       </table></div>
     </div>
     <div class="section">
@@ -1950,7 +1963,7 @@ function renderWalkForward(w){
   const folds=w.folds||0;
   let h='<tr><th>Strategy</th><th class="num">Trades</th><th class="num">Exp</th><th class="num">PF</th>';
   for(let i=0;i<folds;i++) h+='<th class="num">F'+(i+1)+' exp</th>';
-  h+='<th class="num">Consistency</th><th class="num">Null exp</th><th class="num">Null best</th><th>Beats null?</th></tr>';
+  h+='<th class="num">Consistency</th><th class="num">Null exp</th><th class="num">Null best</th><th>Beats null?</th><th class="num" title="Deflated Sharpe: probability the Sharpe is real after correcting for how many strategies were tried">DSR</th></tr>';
   head.innerHTML=h;
   const strats=w.strategies||{};
   const names=Object.keys(strats).sort((a,b)=>strats[b].expectancy-strats[a].expectancy);
@@ -1971,9 +1984,13 @@ function renderWalkForward(w){
       '<td class="num">'+((s.fold_consistency||0)*100).toFixed(0)+'% ('+(s.active_folds||0)+'/'+folds+')</td>'+
       '<td class="num">'+(s.null_expectancy==null?'—':fmt(s.null_expectancy))+'</td>'+
       '<td class="num">'+(s.null_best==null?'—':fmt(s.null_best))+'</td>'+
-      '<td>'+badge+'</td></tr>';
+      '<td>'+badge+'</td>'+
+      '<td class="num '+((s.multiple_testing&&s.multiple_testing.deflated_sharpe>=0.95)?'pos':(s.multiple_testing&&s.multiple_testing.deflated_sharpe<0.5?'neg':''))+'">'+
+      (s.multiple_testing?Number(s.multiple_testing.deflated_sharpe).toFixed(2):'—')+'</td></tr>';
   }).join('')||'<tr><td colspan="99" class="empty">No strategies</td></tr>';
-  document.getElementById('wfoCount').textContent=folds+' folds · '+(w.days||'?')+'d '+esc(w.resolution||'')+' · '+esc(w.fill_mode||'')+' fills · '+fmtInt(w.null_seeds||0)+' null seed(s)';
+  const mt=w.multiple_testing||{};
+  document.getElementById('wfoCount').textContent=folds+' folds · '+(w.days||'?')+'d '+esc(w.resolution||'')+' · '+esc(w.fill_mode||'')+' fills · '+fmtInt(w.null_seeds||0)+' null seed(s)'+
+    (mt.n_trials?(' · '+fmtInt(mt.n_trials)+' trials, best DSR '+(mt.best_deflated_sharpe==null?'—':Number(mt.best_deflated_sharpe).toFixed(2))):'');
 }
 
 let wfPoll=null;
@@ -2065,8 +2082,20 @@ async function loadBacktest(){
   let d={};
   try{ d=await (await fetch('/api/backtest')).json(); }catch(e){ return; }
   renderBacktest(d);
+  loadHypotheses();
   if(d.running && !btPoll){ btPoll=setInterval(loadBacktest,3000); }
   else if(!d.running && btPoll){ clearInterval(btPoll); btPoll=null; }
+}
+async function loadHypotheses(){
+  let d={}; try{ d=await (await fetch('/api/hypotheses')).json(); }catch(e){ return; }
+  const list=d.hypotheses||[];
+  document.getElementById('hyBody').innerHTML=list.map(h=>`<tr>
+    <td>${esc(h.name)}</td><td class="reason">${esc(h.statement)}</td>
+    <td class="reason">${esc(h.prediction||'—')}</td><td class="reason">${esc(h.test||'—')}</td>
+    <td><span class="badge ${h.status==='supported'?'active':(h.status==='rejected'?'benched':'learning')}">${esc(h.status)}</span></td>
+    <td class="reason">${esc(h.verdict||'—')}</td></tr>`).join('')
+    ||'<tr><td colspan="6" class="empty">No hypotheses registered</td></tr>';
+  document.getElementById('hyCount').textContent=list.length+' registered';
 }
 async function runBacktest(){
   document.getElementById('btnBacktest').disabled=true;

@@ -194,7 +194,7 @@ class MultiTimeframeReplayTests(unittest.TestCase):
     def test_run_backtest_reports_per_timeframe_stats(self):
         res = backtest.run_backtest(
             self.s, ["BTCUSD"], self.bars_by_tf["15m"], self.specs,
-            _regimes=["trend"] * len(self.bars_by_tf["15m"]),
+            _regimes=["trend"] * 200,
             timeframes=("15m", "1h"), bars_by_tf=self.bars_by_tf)
         self.assertEqual(res["timeframes"], ["15m", "1h"])
         for st in res["strategies"].values():

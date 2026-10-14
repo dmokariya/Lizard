@@ -184,6 +184,47 @@ class AuditRetentionTests(unittest.TestCase):
         s.close()
 
 
+class HypothesisRegistryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "h.db")
+
+    def test_register_is_idempotent_and_not_overwritten(self):
+        s = Store(self.path)
+        s.register_hypothesis("h1", "claim A", "pred A", "test A")
+        s.register_hypothesis("h1", "REWORDED", "x", "y")  # must not overwrite
+        h = s.hypothesis("h1")
+        self.assertEqual(h["statement"], "claim A")
+        self.assertEqual(h["status"], "registered")
+        s.close()
+
+    def test_record_writes_verdict(self):
+        s = Store(self.path)
+        s.register_hypothesis("h1", "claim")
+        s.record_hypothesis("h1", "supported", verdict="DSR 0.97", detail="d")
+        h = s.hypothesis("h1")
+        self.assertEqual(h["status"], "supported")
+        self.assertEqual(h["verdict"], "DSR 0.97")
+        self.assertIsNotNone(h["resolved_at"])
+        s.close()
+
+    def test_reset_learning_keeps_hypotheses(self):
+        s = Store(self.path)
+        s.register_hypothesis("h1", "claim")
+        s.reset_learning()
+        self.assertEqual(len(s.hypotheses()), 1)
+        s.close()
+
+    def test_seed_registers_standing_claims(self):
+        from lizard import hypotheses
+        s = Store(self.path)
+        hypotheses.seed(s)
+        names = {h["name"] for h in s.hypotheses()}
+        self.assertIn("funding_carry_edge", names)
+        self.assertIn("maker_beats_taker", names)
+        s.close()
+
+
 class EvidenceModelPinTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

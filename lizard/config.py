@@ -120,6 +120,8 @@ class Settings:
     # Go-live gate: refuse new LIVE entries until the evidence criteria are met
     # (see Engine.go_live_status). Paper/live-shared management is unaffected.
     require_go_live_gate: bool = True
+    # The best strategy's Deflated Sharpe must reach this before live arming.
+    go_live_min_dsr: float = 0.95
     # Canary sizing for live capital: scale live risk and cap live notional so
     # the first live trades stay small until live evidence matches paper.
     live_risk_scale: float = 0.05
@@ -358,6 +360,7 @@ def load_settings() -> Settings:
         min_risk_cost_mult=_env_float("LIZARD_MIN_RISK_COST_MULT", base_default("min_risk_cost_mult")),
         min_edge_cost_mult=_env_float("LIZARD_MIN_EDGE_COST_MULT", base_default("min_edge_cost_mult")),
         require_go_live_gate=_env_bool("LIZARD_REQUIRE_GO_LIVE_GATE", base_default("require_go_live_gate")),
+        go_live_min_dsr=_env_float("LIZARD_GO_LIVE_MIN_DSR", base_default("go_live_min_dsr")),
         live_risk_scale=_env_float("LIZARD_LIVE_RISK_SCALE", base_default("live_risk_scale")),
         live_max_notional=_env_float("LIZARD_LIVE_MAX_NOTIONAL", base_default("live_max_notional")),
         reentry_cooldown_min=_env_int("LIZARD_REENTRY_COOLDOWN_MIN", base_default("reentry_cooldown_min")),

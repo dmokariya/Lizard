@@ -98,7 +98,8 @@ class GoLiveGateTests(unittest.TestCase):
             e.store.learning_sample = lambda: {"days": 10}
             e.store.regime_stats = lambda: {("X", "trend"): {"trades": 12},
                                             ("X", "mean_reversion"): {"trades": 12}}
-            e.walk_forward_latest = lambda: {"strategies": {"X": {"beats_null": True}}}
+            e.walk_forward_latest = lambda: {"strategies": {"X": {
+                "beats_null": True, "multiple_testing": {"deflated_sharpe": 0.99}}}}
             e.store.realized_pnl = lambda *a, **k: 5.0
             self.assertTrue(e.go_live_status()["ready"])
         finally:

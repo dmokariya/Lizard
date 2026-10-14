@@ -1,6 +1,7 @@
 import bisect
 import dataclasses
 import logging
+import math
 import random
 from collections import Counter
 from datetime import datetime, timezone
@@ -8,6 +9,7 @@ from datetime import datetime, timezone
 import numpy as np
 
 from . import indicators as ind
+from . import stats as lab_stats
 from .config import Settings
 from .exits import excursions, scan_bars, scan_exit
 from .execution import RES_SECONDS, MODEL_VERSION
@@ -392,7 +394,7 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
     stop/target geometry and regime gates (`sweep._null_signal`), so the result
     is the random-entry baseline that a real strategy must beat.
 
-    `bars_by_tf` (symbol -> timeframe -> bars) enables the live multi-timeframe
+    `bars_by_tf` (timeframe -> symbol -> bars) enables the live multi-timeframe
     decision path: the shortest configured timeframe is the clock and the rest
     are tried in order, first signal past the cost gate wins. When omitted the
     single-resolution `bars_by_sym` is wrapped under `backtest_resolution`, so
@@ -404,11 +406,14 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
     """
     timeframes = tuple(timeframes) if timeframes else (settings.backtest_resolution,)
     if bars_by_tf is None:
-        bars_by_tf = {sym: {settings.backtest_resolution: (bars_by_sym.get(sym) or [])}
-                      for sym in symbols}
+        bars_by_tf = {settings.backtest_resolution: dict(bars_by_sym)}
+
+    def _sym_bars(sym: str) -> dict:
+        """Per-symbol {timeframe: bars} view of the tf-first corpus."""
+        return {tf: (bars_by_tf.get(tf) or {}).get(sym) or [] for tf in timeframes}
 
     regime_tf = settings.regime_timeframe if settings.regime_timeframe in timeframes else timeframes[0]
-    regime_bars_by_sym = {sym: (bars_by_tf.get(sym) or {}).get(regime_tf) or [] for sym in symbols}
+    regime_bars_by_sym = {sym: (bars_by_tf.get(regime_tf) or {}).get(sym) or [] for sym in symbols}
     ref = regime_ref or (symbols[0] if symbols else "BTCUSD")
     ref_bars = regime_bars_by_sym.get(ref) or bars_by_sym.get(ref) or []
     ref_times = [float(b["time"]) for b in ref_bars]
@@ -419,7 +424,7 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
 
     def regime_at(t: float) -> str:
         j = bisect.bisect_right(ref_times, t) - 1
-        return regimes[j] if j >= 0 else "neutral"
+        return regimes[j] if 0 <= j < len(regimes) else "neutral"
 
     per_strategy: dict[str, list[dict]] = {}
     per_regime: dict[tuple[str, str], list[dict]] = {}
@@ -444,11 +449,11 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
     for name in _BACKTEST_STRATEGIES:
         cls = STRATEGIES[name]
         for sym in symbols:
-            _walk_strategy(name, cls, sym, bars_by_tf.get(sym) or {}, settings, specs,
+            _walk_strategy(name, cls, sym, _sym_bars(sym), settings, specs,
                            regime_at, per_strategy, per_regime, broker, spread_bps_by_sym,
                            signal_fn=signal_fn, timeframes=timeframes, per_timeframe=per_timeframe)
     ctx_tf = settings.context_timeframe if settings.context_timeframe in timeframes else timeframes[-1]
-    cross_bars = {sym: (bars_by_tf.get(sym) or {}).get(ctx_tf) or [] for sym in symbols}
+    cross_bars = {sym: (bars_by_tf.get(ctx_tf) or {}).get(sym) or [] for sym in symbols}
     cross_fn(symbols, cross_bars, settings, specs, regime_at, per_strategy,
              per_regime, broker, spread_bps_by_sym)
     if funding_by_sym:
@@ -456,7 +461,7 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
         clock_tf = timeframes[0]
         for sym in symbols:
             series = funding_by_sym.get(sym) or []
-            _walk_funding("FundingFarmer", cls, sym, (bars_by_tf.get(sym) or {}).get(clock_tf) or [],
+            _walk_funding("FundingFarmer", cls, sym, (bars_by_tf.get(clock_tf) or {}).get(sym) or [],
                           [x[0] for x in series], [x[1] for x in series],
                           settings, specs, regime_at, per_strategy, per_regime, broker,
                           spread_bps_by_sym, signal_fn=signal_fn, resolution=clock_tf)
@@ -624,6 +629,28 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
             "timeframes": tf_out,
         }
 
+    # Multiple-testing control: the best of N tried strategies looks good by
+    # construction, so deflate each Sharpe by the expected best-of-N before
+    # believing it. Trial returns are per-trade (pnl / notional).
+    returns_by_name = {
+        name: [r["pnl"] / r["notional"] for r in per_strategy.get(name, [])
+               if r.get("notional")]
+        for name in all_names
+    }
+    trial_sharpes = [lab_stats.moments(returns_by_name[n])["sharpe"] for n in all_names]
+    sr_variance = lab_stats.trial_sharpe_variance(trial_sharpes)
+    n_trials = len(all_names)
+    for name in all_names:
+        out[name]["multiple_testing"] = lab_stats.deflated_sharpe_ratio(
+            returns_by_name[name], n_trials, sr_variance)
+    best = max(all_names, key=lambda n: out[n]["multiple_testing"]["deflated_sharpe"])
+    mt_block = {
+        "n_trials": n_trials,
+        "trial_sharpe_std": round(math.sqrt(sr_variance), 4),
+        "best_strategy": best,
+        "best_deflated_sharpe": out[best]["multiple_testing"]["deflated_sharpe"],
+    }
+
     return {
         "model_version": MODEL_VERSION,
         "scope": "independent fixed-notional strategy replay; not a shared portfolio",
@@ -636,5 +663,6 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
         "fill_mode": fill_mode,
         "null_seeds": max(0, int(null_seeds)),
         "theoretical": True,
+        "multiple_testing": mt_block,
         "strategies": out,
     }

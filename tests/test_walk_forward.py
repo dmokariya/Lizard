@@ -49,6 +49,26 @@ class WalkForwardTests(unittest.TestCase):
             folded = sum(f["trades"] for f in st["per_fold"])
             self.assertEqual(folded, st["trades"], name)
 
+    def test_multiframe_replay_reads_tf_first_bars(self):
+        # bars_by_tf is {timeframe: {symbol: bars)}; a symbol-first mix-up here
+        # silently produced zero trades.
+        bars_by_tf = {"15m": self.bars, "1h": self.bars}
+        res = backtest.run_backtest(self.s, self.symbols, self.bars, self.specs,
+                                    _regimes=self.regimes, timeframes=("15m", "1h"),
+                                    bars_by_tf=bars_by_tf, fill_mode="taker")
+        total = sum(s["trades"] for s in res["strategies"].values())
+        self.assertGreater(total, 0)
+
+    def test_walk_forward_reports_deflated_sharpe(self):
+        wfo = backtest.run_walk_forward(
+            self.s, self.symbols, self.bars, self.specs, folds=3,
+            fill_mode="taker", null_seeds=1, _regimes=self.regimes)
+        self.assertIn("multiple_testing", wfo)
+        self.assertIn("n_trials", wfo["multiple_testing"])
+        for st in wfo["strategies"].values():
+            self.assertIn("deflated_sharpe", st["multiple_testing"])
+            self.assertLessEqual(st["multiple_testing"]["deflated_sharpe"], 1.0)
+
     def test_null_replay_restores_strategy_generators(self):
         original = {n: STRATEGIES[n].generate for n in
                     ("MomentumRider", "FundingFarmer", "CrossSection", "RSISwing")}

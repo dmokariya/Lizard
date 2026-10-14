@@ -207,6 +207,18 @@ CREATE TABLE IF NOT EXISTS edge_states (
     evidence TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_edge_states_strategy ON edge_states(strategy, id);
+CREATE TABLE IF NOT EXISTS hypotheses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    statement TEXT NOT NULL,
+    prediction TEXT,
+    test TEXT,
+    status TEXT NOT NULL DEFAULT 'registered',
+    registered_at TEXT NOT NULL,
+    resolved_at TEXT,
+    verdict TEXT,
+    detail TEXT
+);
 """
 
 _CANDIDATE_FIELDS: tuple[str, ...] = (
@@ -1676,6 +1688,46 @@ class Store:
                     "SELECT * FROM edge_states ORDER BY id DESC LIMIT ?", (limit,)
                 ).fetchall()
         return [dict(r) for r in rows]
+
+    def register_hypothesis(self, name: str, statement: str, prediction: str = "",
+                            test: str = "") -> dict:
+        """Pre-register a research claim. Idempotent and non-destructive: an
+        existing registration is never overwritten, so a hypothesis cannot be
+        quietly reworded after its result is seen (the point of registering)."""
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM hypotheses WHERE name = ?", (name,)).fetchone()
+            if row is not None:
+                return dict(row)
+            self.conn.execute(
+                "INSERT INTO hypotheses (name, statement, prediction, test, status, registered_at)"
+                " VALUES (?,?,?,?, 'registered', ?)",
+                (name, statement, prediction, test, datetime.now(timezone.utc).isoformat()),
+            )
+            self.conn.commit()
+            row = self.conn.execute("SELECT * FROM hypotheses WHERE name = ?", (name,)).fetchone()
+        return dict(row)
+
+    def record_hypothesis(self, name: str, status: str, verdict: str = "",
+                          detail: str = "") -> dict | None:
+        with self._lock:
+            self.conn.execute(
+                "UPDATE hypotheses SET status = ?, verdict = ?, detail = ?, resolved_at = ?"
+                " WHERE name = ?",
+                (status, verdict, detail, datetime.now(timezone.utc).isoformat(), name),
+            )
+            self.conn.commit()
+            row = self.conn.execute("SELECT * FROM hypotheses WHERE name = ?", (name,)).fetchone()
+        return dict(row) if row else None
+
+    def hypotheses(self) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM hypotheses ORDER BY id").fetchall()
+        return [dict(r) for r in rows]
+
+    def hypothesis(self, name: str) -> dict | None:
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM hypotheses WHERE name = ?", (name,)).fetchone()
+        return dict(row) if row else None
 
     def _iso(self, offset_seconds: float) -> str:
         return (datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)).isoformat()
