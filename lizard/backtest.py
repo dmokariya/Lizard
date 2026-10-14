@@ -311,6 +311,92 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
             per_regime.setdefault((name, reg), []).append(row)
 
 
+def _walk_funding_carry(symbols: list[str], bars_by_sym: dict, funding_by_sym: dict, settings: Settings,
+                        specs: dict, regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker,
+                        spread_bps_by_sym: dict[str, float] | None = None,
+                        null: bool = False, rng=None) -> None:
+    """Market-neutral funding carry: rank the universe by funding as of each bar,
+    short the highest and long the lowest, hold to the max horizon."""
+    name = "FundingCarry"
+    cls = STRATEGIES[name]
+    ref_sym = symbols[0] if symbols else None
+    ref_bars = bars_by_sym.get(ref_sym) if ref_sym else []
+    if not ref_bars or not funding_by_sym:
+        return
+    f_times = {s: [float(t) for t, _ in (funding_by_sym.get(s) or [])] for s in symbols}
+    f_rates = {s: [float(r) for _, r in (funding_by_sym.get(s) or [])] for s in symbols}
+    idx: dict[str, dict[float, int]] = {}
+    closes: dict[str, list[float]] = {}
+    atrs: dict[str, list[float]] = {}
+    for sym in symbols:
+        bars = bars_by_sym.get(sym) or []
+        idx[sym] = {float(b["time"]): j for j, b in enumerate(bars)}
+        closes[sym] = [float(b["close"]) for b in bars]
+        atrs[sym] = _atr_series(bars, settings.atr_period)
+
+    free_after: dict[str, float] = {}
+    for b in ref_bars:
+        t = float(b["time"])
+        reg = regime_at(t)
+        if cls.regimes and reg != "neutral" and reg not in cls.regimes:
+            continue
+        scored: list[tuple[float, str, float, float, float]] = []
+        for sym in symbols:
+            ft = f_times.get(sym) or []
+            if not ft:
+                continue
+            jf = bisect.bisect_right(ft, t) - 1
+            if jf < 0:
+                continue
+            j = idx[sym].get(t)
+            if j is None or j < settings.atr_period + 1:
+                continue
+            atr_val = atrs[sym][j]
+            if atr_val <= 0 or closes[sym][j] <= 0:
+                continue
+            cv = (specs.get(sym) or {}).get("contract_value", 1.0) or 1.0
+            scored.append((f_rates[sym][jf], sym, closes[sym][j], atr_val, cv))
+        if len(scored) < 2 * settings.cross_sectional_k:
+            continue
+        scored.sort(key=lambda x: x[0])
+        k = settings.cross_sectional_k
+        picks = [(sym, "long", entry, entry - settings.atr_stop_mult * a, cv)
+                 for _, sym, entry, a, cv in scored[:k]] + \
+                [(sym, "short", entry, entry + settings.atr_stop_mult * a, cv)
+                 for _, sym, entry, a, cv in scored[-k:]]
+        if null and rng is not None:
+            rng.shuffle(picks)
+        for sym, side, entry, stop, cv in picks:
+            if t <= free_after.get(sym, float("-inf")) or entry <= 0 or stop <= 0 or entry == stop:
+                continue
+            qty = int(settings.backtest_notional / (cv * entry))
+            if qty < 1:
+                continue
+            dist = abs(entry - stop)
+            target = entry + settings.reward_risk * dist if side == "long" else entry - settings.reward_risk * dist
+            half_spread = _half_spread(entry, settings, (spread_bps_by_sym or {}).get(sym))
+            bars_sym = bars_by_sym.get(sym) or []
+            pos = broker.open(sym, name, side, qty, entry, stop, target, cv, "funding carry",
+                              half_spread=half_spread, funding_rate=0.0)
+            pos.opened_at = datetime.fromtimestamp(t, timezone.utc).isoformat()
+            exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars_sym, t, settings, settings.max_holding_hours)
+            free_after[sym] = exit_t if exit_t is not None else float("inf")
+            if exit_ref is None:
+                continue
+            fill = broker.close(sym, exit_ref, reason,
+                                closed_at=datetime.fromtimestamp(exit_t, timezone.utc).isoformat(),
+                                funding_cost=_funding_cost(pos, getattr(broker, "funding_by_sym", {}).get(sym), t, exit_t, settings))
+            if fill is None:
+                continue
+            fill.mfe, fill.mae = excursions(pos, best, worst)
+            row = {"symbol": sym, "side": side, "pnl": fill.pnl, "gross_pnl": fill.gross_pnl,
+                   "mfe": fill.mfe, "mae": fill.mae, "return_pct": fill.return_pct,
+                   "notional": fill.notional, "reason": reason, "regime": reg,
+                   "opened_at": t, "closed_at": exit_t}
+            per_strategy.setdefault(name, []).append(row)
+            per_regime.setdefault((name, reg), []).append(row)
+
+
 def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: list[float],
                   funding_rates: list[float], settings: Settings, specs: dict, regime_at,
                   per_strategy: dict, per_regime: dict, broker: PaperBroker,
@@ -439,6 +525,7 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
 
     signal_fn = None
     cross_fn = _walk_cross_section
+    rng = None
     if null:
         from . import sweep
 
@@ -465,6 +552,9 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
                           [x[0] for x in series], [x[1] for x in series],
                           settings, specs, regime_at, per_strategy, per_regime, broker,
                           spread_bps_by_sym, signal_fn=signal_fn, resolution=clock_tf)
+        _walk_funding_carry(symbols, cross_bars, funding_by_sym, settings, specs, regime_at,
+                            per_strategy, per_regime, broker, spread_bps_by_sym,
+                            null=null, rng=rng)
     return per_strategy, per_regime, per_timeframe, ref_times, regimes
 
 
@@ -493,7 +583,7 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
         fill_mode, spread_bps_by_sym, broker_out=broker_out, broker_factory=broker_factory,
         null=null, seed=seed, bars_by_tf=bars_by_tf, timeframes=tf_order)
 
-    all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer")
+    all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer", "FundingCarry")
     strategy_out = {n: _stats(per_strategy.get(n, [])) for n in all_names}
     for n in all_names:
         strategy_out[n]["timeframes"] = {tf: _stats(per_timeframe.get((n, tf), [])) for tf in tf_order}
@@ -564,7 +654,7 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
             bars_by_tf=bars_by_tf, timeframes=tf_order)
         null_runs.append(null_per)
 
-    all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer")
+    all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer", "FundingCarry")
     entry_times = [r.get("opened_at", 0.0) for rows in per_strategy.values() for r in rows]
     t0 = min(entry_times) if entry_times else 0.0
     t1 = max(entry_times) if entry_times else 0.0

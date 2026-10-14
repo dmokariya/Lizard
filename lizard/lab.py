@@ -64,7 +64,7 @@ def verdicts(taker_bt: dict, maker_bt: dict, wfo: dict, min_dsr: float = 0.95) -
     def credible(name: str) -> bool:
         return beats(name) and exp(name) > 0 and dsr(name) >= min_dsr
 
-    funding_ok = credible("FundingFarmer")
+    funding_ok = credible("FundingCarry") or credible("FundingFarmer")
     cross_ok = credible("CrossSection")
 
     taker_net, maker_net = _net(taker_bt), _net(maker_bt)
@@ -85,8 +85,9 @@ def verdicts(taker_bt: dict, maker_bt: dict, wfo: dict, min_dsr: float = 0.95) -
     results = {
         "funding_carry_edge": (
             "supported" if funding_ok else "rejected",
-            f"FundFarmer exp {exp('FundingFarmer'):+.4f}, DSR {dsr('FundingFarmer'):.2f}, "
-            f"beats_null {beats('FundingFarmer')}"),
+            f"FundingCarry exp {exp('FundingCarry'):+.4f}, DSR {dsr('FundingCarry'):.2f}, "
+            f"beats_null {beats('FundingCarry')} | FundingFarmer exp {exp('FundingFarmer'):+.4f} "
+            f"DSR {dsr('FundingFarmer'):.2f}"),
         "maker_beats_taker": (
             "supported" if maker_ok else "rejected",
             "; ".join(f"{n}: maker {maker_net[n]:+.1f} vs taker {taker_net.get(n, 0.0):+.1f}"

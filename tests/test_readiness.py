@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 
 from lizard.config import load_settings
 from lizard.engine import Engine
@@ -51,6 +52,28 @@ class LabPersistenceTests(unittest.TestCase):
             self.assertIsNone(e.lab_latest())
             e.store.set_meta("lab_latest", json.dumps({"at": "x", "results": {}}))
             self.assertEqual(e.lab_latest()["at"], "x")
+        finally:
+            e.close()
+
+
+class MarkoutTests(unittest.TestCase):
+    def test_markout_measures_post_fill_drift(self):
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp, exit_resolution="5m")
+        try:
+            base = 1_700_000_000
+            t0 = datetime.fromtimestamp(base, tz=timezone.utc).isoformat()
+            e.store.record_book_snapshots(t0, [
+                {"symbol": "BTCUSD", "best_bid": 99.0, "best_ask": 101.0,
+                 "bid_size": 1, "ask_size": 1}])
+            # price drifts down after the quote -> a passive bid fills then is adverse
+            bars = [{"time": base + i * 300, "open": 100.0, "high": 100.5, "low": 98.0,
+                     "close": 100.0 - i * 0.5, "volume": 1.0} for i in range(8)]
+            e.market.candles_since = lambda *a, **k: {"BTCUSD": bars}
+            mo = e.markout_evidence(horizons_min=(5,), max_snapshots=100)
+            self.assertTrue(mo["ok"])
+            self.assertIn("5", mo["horizons"])
+            self.assertGreaterEqual(mo["horizons"]["5"]["adverse_selection_bps"], 0.0)
         finally:
             e.close()
 

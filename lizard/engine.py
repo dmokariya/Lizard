@@ -1553,7 +1553,8 @@ class Engine:
                     continue
                 try:
                     universe_sigs = cls.generate_universe(
-                        cls(), symbols, bars_by_tf, self._tuned_settings(name), context=None)
+                        cls(), symbols, bars_by_tf, self._tuned_settings(name),
+                        context={"funding": funding})
                 except Exception as exc:  # noqa: BLE001
                     log.debug("%s universe generate failed: %s", name, exc)
                     self._bump("evaluation_error")
@@ -2376,27 +2377,114 @@ class Engine:
             "symbols": measured.get("symbols", {}),
         }
 
+    def markout_evidence(self, horizons_min: tuple[int, ...] = (5, 15, 30),
+                         max_snapshots: int = 2000) -> dict:
+        """Post-fill markout: the signed move from each archived quote to the mid
+        `h` minutes later, conditional on the quote being touched. Replaces the
+        'price ran past within 3 bars' proxy, which conflated adverse selection
+        with ordinary drift."""
+        snaps = self.store.book_snapshots(limit=max_snapshots)
+        if not snaps:
+            return {"ok": False, "error": "no book archive yet"}
+        by_sym: dict[str, list[dict]] = {}
+        for s in snaps:
+            if (s.get("best_bid") or 0) > 0 and (s.get("best_ask") or 0) > 0:
+                by_sym.setdefault(s["symbol"], []).append(s)
+        if not by_sym:
+            return {"ok": False, "error": "no valid quotes archived"}
+        res = self.s.exit_resolution
+        res_sec = RES_SECONDS.get(res, 300)
+
+        def _epoch(iso: str) -> float:
+            try:
+                return datetime.fromisoformat(iso).timestamp()
+            except (TypeError, ValueError):
+                return 0.0
+
+        all_times = [_epoch(s["at"]) for g in by_sym.values() for s in g if _epoch(s["at"]) > 0]
+        if not all_times:
+            return {"ok": False, "error": "no usable quote timestamps"}
+        start = int(min(all_times)) - 60
+        end = int(max(all_times)) + max(horizons_min) * 60 + res_sec + 60
+        try:
+            bars_by_sym = self.market.candles_since(list(by_sym), res, start, end)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"candles unavailable: {exc}"}
+
+        acc = {h: {"buy": [], "sell": []} for h in horizons_min}
+        for sym, group in by_sym.items():
+            bars = sorted(bars_by_sym.get(sym) or [], key=lambda b: float(b.get("time", 0)))
+            if not bars:
+                continue
+            ctimes = [float(b["time"]) + res_sec for b in bars]
+            for s in group:
+                t = _epoch(s["at"])
+                if t <= 0:
+                    continue
+                bid, ask = float(s["best_bid"]), float(s["best_ask"])
+                for h in horizons_min:
+                    target = t + h * 60
+                    j = bisect.bisect_left(ctimes, target)
+                    if j >= len(bars):
+                        continue
+                    mid_after = float(bars[j]["close"])
+                    if mid_after <= 0:
+                        continue
+                    window = bars[bisect.bisect_right(ctimes, t):j + 1]
+                    if any(float(b["low"]) <= bid for b in window):
+                        acc[h]["buy"].append((mid_after - bid) / bid * 10_000.0)
+                    if any(float(b["high"]) >= ask for b in window):
+                        acc[h]["sell"].append((ask - mid_after) / ask * 10_000.0)
+
+        horizons: dict[str, dict] = {}
+        for h in horizons_min:
+            buy, sell = acc[h]["buy"], acc[h]["sell"]
+            bm = sum(buy) / len(buy) if buy else None
+            sm = sum(sell) / len(sell) if sell else None
+            vals = [v for v in (bm, sm) if v is not None]
+            markout = sum(vals) / len(vals) if vals else 0.0
+            horizons[str(h)] = {
+                "buy_markout_bps": None if bm is None else round(bm, 2),
+                "sell_markout_bps": None if sm is None else round(sm, 2),
+                "markout_bps": round(markout, 2),
+                "adverse_selection_bps": round(max(0.0, -markout), 2),
+                "buy_fills": len(buy), "sell_fills": len(sell),
+            }
+        primary = horizons[str(horizons_min[len(horizons_min) // 2])]
+        return {"ok": True, "resolution": res, "horizons_min": list(horizons_min),
+                "adverse_selection_bps": primary["adverse_selection_bps"],
+                "horizons": horizons}
+
     def maker_calibration(self, max_snapshots: int = 2000) -> dict:
-        """Measured maker fill probability and adverse selection from the book
-        archive, to replace the configured prior with what the market showed."""
+        """Measured maker fill probability (touch) and adverse selection (markout)
+        from the book archive, to replace the configured prior."""
         ev = self.maker_evidence(max_snapshots)
-        if not ev.get("ok"):
-            return {"ok": False, "error": ev.get("error"), "source": "configured",
+        mo = self.markout_evidence(max_snapshots=max_snapshots)
+        if not ev.get("ok") and not mo.get("ok"):
+            return {"ok": False, "error": ev.get("error") or mo.get("error"),
+                    "source": "configured",
                     "fill_prob": self.s.maker_fill_prob,
                     "adverse_selection_bps": self.s.maker_adverse_selection_bps,
                     "configured_fill_prob": self.s.maker_fill_prob,
                     "configured_adverse_selection_bps": self.s.maker_adverse_selection_bps,
-                    "symbols": {}}
-        fill = (ev.get("buy_fill_prob", 0.0) + ev.get("sell_fill_prob", 0.0)) / 2.0
+                    "markout": mo, "symbols": {}}
+        if ev.get("ok"):
+            fill = (ev.get("buy_fill_prob", 0.0) + ev.get("sell_fill_prob", 0.0)) / 2.0
+        else:
+            fill = self.s.maker_fill_prob
+        adverse = (mo.get("adverse_selection_bps") if mo.get("ok")
+                   else ev.get("adverse_selection_bps", self.s.maker_adverse_selection_bps))
         return {
             "ok": True, "source": "measured",
             "fill_prob": round(fill, 4),
             "buy_fill_prob": ev.get("buy_fill_prob", 0.0),
             "sell_fill_prob": ev.get("sell_fill_prob", 0.0),
-            "adverse_selection_bps": ev.get("adverse_selection_bps", 0.0),
+            "adverse_selection_bps": round(adverse, 2),
+            "adverse_selection_source": "markout" if mo.get("ok") else "touch",
             "snapshots": ev.get("snapshots", 0),
             "configured_fill_prob": self.s.maker_fill_prob,
             "configured_adverse_selection_bps": self.s.maker_adverse_selection_bps,
+            "markout": mo,
             "symbols": ev.get("symbols", {}),
         }
 

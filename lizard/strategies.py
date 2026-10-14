@@ -320,6 +320,52 @@ class FundingFarmer(BaseStrategy):
         return []
 
 
+class FundingCarry(BaseStrategy):
+    """Market-neutral funding carry: short the highest-funding perps and long the
+    lowest, collecting the funding differential and betting the crowded side
+    mean-reverts. Ranked across the whole universe once per pass (see
+    generate_universe), so the book is roughly market-neutral rather than a
+    directional carry bet on one symbol."""
+
+    name = "FundingCarry"
+    endpoints = ("candles", "funding")
+
+    def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
+        return []
+
+    def generate_universe(self, symbols: list[str], bars_by_tf: dict[str, dict[str, list[dict]]],
+                          settings: Settings, context: dict | None = None) -> list[Signal]:
+        ctx = context or {}
+        funding = ctx.get("funding") or {}
+        tf = settings.context_timeframe if settings.context_timeframe in bars_by_tf else settings.timeframes[-1]
+        bars_map = bars_by_tf.get(tf, {})
+        scored: list[tuple[float, str, float, float]] = []
+        for sym in symbols:
+            series = [float(x) for x in (funding.get(sym) or [])]
+            bars = bars_map.get(sym) or []
+            if not series or len(bars) < settings.atr_period + 2:
+                continue
+            a = _arrays(bars)
+            atr_ = ind.atr(a["high"], a["low"], a["close"], settings.atr_period)
+            if np.isnan(atr_[-1]) or atr_[-1] <= 0:
+                continue
+            scored.append((series[-1], sym, float(a["close"][-1]), float(atr_[-1])))
+        if len(scored) < 2 * settings.cross_sectional_k:
+            return []
+        scored.sort(key=lambda x: x[0])
+        k = settings.cross_sectional_k
+        out: list[Signal] = []
+        for rate, sym, entry, atr_val in scored[:k]:
+            stop = entry - settings.atr_stop_mult * atr_val
+            out.append(self._sig(sym, "long", entry, stop, settings.reward_risk,
+                                 f"low funding {rate:.4f}"))
+        for rate, sym, entry, atr_val in scored[-k:]:
+            stop = entry + settings.atr_stop_mult * atr_val
+            out.append(self._sig(sym, "short", entry, stop, settings.reward_risk,
+                                 f"high funding {rate:.4f}"))
+        return out
+
+
 class CrossSection(BaseStrategy):
     """Cross-sectional mean-reversion: long the weakest and short the strongest
     symbols by recent return, betting that short-horizon relative moves fade.
@@ -573,6 +619,7 @@ STRATEGIES: dict[str, type[BaseStrategy]] = {
         VolumeVortex,
         TrendTrail,
         FundingFarmer,
+        FundingCarry,
         CrossSection,
         OrderFlow,
         LiquiditySweep,

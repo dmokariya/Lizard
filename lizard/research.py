@@ -47,6 +47,7 @@ FAMILY_BY_STRATEGY: dict[str, str] = {
     "VolumeProfile": "volume",
     "LiquiditySweep": "liquidity",
     "CrossSection": "relative",
+    "FundingCarry": "positioning",
     "FundingFarmer": "positioning",
     "OrderFlow": "microstructure",
     "RandomScout": "baseline",
@@ -69,6 +70,7 @@ DISPOSITION_BY_STRATEGY: dict[str, str] = {
     "LiquiditySweep": "mean_reversion",
     "VolumeProfile": "mean_reversion",
     "CrossSection": "mean_reversion",
+    "FundingCarry": "mean_reversion",
     "FundingFarmer": "mean_reversion",
 }
 
