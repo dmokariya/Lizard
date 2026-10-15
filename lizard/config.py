@@ -146,6 +146,12 @@ class Settings:
     regime_timeframe: str = "1h"
     context_timeframe: str = "1h"
     bar_limit: int = 300
+    # Per-timeframe throttle: a bar size whose own settled evidence is losing is
+    # down-weighted (and, in selection, skipped in favour of a healthier one).
+    # This is a lighter gate than promotion — it only reduces risk and is
+    # reversible — so it can act after this many consecutive days rather than the
+    # full `promotion_days`, which otherwise let a bleeding 5m run for 10 days.
+    tf_throttle_days: int = 2
     # Signal candles are re-fetched every pass today; they barely change at
     # 15m/1h, so cache them per (resolution, symbol). 0 = auto (a quarter of the
     # timeframe, min 60s). Exit candles (candles_since) are never cached.
@@ -371,6 +377,7 @@ def load_settings() -> Settings:
         reentry_cooldown_min=_env_int("LIZARD_REENTRY_COOLDOWN_MIN", base_default("reentry_cooldown_min")),
         min_sample_size=_env_int("LIZARD_MIN_SAMPLE_SIZE", base_default("min_sample_size")),
         promotion_days=_env_int("LIZARD_PROMOTION_DAYS", base_default("promotion_days")),
+        tf_throttle_days=_env_int("LIZARD_TF_THROTTLE_DAYS", base_default("tf_throttle_days")),
         # Fixed offset (hours) added to UTC midnight to define the PnL/learning
         # day; e.g. 5.5 for IST so the day rolls at local midnight.
         pnl_day_offset_hours=_env_float("LIZARD_PNL_DAY_OFFSET_HOURS", base_default("pnl_day_offset_hours")),

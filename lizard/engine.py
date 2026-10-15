@@ -830,14 +830,20 @@ class Engine:
 
     def _evaluate(self, cls, name: str, sym: str, bars_by_tf: dict, ticker: dict | None,
                   funding: dict[str, list[float]] | None = None,
-                  count: bool = True, apply_cost: bool = True) -> tuple[object | None, str]:
+                  count: bool = True, apply_cost: bool = True,
+                  prefer_unthrottled: bool = False) -> tuple[object | None, str]:
         """Generate a signal and say exactly why not, for the funnel. Returns
         (signal|None, reason) where reason is '' on success or one of the
         funnel rejection keys.
 
         With `apply_cost`, a signal whose stop is too tight to clear round-trip
         cost is skipped and the next timeframe is tried; if every timeframe is
-        too tight the first is returned so `_open` records the cost rejection."""
+        too tight the first is returned so `_open` records the cost rejection.
+
+        With `prefer_unthrottled`, a timeframe whose own settled evidence has
+        throttled it (see `timeframe_multipliers`) is skipped so a healthier bar
+        size can supply the signal; if none does, the first signal is returned so
+        the strategy still samples at the reduced weight."""
         if count:
             self._bump("strategy_evaluations")
         if not self._regime_allows(cls):
@@ -864,6 +870,8 @@ class Engine:
             sig.timeframe = tf
             if first is None:
                 first = sig
+            if prefer_unthrottled and self._tf_weights.get((name, tf), 1.0) < 1.0:
+                continue
             if not apply_cost or self._passes_cost(sig, ticker):
                 return sig, ""
         if first is not None:
@@ -1598,7 +1606,8 @@ class Engine:
                         self._bump("capacity_rejected")
                         continue
                     if self._cooling(name, sym):
-                        sig, _ = self._evaluate(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding)
+                        sig, _ = self._evaluate(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding,
+                                                prefer_unthrottled=True)
                         if sig is not None:
                             self._bump("cooldown_rejected")
                             self._record_rejection("cooldown_rejected", name, sig)
@@ -1606,7 +1615,8 @@ class Engine:
                                                  "cooldown_rejected", regime=self._regime)
                         self._skips["cooldown"] += 1
                         continue
-                    sig, reason = self._evaluate(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding)
+                    sig, reason = self._evaluate(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding,
+                                                 prefer_unthrottled=True)
                     if sig is None:
                         self._bump(reason)
                         continue

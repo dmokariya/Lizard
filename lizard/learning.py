@@ -94,17 +94,33 @@ def timeframe_multipliers(tf_stats: dict[tuple[str, str], dict],
 
     Splitting the *promotion* gate across every timeframe would starve each
     bucket (``min_sample_size`` trades over ``promotion_days`` days), so the
-    strategy-level gate still governs. This is a lighter overlay: a timeframe
-    that has produced an adequate sample yet is losing, or barely capturing its
-    favourable moves, is throttled to the exploration weight. A timeframe with
-    no (or thin) evidence stays at 1.0, and a weak timeframe never benches the
-    strategy across the others.
+    strategy-level gate still governs. This is a lighter, reversible overlay: a
+    timeframe that has produced an adequate trade sample over ``tf_throttle_days``
+    days and is net-losing is throttled to the exploration weight (a low-capture
+    bucket is throttled only once it has the full ``promotion_days`` sample, so a
+    structurally low-capture-but-profitable bucket is not cut on thin data). A
+    timeframe with no (or thin) evidence stays at 1.0, and a weak timeframe never
+    benches the strategy across the others. The engine also *skips* throttled
+    timeframes during signal selection, so a healthier bar size is chosen instead
+    of the losing one.
     """
+    need_days = min(settings.tf_throttle_days, settings.promotion_days)
     out: dict[tuple[str, str], float] = {}
     for key, st in tf_stats.items():
-        if not has_sample(st, settings):
+        if st.get("trades", 0) < settings.min_sample_size:
             continue
-        if st.get("expectancy", 0.0) <= 0.0 or st.get("avg_capture", 0.0) < 0.30:
+        if st.get("consecutive_days", 0) < need_days:
+            continue
+        if st.get("expectancy", 0.0) <= 0.0:
+            # A bar size that is net-losing on an adequate short sample is cut
+            # immediately — this is the reversible throttle that stops a bleeding
+            # timeframe (e.g. 5m) from monopolising selection.
+            out[key] = settings.explore_weight
+            continue
+        # Low capture is only judged on the full promotion sample, so a
+        # structurally low-capture-but-profitable bucket (e.g. a carry trade that
+        # holds to horizon) is not throttled on thin data.
+        if has_sample(st, settings) and st.get("avg_capture", 0.0) < 0.30:
             out[key] = settings.explore_weight
     return out
 

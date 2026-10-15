@@ -84,6 +84,17 @@ class TimeframeMultiplierTests(unittest.TestCase):
         out = timeframe_multipliers({("A", "30m"): bucket(20, 12, 1.0, 1.5, 0.1)}, self.s)
         self.assertEqual(out[("A", "30m")], self.s.explore_weight)
 
+    def test_throttles_after_tf_throttle_days_not_promotion_days(self):
+        # A bleeding bar size must be caught in days, not after promotion_days.
+        out = timeframe_multipliers({("A", "5m"): bucket(20, 2, -1.0, 0.5, 0.2)}, self.s)
+        self.assertEqual(out[("A", "5m")], self.s.explore_weight)
+
+    def test_low_capture_on_thin_sample_is_not_early_throttled(self):
+        # A profitable-but-low-capture bucket (e.g. a carry trade) keeps its
+        # weight until it has the full promotion sample.
+        out = timeframe_multipliers({("A", "1h"): bucket(13, 2, 4.9, 1.5, 0.1)}, self.s)
+        self.assertEqual(out, {})
+
 
 class EngineTimeframeTests(unittest.TestCase):
     def setUp(self):
@@ -135,6 +146,30 @@ class EngineTimeframeTests(unittest.TestCase):
         row = e.store.list_trades()[0]
         self.assertEqual(row["timeframe"], "30m")
         self.assertEqual(e.store.timeframe_stats()[("MomentumRider", "30m")]["trades"], 1)
+        e.close()
+
+    def test_evaluate_prefers_unthrottled_timeframe(self):
+        e = engine_for(self.tmp)
+
+        class Stub:
+            regimes = ()
+            endpoints = ("candles",)
+
+            def generate(self, symbol, bars, settings, context=None):
+                tf = (bars[0] or {}).get("tf")
+                return [Signal("Stub", symbol, "long", 100.0, 90.0, 110.0, tf)]
+
+        bars_by_tf = {"5m": {"BTCUSD": [{"tf": "5m"}]}, "1h": {"BTCUSD": [{"tf": "1h"}]}}
+        e._tf_weights = {("Stub", "5m"): e.s.explore_weight}
+        sig, reason = e._evaluate(Stub, "Stub", "BTCUSD", bars_by_tf,
+                                  {"best_bid": 99.9, "best_ask": 100.1},
+                                  prefer_unthrottled=True)
+        self.assertEqual(reason, "")
+        self.assertEqual(sig.timeframe, "1h")     # throttled 5m skipped
+        # Without the preference the first (5m) timeframe wins, as before.
+        sig2, _ = e._evaluate(Stub, "Stub", "BTCUSD", bars_by_tf,
+                              {"best_bid": 99.9, "best_ask": 100.1})
+        self.assertEqual(sig2.timeframe, "5m")
         e.close()
 
     def test_timeframe_weight_throttles_position_sizing(self):
