@@ -208,6 +208,43 @@ class GoLiveGateTests(unittest.TestCase):
             e.close()
 
 
+class SpreadGateTests(unittest.TestCase):
+    def _open(self, e, ticker):
+        sig = Signal("MomentumRider", "BTCUSD", "long", 100.0, 95.0, 110.0, "m")
+        return e._open("BTCUSD", "MomentumRider", sig, ticker, 1.0, 1.0, regime="trend")
+
+    def test_wide_measured_spread_is_refused(self):
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp, max_spread_bps=8.0)
+        try:
+            e._spread_by_sym = {"BTCUSD": 20.0}
+            self.assertFalse(self._open(e, {"best_bid": 99.99, "best_ask": 100.01}))
+            self.assertGreaterEqual(e._funnel.get("cost_rejected", 0), 1)
+        finally:
+            e.close()
+
+    def test_wide_live_quote_is_admitted_until_measured(self):
+        # Without a book measurement a symbol is still admitted (it is measured
+        # only because it is in the universe), so a transient wide quote does not
+        # permanently exclude it.
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp, max_spread_bps=8.0)
+        try:
+            e._spread_by_sym = {}
+            self.assertTrue(self._open(e, {"best_bid": 99.95, "best_ask": 100.05}))
+        finally:
+            e.close()
+
+    def test_narrow_spread_passes(self):
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp, max_spread_bps=8.0)
+        try:
+            e._spread_by_sym = {"BTCUSD": 1.5}
+            self.assertTrue(self._open(e, {"best_bid": 99.99, "best_ask": 100.01}))
+        finally:
+            e.close()
+
+
 class CanarySizingTests(unittest.TestCase):
     def test_live_max_notional_caps_position_size(self):
         tmp = tempfile.mkdtemp()

@@ -45,16 +45,16 @@ def settings_for(tmp, **over):
 class BenchTests(unittest.TestCase):
     def test_null_prior_bench_is_populated(self):
         s = Settings()
-        for name in ("TrendTrail", "GoldenCross", "ReversionReaper"):
+        for name in ("RSISwing", "LiquiditySweep", "BreakoutBlitz", "VolumeProfile"):
             self.assertIn(name, s.bench_strategies)
 
     def test_benched_strategy_is_flagged_not_benched_is_not(self):
         tmp = tempfile.mkdtemp()
         e = Engine(settings_for(tmp))
         view = {x["name"]: x for x in e.strategy_view()}
-        self.assertTrue(view["TrendTrail"]["benched"])
+        self.assertTrue(view["RSISwing"]["benched"])
         self.assertFalse(view["MomentumRider"]["benched"])
-        self.assertIn("benched", view["TrendTrail"]["reason"])
+        self.assertIn("benched", view["RSISwing"]["reason"])
         e.close()
 
 

@@ -70,7 +70,7 @@ class Settings:
     reward_risk: float = 1.0        # sweep: 2R targets were unreachable (11% hit rate)
     max_open_positions: int = 100        # soft cap; the leverage bound is what actually limits the book
     max_per_strategy: int = 20         # new opens per strategy per pass
-    max_open_per_strategy: int = 20    # global cap on a strategy's open positions
+    max_open_per_strategy: int = 6     # global cap on a strategy's open positions
     max_random_positions: int = 3      # cap on baseline (RandomScout) positions
     random_reserve: int = 1            # slots held back so the baseline can sample
     # Target notional per position as a fraction of equity (0.25).
@@ -113,6 +113,11 @@ class Settings:
     # (fees + slippage + spread), so trades too small to overcome costs are skipped.
     reentry_cooldown_min: int = 15
     min_risk_cost_mult: float = 8.0
+    # Persistent-spread gate: refuse new entries whose symbol's measured quoted
+    # spread (book archive) exceeds this, because the round-trip cost of a wide
+    # book cannot be overcome. Symbols with no measurement are still admitted so
+    # they can be sampled. 0 = off.
+    max_spread_bps: float = 8.0
     # Cost-aware edge gate. A strategy that already has an adequate sample must
     # show a realised gross edge per trade that clears its own realised
     # round-trip cost by this multiple, or it is refused new entries. 0 = off.
@@ -179,14 +184,15 @@ class Settings:
     # strategy's own sample, so a high epsilon directly slows promotion.
     explore_epsilon: float = 0.05
     exploration_live_enabled: bool = False
-    # Null-prior bench: strategies whose backtest expectancy is reliably worse
-    # than random coin-flip entries with the same exits/sizing/regime gates
-    # (5-seed random-entry null, see .sweep_cache/sweep_results.json). They take
-    # no new positions but still manage and exit whatever they hold. Empty =
-    # nothing benched; add names to hard-gate them again. Re-derived from the
-    # null study: TrendTrail -6.6sigma, GoldenCross -2.2sigma, ReversionReaper
-    # -1.2sigma (SWEEP_HANDOFF.md addendum).
-    bench_strategies: tuple[str, ...] = ("TrendTrail", "GoldenCross", "ReversionReaper")
+    # Null-prior bench: strategies whose walk-forward expectancy is reliably
+    # worse than random coin-flip entries with the same exits/sizing/regime gates.
+    # Re-derived after the multi-timeframe/exit redesign by the multi-seed null
+    # study (`scripts/derive_bench.py`, 43 sym, 30d, 15m-2h, 6 seeds, z<=-1σ):
+    # RSISwing -10.6σ, LiquiditySweep -5.6σ, BreakoutBlitz -3.3σ,
+    # VolumeProfile -1.2σ. The old 15m-only list is obsolete — notably TrendTrail
+    # is now +7.2σ *above* null (not benched). They take no new positions but
+    # still manage and exit whatever they hold. Empty = nothing benched.
+    bench_strategies: tuple[str, ...] = ("RSISwing", "LiquiditySweep", "BreakoutBlitz", "VolumeProfile")
     funding_refresh_seconds: int = 3600  # funding-rate history cache TTL
     funding_zscore_period: int = 20  # lookback for "extreme" funding detection
     funding_zscore: float = 1.5      # fade funding only beyond this many std devs
@@ -370,6 +376,7 @@ def load_settings() -> Settings:
         trail_trigger_r=_env_float("LIZARD_TRAIL_TRIGGER_R", base_default("trail_trigger_r")),
         trail_distance_r=_env_float("LIZARD_TRAIL_DISTANCE_R", base_default("trail_distance_r")),
         min_risk_cost_mult=_env_float("LIZARD_MIN_RISK_COST_MULT", base_default("min_risk_cost_mult")),
+        max_spread_bps=_env_float("LIZARD_MAX_SPREAD_BPS", base_default("max_spread_bps")),
         min_edge_cost_mult=_env_float("LIZARD_MIN_EDGE_COST_MULT", base_default("min_edge_cost_mult")),
         edge_rebench_minutes=_env_float("LIZARD_EDGE_REBENCH_MINUTES", base_default("edge_rebench_minutes")),
         require_go_live_gate=_env_bool("LIZARD_REQUIRE_GO_LIVE_GATE", base_default("require_go_live_gate")),

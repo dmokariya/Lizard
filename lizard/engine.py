@@ -99,6 +99,7 @@ class Engine:
         self._action_seq = 0
         self._pending_reset_action: dict | None = None
         self._last_tickers: dict[str, dict] = {}
+        self._spread_by_sym: dict[str, float] = {}
         self._quote_at: dict[str, datetime] = {}
         self._exit_status: dict = {"at": None, "errors": {}}
         self._cooldown_until: dict[tuple[str, str], datetime] = self._load_cooldowns()
@@ -1543,6 +1544,9 @@ class Engine:
                 open_by_strategy[p.strategy] = open_by_strategy.get(p.strategy, 0) + 1
             funding = self._funding_data(strategy_names, symbols)
             self._build_features(symbols, bars_by_tf, tickers, funding)
+            # Persist the measured spread once per pass so the entry gate can
+            # refuse symbols whose book is too wide to overcome cost.
+            self._spread_by_sym = self._measured_spread_by_sym()
 
             # Give the RandomScout control a guaranteed foothold before the
             # signal strategies fill the (leverage-capped) book; otherwise it
@@ -1941,6 +1945,15 @@ class Engine:
             self._record_rejection("cost_rejected", name, sig, detail="zero stop distance")
             note(False, "cost_rejected")
             return False
+        if self.s.max_spread_bps > 0:
+            spread_bps = self._spread_by_sym.get(sym)
+            if spread_bps is not None and spread_bps > self.s.max_spread_bps:
+                self._bump("cost_rejected")
+                self._record_rejection("cost_rejected", name, sig,
+                                       detail=f"measured spread {spread_bps:.1f}bps > "
+                                              f"{self.s.max_spread_bps:g}bps cap")
+                note(False, "cost_rejected")
+                return False
         if name != "RandomScout" and self.s.min_risk_cost_mult > 0 and \
                 dist / ref < self.s.min_risk_cost_mult * self._round_trip_cost_frac(ticker, ref):
             self._skips["width"] += 1
