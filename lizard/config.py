@@ -276,9 +276,11 @@ class Settings:
     backtest_resolution: str = "15m"  # override to "4h"/"1d" for longer-horizon replays
     # Optional multi-timeframe replay that mirrors the live decision path (each
     # symbol evaluated on every bar size, first signal past the cost gate wins).
-    # Empty = single-resolution replay at `backtest_resolution`. Set to
-    # `timeframes` to validate exactly what live trades.
-    backtest_timeframes: tuple[str, ...] = ()
+    # Empty = single-resolution replay at `backtest_resolution`. Default to the
+    # timeframes live actually trades so walk-forward/deflated-Sharpe evidence
+    # measures the traded configuration; 5m is excluded because its realised edge
+    # is negative (the live engine throttles and skips it).
+    backtest_timeframes: tuple[str, ...] = ("15m", "30m", "1h", "2h")
     # Multi-fold walk-forward over the same real history: the window is split
     # into contiguous time segments scored independently (consistency across
     # periods), each compared against a random-entry null baseline.

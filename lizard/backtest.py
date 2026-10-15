@@ -510,6 +510,10 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
     """
     timeframes = tuple(timeframes) if timeframes else (settings.backtest_resolution,)
     if bars_by_tf is None:
+        # Only the single-resolution corpus is available, so replay just it —
+        # otherwise the clock (timeframes[0]) would have no bars and the run
+        # would silently produce zero trades.
+        timeframes = (settings.backtest_resolution,)
         bars_by_tf = {settings.backtest_resolution: dict(bars_by_sym)}
 
     def _sym_bars(sym: str) -> dict:
