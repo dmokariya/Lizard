@@ -129,6 +129,8 @@ class Engine:
         self._wfo_running: bool = False
         self._wfo_error: str | None = None
         self._last_book_archive: float = 0.0
+        self._maker_cal: dict | None = None
+        self._maker_cal_at: float = 0.0
         self._peak_equity: float = 0.0
         self._funnel: dict[str, int] = funnel.empty()
         self._funnel_lifetime: dict[str, int] = self._load_funnel_lifetime()
@@ -2531,21 +2533,39 @@ class Engine:
             # No touch archive: the fill side falls back to the configured prior,
             # so report that rather than 0.0 (which reads as "never fills").
             fill = buy_fill = sell_fill = self.s.maker_fill_prob
+        # Adverse selection must come from markout; the touch-based "run past"
+        # proxy is not adverse selection (it is bounded below by volatility and
+        # always looks large), so when markout is unavailable fall back to the
+        # configured prior rather than to that proxy.
         adverse = (mo.get("adverse_selection_bps") if mo.get("ok")
-                   else ev.get("adverse_selection_bps", self.s.maker_adverse_selection_bps))
+                   else self.s.maker_adverse_selection_bps)
         return {
             "ok": True, "source": "measured" if ev.get("ok") else "markout-only",
             "fill_prob": round(fill, 4),
             "buy_fill_prob": buy_fill,
             "sell_fill_prob": sell_fill,
             "adverse_selection_bps": round(adverse, 2),
-            "adverse_selection_source": "markout" if mo.get("ok") else "touch",
+            "adverse_selection_source": "markout" if mo.get("ok") else "configured",
             "snapshots": ev.get("snapshots", 0),
             "configured_fill_prob": self.s.maker_fill_prob,
             "configured_adverse_selection_bps": self.s.maker_adverse_selection_bps,
             "markout": mo,
             "symbols": ev.get("symbols", {}),
         }
+
+    def maker_calibration_cached(self, ttl_seconds: float = 600.0) -> dict:
+        """`maker_calibration` behind a short TTL, so the dashboard can show the
+        measured calibration the maker book uses without refetching candles on
+        every poll."""
+        now = time.monotonic()
+        if self._maker_cal is not None and (now - self._maker_cal_at) < ttl_seconds:
+            return self._maker_cal
+        try:
+            self._maker_cal = self.maker_calibration()
+        except Exception as exc:  # noqa: BLE001
+            self._maker_cal = {"ok": False, "error": str(exc), "source": "error"}
+        self._maker_cal_at = now
+        return self._maker_cal
 
     def _paper_evidence_model(self) -> str:
         """The simulated model paper evidence accrues under. Live execution is
@@ -2818,14 +2838,16 @@ class Engine:
             "snapshots": agg_n,
             "buy_fill_prob": round(agg_buy / agg_n, 3) if agg_n else 0.0,
             "sell_fill_prob": round(agg_sell / agg_n, 3) if agg_n else 0.0,
-            "adverse_selection_bps": adverse_bps,
+            "run_past_bps": adverse_bps,
             "symbols": out,
             "configured": {
                 "fill_prob": self.s.maker_fill_prob,
                 "adverse_selection_bps": self.s.maker_adverse_selection_bps,
             },
-            "note": "Measured from archived quotes + candles; descriptive only. "
-                    "Paper maker fills use the configured conservative prior.",
+            "note": "Fill probability is touch-based. `run_past_bps` is the average "
+                    "excursion through the quote over 3 bars — NOT adverse selection "
+                    "(it grows with volatility); true adverse selection is the markout "
+                    "in Engine.maker_calibration.",
         }
 
     def snapshot(self) -> dict:

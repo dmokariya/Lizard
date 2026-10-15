@@ -96,11 +96,30 @@ class MakerCalibrationTests(unittest.TestCase):
         try:
             e.maker_evidence = lambda *a, **k: {
                 "ok": True, "buy_fill_prob": 0.6, "sell_fill_prob": 0.4,
-                "adverse_selection_bps": 2.0, "snapshots": 100, "symbols": {}}
+                "run_past_bps": 60.0, "snapshots": 100, "symbols": {}}
+            e.markout_evidence = lambda *a, **k: {
+                "ok": True, "adverse_selection_bps": 2.0, "horizons": {}}
             cal = e.maker_calibration()
             self.assertTrue(cal["ok"])
             self.assertAlmostEqual(cal["fill_prob"], 0.5)
             self.assertEqual(cal["adverse_selection_bps"], 2.0)
+            self.assertEqual(cal["adverse_selection_source"], "markout")
+        finally:
+            e.close()
+
+    def test_run_past_proxy_is_not_used_as_adverse_selection(self):
+        # The touch "run past" excursion is not adverse selection; with no
+        # markout the calibration must fall back to the configured prior.
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp)
+        try:
+            e.maker_evidence = lambda *a, **k: {
+                "ok": True, "buy_fill_prob": 0.6, "sell_fill_prob": 0.4,
+                "run_past_bps": 60.0, "snapshots": 100, "symbols": {}}
+            e.markout_evidence = lambda *a, **k: {"ok": False, "error": "no candles"}
+            cal = e.maker_calibration()
+            self.assertEqual(cal["adverse_selection_bps"], e.s.maker_adverse_selection_bps)
+            self.assertEqual(cal["adverse_selection_source"], "configured")
         finally:
             e.close()
 

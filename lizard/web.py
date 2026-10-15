@@ -201,9 +201,9 @@ class Dashboard:
 
     def _maker_payload(self) -> dict:
         out = dict(self.engine.maker_evidence())
-        # The calibration the lab's maker book actually used is already measured
-        # and persisted; recomputing markout here would block the dashboard.
-        out["calibration"] = (self.engine.lab_latest() or {}).get("maker_calibration")
+        # The calibration the maker book would use, measured fresh (cached); the
+        # touch "run past" proxy in maker_evidence is not adverse selection.
+        out["calibration"] = self.engine.maker_calibration_cached()
         return out
 
     def _edges_payload(self) -> dict:
@@ -290,7 +290,13 @@ class Dashboard:
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 qs = parse_qs(parsed.query)
-                if parsed.path == "/api/snapshot":
+                if parsed.path == "/healthz":
+                    # Lock-free liveness probe: heavy background research (lab /
+                    # walk-forward) can stall /api/health, which made the health
+                    # watchdog restart the whole engine mid-run. This touches no
+                    # engine state so it answers whenever the process is alive.
+                    self._json({"ok": True})
+                elif parsed.path == "/api/snapshot":
                     self._json(dashboard._get())
                 elif parsed.path == "/api/trades":
                     self._json(dashboard._trades_payload(qs))
@@ -1884,19 +1890,19 @@ async function loadMaker(){
   let d={};
   try{ d=await (await fetch('/api/maker')).json(); }catch(e){ cards.innerHTML=''; return; }
   if(!d.ok){ cards.innerHTML=`<div class="card"><div class="label">Maker evidence</div><div class="val neg">unavailable</div><div class="sub">${esc(d.error||'')}</div></div>`; return; }
+  const cal=d.calibration||{};
+  const mo=(cal.markout&&cal.markout.ok)?cal.adverse_selection_bps:null;
   cards.innerHTML=[
     ['Passive buy fill %',((d.buy_fill_prob||0)*100).toFixed(1)+'%','quotes traded through within 3 bars',''],
     ['Passive sell fill %',((d.sell_fill_prob||0)*100).toFixed(1)+'%','quotes traded through within 3 bars',''],
-    ['Adverse selection',fmt(d.adverse_selection_bps)+' bps','avg move against a filled quote',(d.adverse_selection_bps?'neg':'')],
+    ['Run-past (3-bar)',fmt(d.run_past_bps)+' bps','avg excursion through the quote — NOT adverse selection',''],
+    ['Adverse selection', mo==null?'— (no markout)':fmt(mo)+' bps', mo==null?'measured by markout','markout: avg move against a filled quote',(mo?'':'')],
     ['Snapshots',fmtInt(d.snapshots||0),(d.resolution||'')+' archive window',''],
     ['Measured vs prior', ((d.buy_fill_prob||0)*100).toFixed(1)+'% vs '+((((d.configured||{}).fill_prob)||0)*100).toFixed(0)+'%',
       'measured passive-buy fill vs configured maker_fill_prob — fills still use the prior','warn'],
-    ['Adverse vs prior', fmt(d.adverse_selection_bps)+' vs '+fmt(((d.configured||{}).adverse_selection_bps)||0)+' bps',
-      'measured adverse selection vs configured prior','warn'],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('')
    +`<div class="card" style="grid-column:1/-1"><div class="label">Note</div><div class="sub">${esc(d.note||'')}</div></div>`;
-  const cal=d.calibration;
-  if(cal){
+  if(Object.keys(cal).length){
     const cf=(cal.fill_prob||0)*100, pri=((cal.configured_fill_prob)||0)*100;
     cards.innerHTML+=`<div class="card" style="grid-column:1/-1"><div class="label">Calibration used by the maker book</div>`+
       `<div class="val ${cal.ok?'pos':'warn'}">${cf.toFixed(1)}% fill · ${fmt(cal.adverse_selection_bps||0)} bps adverse</div>`+

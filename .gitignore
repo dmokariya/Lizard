@@ -15,4 +15,6 @@ lizard.db
 .sweep_cache/
 .lab_cache/
 bench_suggested.json
+exec_study.json
+exec_compare.json
 

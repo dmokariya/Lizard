@@ -13,7 +13,7 @@ set -u
 cd "$(dirname "$0")/.."
 
 RESTART="${LIZARD_RESTART_SECONDS:-5}"
-HEALTH_URL="${LIZARD_HEALTH_URL:-http://127.0.0.1:4002/api/health}"
+HEALTH_URL="${LIZARD_HEALTH_URL:-http://127.0.0.1:4002/healthz}"
 GRACE="${LIZARD_HEALTH_GRACE:-240}"
 PY=".venv/bin/python"
 [ -x "$PY" ] || PY="python3"
