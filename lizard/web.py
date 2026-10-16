@@ -1893,8 +1893,8 @@ async function loadMaker(){
   cards.innerHTML=[
     ['Passive buy fill %',((d.buy_fill_prob||0)*100).toFixed(1)+'%','quotes traded through within 3 bars',''],
     ['Passive sell fill %',((d.sell_fill_prob||0)*100).toFixed(1)+'%','quotes traded through within 3 bars',''],
-    ['Run-past (3-bar)',fmt(d.run_past_bps)+' bps','avg excursion through the quote — NOT adverse selection',''],
-    ['Adverse selection', mo==null?'— (no markout)':fmt(mo)+' bps', mo==null?'measured by markout','markout: avg move against a filled quote',(mo?'':'')],
+    ['Run-past (3-bar)',fmt(d.run_past_bps)+' bps','avg excursion through the quote - NOT adverse selection',''],
+    ['Adverse selection', mo==null?'-':fmt(mo)+' bps', mo==null?'no markout yet (measuring)':'markout: avg move against a filled quote', mo==null?'warn':''],
     ['Snapshots',fmtInt(d.snapshots||0),(d.resolution||'')+' archive window',''],
     ['Measured vs prior', ((d.buy_fill_prob||0)*100).toFixed(1)+'% vs '+((((d.configured||{}).fill_prob)||0)*100).toFixed(0)+'%',
       'measured passive-buy fill vs configured maker_fill_prob — fills still use the prior','warn'],
