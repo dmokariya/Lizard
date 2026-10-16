@@ -130,9 +130,9 @@ class Engine:
         self._wfo_running: bool = False
         self._wfo_error: str | None = None
         self._last_book_archive: float = 0.0
-        self._maker_cal: dict | None = None
-        self._maker_cal_at: float = 0.0
-        self._maker_cal_running: bool = False
+        self._maker_view: dict | None = None
+        self._maker_view_at: float = 0.0
+        self._maker_view_running: bool = False
         self._peak_equity: float = 0.0
         self._funnel: dict[str, int] = funnel.empty()
         self._funnel_lifetime: dict[str, int] = self._load_funnel_lifetime()
@@ -2555,29 +2555,32 @@ class Engine:
             "symbols": ev.get("symbols", {}),
         }
 
-    def maker_calibration_cached(self, ttl_seconds: float = 600.0) -> dict:
-        """Non-blocking `maker_calibration`: markout needs candles for the whole
-        book and takes ~30s, so it is measured on a background thread and the
-        last value (or a 'warming' marker) is returned immediately. This keeps
-        the dashboard's `/api/maker` request fast instead of timing out."""
+    def maker_view_cached(self, ttl_seconds: float = 600.0) -> dict:
+        """Non-blocking maker evidence + calibration. Both fetch candles for the
+        whole book (tens of seconds), so they are measured on a background thread
+        and the last value (or a 'warming' marker) is returned immediately. This
+        keeps the dashboard's `/api/maker` fast instead of timing out."""
         now = time.monotonic()
-        if self._maker_cal is not None and (now - self._maker_cal_at) < ttl_seconds:
-            return self._maker_cal
-        if not self._maker_cal_running:
-            self._maker_cal_running = True
-            threading.Thread(target=self._maker_cal_refresh, daemon=True).start()
-        if self._maker_cal is not None:
-            return self._maker_cal
-        return {"ok": False, "source": "warming",
-                "note": "measuring maker calibration…"}
+        if self._maker_view is not None and (now - self._maker_view_at) < ttl_seconds:
+            return self._maker_view
+        if not self._maker_view_running:
+            self._maker_view_running = True
+            threading.Thread(target=self._maker_view_refresh, daemon=True).start()
+        if self._maker_view is not None:
+            return self._maker_view
+        return {"ok": False, "source": "warming", "note": "measuring maker evidence…",
+                "calibration": {"ok": False, "source": "warming"}}
 
-    def _maker_cal_refresh(self) -> None:
+    def _maker_view_refresh(self) -> None:
         try:
-            self._maker_cal = self.maker_calibration()
+            ev = self.maker_evidence()
+            cal = self.maker_calibration()
+            self._maker_view = {**ev, "calibration": cal}
         except Exception as exc:  # noqa: BLE001
-            self._maker_cal = {"ok": False, "error": str(exc), "source": "error"}
-        self._maker_cal_at = time.monotonic()
-        self._maker_cal_running = False
+            self._maker_view = {"ok": False, "error": str(exc), "source": "error",
+                                "calibration": {"ok": False, "error": str(exc)}}
+        self._maker_view_at = time.monotonic()
+        self._maker_view_running = False
 
     def _paper_evidence_model(self) -> str:
         """The simulated model paper evidence accrues under. Live execution is

@@ -200,11 +200,9 @@ class Dashboard:
         }
 
     def _maker_payload(self) -> dict:
-        out = dict(self.engine.maker_evidence())
-        # The calibration the maker book would use, measured fresh (cached); the
-        # touch "run past" proxy in maker_evidence is not adverse selection.
-        out["calibration"] = self.engine.maker_calibration_cached()
-        return out
+        # Non-blocking: the heavy book/candle measurement runs on a background
+        # thread and this returns the cached value (or a warming marker).
+        return self.engine.maker_view_cached()
 
     def _edges_payload(self) -> dict:
         view = self.engine.edge_view()

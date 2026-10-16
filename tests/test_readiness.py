@@ -107,6 +107,24 @@ class MakerCalibrationTests(unittest.TestCase):
         finally:
             e.close()
 
+    def test_maker_view_is_non_blocking_when_cold(self):
+        tmp = tempfile.mkdtemp()
+        e = engine_for(tmp)
+        try:
+            import time as _t
+
+            def slow(*a, **k):
+                _t.sleep(5)
+                return {"ok": True, "calibration": {"ok": True}}
+            e.maker_evidence = slow
+            e.maker_calibration = slow
+            t0 = _t.monotonic()
+            out = e.maker_view_cached()
+            self.assertLess(_t.monotonic() - t0, 1.0)
+            self.assertEqual(out.get("source"), "warming")
+        finally:
+            e.close()
+
     def test_run_past_proxy_is_not_used_as_adverse_selection(self):
         # The touch "run past" excursion is not adverse selection; with no
         # markout the calibration must fall back to the configured prior.
