@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import random
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -131,6 +132,7 @@ class Engine:
         self._last_book_archive: float = 0.0
         self._maker_cal: dict | None = None
         self._maker_cal_at: float = 0.0
+        self._maker_cal_running: bool = False
         self._peak_equity: float = 0.0
         self._funnel: dict[str, int] = funnel.empty()
         self._funnel_lifetime: dict[str, int] = self._load_funnel_lifetime()
@@ -2554,18 +2556,28 @@ class Engine:
         }
 
     def maker_calibration_cached(self, ttl_seconds: float = 600.0) -> dict:
-        """`maker_calibration` behind a short TTL, so the dashboard can show the
-        measured calibration the maker book uses without refetching candles on
-        every poll."""
+        """Non-blocking `maker_calibration`: markout needs candles for the whole
+        book and takes ~30s, so it is measured on a background thread and the
+        last value (or a 'warming' marker) is returned immediately. This keeps
+        the dashboard's `/api/maker` request fast instead of timing out."""
         now = time.monotonic()
         if self._maker_cal is not None and (now - self._maker_cal_at) < ttl_seconds:
             return self._maker_cal
+        if not self._maker_cal_running:
+            self._maker_cal_running = True
+            threading.Thread(target=self._maker_cal_refresh, daemon=True).start()
+        if self._maker_cal is not None:
+            return self._maker_cal
+        return {"ok": False, "source": "warming",
+                "note": "measuring maker calibration…"}
+
+    def _maker_cal_refresh(self) -> None:
         try:
             self._maker_cal = self.maker_calibration()
         except Exception as exc:  # noqa: BLE001
             self._maker_cal = {"ok": False, "error": str(exc), "source": "error"}
-        self._maker_cal_at = now
-        return self._maker_cal
+        self._maker_cal_at = time.monotonic()
+        self._maker_cal_running = False
 
     def _paper_evidence_model(self) -> str:
         """The simulated model paper evidence accrues under. Live execution is
