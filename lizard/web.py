@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -293,7 +294,8 @@ class Dashboard:
                     # walk-forward) can stall /api/health, which made the health
                     # watchdog restart the whole engine mid-run. This touches no
                     # engine state so it answers whenever the process is alive.
-                    self._json({"ok": True})
+                    # `build` lets a stale open tab self-reload after a deploy.
+                    self._json({"ok": True, "build": _BUILD})
                 elif parsed.path == "/api/snapshot":
                     self._json(dashboard._get())
                 elif parsed.path == "/api/trades":
@@ -344,7 +346,8 @@ class Dashboard:
                     trading = "true" if dashboard._get().get("trading", True) else "false"
                     body = (_PAGE.replace("__FAVICON__", _FAVICON_URI)
                             .replace("__LOGOMARK__", _LOGO_SVG)
-                            .replace("__TRADING__", trading).encode())
+                            .replace("__TRADING__", trading)
+                            .replace("__BUILD__", _BUILD).encode())
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -1079,6 +1082,7 @@ const excursionCells = (t) => `<td class="num pos">${fmt(t.mfe)}</td>`+
   `<td class="num ${cls(t.return_pct)}">${fmt(t.return_pct)}%</td>`;
 
 const INITIAL_TRADING=__TRADING__;
+const BUILD='__BUILD__';
 let currentView='overview';
 let questionsOpen=false;
 let lastRenderKey=null;
@@ -2392,11 +2396,19 @@ setRunning(INITIAL_TRADING);
 
 // Polling only while the tab is visible: a hidden dashboard tab does no browser
 // or server work, so leaving it open in the background is effectively free.
-let pollTimer=null, tabTimer=null;
+let pollTimer=null, tabTimer=null, buildTimer=null;
+async function checkBuild(){
+  try{
+    const r=await fetch('/healthz'); const d=await r.json();
+    if(d && d.build && d.build!==BUILD){ console.warn('dashboard updated — reloading'); location.reload(); }
+  }catch(e){}
+}
 function startTimers(){
   if(pollTimer) return;
+  checkBuild();
   poll();
   pollTimer=setInterval(poll,3000);
+  buildTimer=setInterval(checkBuild,15000);
   tabTimer=setInterval(()=>{
     if(currentView==='exits') loadExits();
     else if(currentView==='learning') loadLearning();
@@ -2407,8 +2419,8 @@ function startTimers(){
   },5000);
 }
 function stopTimers(){
-  clearInterval(pollTimer); clearInterval(tabTimer);
-  pollTimer=null; tabTimer=null;
+  clearInterval(pollTimer); clearInterval(tabTimer); clearInterval(buildTimer);
+  pollTimer=null; tabTimer=null; buildTimer=null;
 }
 document.addEventListener('visibilitychange',()=>{
   if(document.hidden) stopTimers();
@@ -2419,3 +2431,5 @@ if(document.hidden) stopTimers(); else startTimers();
 </body>
 </html>
 """
+
+_BUILD = hashlib.sha1(_PAGE.encode("utf-8")).hexdigest()[:12]
