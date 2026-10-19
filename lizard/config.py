@@ -29,6 +29,22 @@ class Settings:
     # against Delta by client id: a proven-absent entry is rolled back as
     # REJECTED, an unreadable broker keeps it owned as UNKNOWN.
     order_confirm_timeout_seconds: int = 300
+    # Offline protection. Once a LIVE entry is confirmed, a reduce-only stop
+    # order is placed on Delta at the position's stop, so the stop survives this
+    # process going offline. The adapter cancels/replaces it as the position
+    # changes and recognises an exchange stop fill as a normal exit.
+    exchange_stop_enabled: bool = True
+    exchange_stop_trigger_method: str = "mark_price"
+    # Deadman heartbeat for resting ENTRY orders only. Delta's deadman can
+    # cancel orders but cannot close positions, so it is scoped to symbols that
+    # still have an un-filled entry; expiry cancels those entries and never
+    # touches the protective stop of a filled position (one position/symbol).
+    heartbeat_enabled: bool = True
+    heartbeat_id: str = "lizard-entry-guard"
+    # Must exceed several engine loops: a missed ack while the process is alive
+    # would cancel a resting entry. The engine acks once per pass.
+    heartbeat_ttl_ms: int = 120000
+    heartbeat_unhealthy_count: int = 1
 
     # WebSocket market/account feed.
     feed_enabled: bool = True
@@ -383,6 +399,14 @@ def load_settings() -> Settings:
         go_live_min_dsr=_env_float("LIZARD_GO_LIVE_MIN_DSR", base_default("go_live_min_dsr")),
         live_risk_scale=_env_float("LIZARD_LIVE_RISK_SCALE", base_default("live_risk_scale")),
         live_max_notional=_env_float("LIZARD_LIVE_MAX_NOTIONAL", base_default("live_max_notional")),
+        exchange_stop_enabled=_env_bool("LIZARD_EXCHANGE_STOP", base_default("exchange_stop_enabled")),
+        exchange_stop_trigger_method=os.getenv(
+            "LIZARD_EXCHANGE_STOP_TRIGGER", base_default("exchange_stop_trigger_method")),
+        heartbeat_enabled=_env_bool("LIZARD_HEARTBEAT", base_default("heartbeat_enabled")),
+        heartbeat_id=os.getenv("LIZARD_HEARTBEAT_ID", base_default("heartbeat_id")),
+        heartbeat_ttl_ms=_env_int("LIZARD_HEARTBEAT_TTL_MS", base_default("heartbeat_ttl_ms")),
+        heartbeat_unhealthy_count=_env_int("LIZARD_HEARTBEAT_UNHEALTHY_COUNT",
+                                           base_default("heartbeat_unhealthy_count")),
         reentry_cooldown_min=_env_int("LIZARD_REENTRY_COOLDOWN_MIN", base_default("reentry_cooldown_min")),
         min_sample_size=_env_int("LIZARD_MIN_SAMPLE_SIZE", base_default("min_sample_size")),
         promotion_days=_env_int("LIZARD_PROMOTION_DAYS", base_default("promotion_days")),

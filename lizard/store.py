@@ -280,6 +280,11 @@ _POSITION_MIGRATIONS: dict[str, str] = {
     "last_exit_scan_ts": 'REAL NOT NULL DEFAULT 0',
     "trail_trigger_r": 'REAL',
     "trail_distance_r": 'REAL',
+    "stop_order_id": "TEXT",
+    "stop_client_id": "TEXT",
+    "stop_order_price": 'REAL NOT NULL DEFAULT 0',
+    "stop_protected_qty": 'INTEGER NOT NULL DEFAULT 0',
+    "stop_error": "TEXT",
 
     "exit_client_id": "TEXT",
     "kind": "TEXT NOT NULL DEFAULT 'EDGE'",
@@ -315,6 +320,11 @@ _POSITION_FIELDS: tuple[str, ...] = (
     "last_exit_scan_ts",
     "trail_trigger_r",
     "trail_distance_r",
+    "stop_order_id",
+    "stop_client_id",
+    "stop_order_price",
+    "stop_protected_qty",
+    "stop_error",
 )
 
 _UNVERIFIED_STRATEGIES = {"live", "external", "", None}

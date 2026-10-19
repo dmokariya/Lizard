@@ -120,6 +120,15 @@ class Engine:
         self._reconcile_status: dict = {"enabled": False, "ok": False, "at": None,
                                         "balance": None, "positions": 0,
                                         "paper_balance": None, "drift": None, "error": None}
+        self._protection_status: dict = {"enabled": False, "at": None,
+                                         "trigger_method": None, "positions": {}}
+        self._heartbeat_status: dict = {"enabled": False, "armed": False,
+                                        "id": None, "pending_symbols": [],
+                                        "ttl_ms": None, "last_ack": None,
+                                        "error": None, "at": None}
+        self._heartbeat_armed: bool = False
+        self._heartbeat_symbols: list[str] = []
+        self._heartbeat_last_ack: str | None = None
         self._backtest_latest: dict | None = self.store.backtest_latest()
         self._backtest_running: bool = False
         self._backtest_error: str | None = None
@@ -144,7 +153,9 @@ class Engine:
         self._last_candidate: dict[tuple[str, str, str], datetime] = {}
         self._last_edge_resolve: float = 0.0
         self._last_edge_recompute: float = 0.0
-        self._last_backup_attempt: float = 0.0
+        # Monotonic clock, so a fresh process must not wait for the machine's
+        # uptime to pass the retry window before its first backup.
+        self._last_backup_attempt: float = float("-inf")
         self._edge_dirty: bool = True
         self._edge_states: dict[str, dict] = self.store.edge_states()
         self._edge_view: dict = {"enabled": False, "strategies": [], "conditional": [],
@@ -251,6 +262,11 @@ class Engine:
             last_exit_scan_ts=row.get("last_exit_scan_ts") or 0,
             trail_trigger_r=row.get("trail_trigger_r"),
             trail_distance_r=row.get("trail_distance_r"),
+            stop_order_id=row.get("stop_order_id"),
+            stop_client_id=row.get("stop_client_id"),
+            stop_order_price=row.get("stop_order_price") or 0,
+            stop_protected_qty=row.get("stop_protected_qty") or 0,
+            stop_error=row.get("stop_error"),
         )
 
     def _row_belongs_to_current_model(self, row: dict) -> bool:
@@ -619,6 +635,20 @@ class Engine:
             elif kind == "stop":
                 self.set_trading(False)
                 result = {"trading": self.trading_enabled}
+            elif kind == "flatten":
+                # Resolve anything the exchange already filled (including a
+                # stop) before submitting fresh exits, so Flatten cannot race a
+                # protective order that triggered since the last pass.
+                if self.s.live_trading:
+                    try:
+                        self._confirm_fills()
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("flatten pre-confirm failed (continuing): %s", exc)
+                result = self._flatten("operator")
+                self.set_trading(False)
+                self._manage_heartbeat()
+                result["trading"] = self.trading_enabled
+                log.warning("FLATTEN & HALT: %s", result)
             elif kind == "reset":
                 # The wipe itself happens in drain_actions() after the exposure
                 # guard, so the action stays `queued` until it is truly applied
@@ -1429,7 +1459,101 @@ class Engine:
         except Exception as exc:
             errors["exit_scan"] = str(exc)
         self._check_drawdown()
+        self._sync_protection()
+        self._manage_heartbeat()
         self._exit_status = {"at": datetime.now(timezone.utc).isoformat(), "errors": {**self._exit_status.get("errors", {}), **errors}}
+
+    def _sync_protection(self) -> None:
+        """Keep exchange-side protective stops in step with the live book."""
+        if not self.s.live_trading:
+            self._protection_status = {"enabled": False, "at": None,
+                                       "trigger_method": None, "positions": {}}
+            return
+        try:
+            self._protection_status = self.broker.ensure_protection()
+        except Exception as exc:  # noqa: BLE001
+            self._protection_status = {"enabled": True,
+                                       "at": datetime.now(timezone.utc).isoformat(),
+                                       "trigger_method": self.s.exchange_stop_trigger_method,
+                                       "positions": {}, "error": str(exc)}
+            log.warning("protective stop sync failed: %s", exc)
+
+    def _manage_heartbeat(self) -> None:
+        """Delta deadman for resting ENTRY orders only.
+
+        Delta's deadman actions can cancel orders but cannot close positions.
+        It is armed only while an entry is still un-filled, so expiry on a dead
+        process cancels that entry and never removes the protective stop of a
+        filled position (one position per symbol).
+        """
+        now = datetime.now(timezone.utc)
+        status: dict = {
+            "enabled": bool(self.s.live_trading and self.s.heartbeat_enabled),
+            "armed": self._heartbeat_armed,
+            "id": self.s.heartbeat_id,
+            "pending_symbols": [],
+            "ttl_ms": self.s.heartbeat_ttl_ms,
+            "last_ack": self._heartbeat_last_ack,
+            "error": None,
+            "at": now.isoformat(),
+            "note": "cancels resting entry orders if Lizard stops acking; "
+                    "it cannot close filled positions",
+        }
+        if not status["enabled"]:
+            self._heartbeat_status = status
+            return
+        pending = sorted({
+            p.symbol for p in self.broker.positions.values()
+            if not is_terminal(p.state)
+            and (p.entry_pending
+                 or (not is_live(p.state) and p.state in (INTENT, SUBMITTED, ACKNOWLEDGED)))
+        })
+        status["pending_symbols"] = pending
+        if not pending:
+            if self._heartbeat_armed:
+                try:
+                    self.desk.write("heartbeat_ack",
+                                    body={"heartbeat_id": self.s.heartbeat_id, "ttl": 0})
+                    self._heartbeat_armed = False
+                    self._heartbeat_symbols = []
+                    self._heartbeat_last_ack = now.isoformat()
+                    status["armed"] = False
+                    status["last_ack"] = self._heartbeat_last_ack
+                except Exception as exc:  # noqa: BLE001
+                    status["error"] = str(exc)
+                    log.warning("heartbeat disable failed: %s", exc)
+            self._heartbeat_status = status
+            return
+        if not self._heartbeat_armed or pending != self._heartbeat_symbols:
+            body = {
+                "heartbeat_id": self.s.heartbeat_id,
+                "impact": "products",
+                "product_symbols": pending,
+                "default_ttl": self.s.heartbeat_ttl_ms,
+                "config": [{"action": "cancel_orders",
+                            "unhealthy_count": self.s.heartbeat_unhealthy_count}],
+            }
+            try:
+                self.desk.write("heartbeat_create", body=body)
+                self._heartbeat_armed = True
+                self._heartbeat_symbols = pending
+            except Exception as exc:  # noqa: BLE001
+                status["error"] = str(exc)
+                log.warning("heartbeat create failed: %s", exc)
+        if self._heartbeat_armed:
+            try:
+                resp = self.desk.write(
+                    "heartbeat_ack",
+                    body={"heartbeat_id": self.s.heartbeat_id,
+                          "ttl": self.s.heartbeat_ttl_ms})
+                self._heartbeat_last_ack = now.isoformat()
+                status["last_ack"] = self._heartbeat_last_ack
+                status["armed"] = True
+                status["expires_at"] = (resp or {}).get("heartbeat_timestamp")
+            except Exception as exc:  # noqa: BLE001
+                status["error"] = str(exc)
+                log.warning("heartbeat ack failed: %s", exc)
+        self._heartbeat_status = status
 
     def run_pass(self) -> None:
         s = self.s
@@ -1694,6 +1818,8 @@ class Engine:
             self._recompute_edges()
             self._log_daily_evidence()
         self._finish_funnel()
+        self._sync_protection()
+        self._manage_heartbeat()
         self.last_pass_at = datetime.now(timezone.utc)
 
     def refresh_desk(self) -> None:
@@ -2286,23 +2412,53 @@ class Engine:
         self.set_trading(False)
         log.error("CATASTROPHIC halt: %s — trading halted", why)
 
-    def _flatten(self, reason: str) -> None:
+    def _flatten(self, reason: str) -> dict:
+        """Close every managed position and cancel un-filled entry orders.
+
+        Safe to call from the catastrophic guard and from the operator's
+        Flatten & Halt action. Per-symbol failures never abort the rest of the
+        book; the returned counts are what the dashboard reports.
+        """
+        result: dict = {"attempted": 0, "confirmed": 0, "submitted": 0,
+                        "cancelled_entries": 0, "errors": {}}
+        if self.s.live_trading and hasattr(self.broker, "cancel_pending_entries"):
+            try:
+                cancelled = self.broker.cancel_pending_entries()
+                result["cancelled_entries"] = cancelled.get("cancelled", 0)
+                result["errors"].update(cancelled.get("errors", {}))
+            except Exception as exc:  # noqa: BLE001
+                result["errors"]["pending"] = str(exc)
         for sym, pos in list(self.broker.positions.items()):
             if not is_live(pos.state):
                 continue
-            ticker = self._last_tickers.get(sym)
-            ref = self._mid(ticker, pos.entry_price)
-            fill = self.broker.close(
-                sym, ref, reason,
-                exit_half_spread=self._half_spread(ticker, ref),
-                funding_cost=self._exit_funding_cost(pos, datetime.now(timezone.utc).timestamp()),
-            )
-            if fill is not None:
-                fill.mfe, fill.mae = self._excursions(pos, None, None)
-                self._archive_closed(pos, fill)
-                log.warning("LIQUIDATE %s %s %s pnl=%.2f", fill.strategy, fill.side, fill.symbol, fill.pnl)
-            else:
-                self._journal(pos, reason)
+            result["attempted"] += 1
+            try:
+                ticker = self._last_tickers.get(sym)
+                ref = self._mid(ticker, pos.entry_price)
+                try:
+                    funding = self._exit_funding_cost(
+                        pos, datetime.now(timezone.utc).timestamp())
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("funding estimate failed for %s (closing anyway): %s", sym, exc)
+                    funding = None
+                fill = self.broker.close(
+                    sym, ref, reason,
+                    exit_half_spread=self._half_spread(ticker, ref),
+                    funding_cost=funding,
+                )
+                if fill is not None:
+                    fill.mfe, fill.mae = self._excursions(pos, None, None)
+                    self._archive_closed(pos, fill)
+                    result["confirmed"] += 1
+                    log.warning("LIQUIDATE %s %s %s pnl=%.2f",
+                                fill.strategy, fill.side, fill.symbol, fill.pnl)
+                else:
+                    self._journal(pos, reason)
+                    result["submitted"] += 1
+            except Exception as exc:  # noqa: BLE001
+                result["errors"][sym] = str(exc)
+                log.warning("flatten failed for %s: %s", sym, exc)
+        return result
 
     def strategy_view(self, execution_model: str | None = None) -> list[dict]:
         """Per-strategy metrics plus the learning allocation decision for the
@@ -2755,6 +2911,8 @@ class Engine:
             "data_age_seconds": data_age,
             "last_reconcile_at": self._reconcile_status.get("at"),
             "reconcile_ok": self._reconcile_status.get("ok"),
+            "protection": self._protection_status,
+            "heartbeat": self._heartbeat_status,
             "broker_last_error": getattr(self.broker, "last_error", None),
             "exit_management": dict(self._exit_status),
             "reserved_notional": sum(p.notional for p in self.broker.positions.values()
@@ -2891,6 +3049,11 @@ class Engine:
                 "kind": p.kind, "execution_model": p.execution_model,
                 "learning_eligible": p.learning_eligible,
                 "exchange_order_id": p.exchange_order_id,
+                "stop_order_id": p.stop_order_id,
+                "stop_order_price": p.stop_order_price,
+                "stop_protected_qty": p.stop_protected_qty,
+                "stop_error": p.stop_error,
+                "exchange_stop": bool(p.stop_order_id),
                 "lifecycle": [] if is_live(p.state) else self._lifecycle_trail(p.client_id),
             }
             (positions if is_live(p.state) else pending).append(row)
@@ -2932,6 +3095,8 @@ class Engine:
             "universe": self.market.symbols(),
             "wallet": self.wallet_view(),
             "reconcile": self._reconcile_status,
+            "protection": self._protection_status,
+            "heartbeat": self._heartbeat_status,
             "live_positions": self._live_positions,
             "skips": dict(self._skips),
             "reentry_cooldown_min": self.s.reentry_cooldown_min,

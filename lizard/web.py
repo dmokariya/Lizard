@@ -376,6 +376,8 @@ class Dashboard:
                     self._json({"ok": True, **dashboard.engine.queue_action("start")})
                 elif self.path == "/api/stop":
                     self._json({"ok": True, **dashboard.engine.queue_action("stop")})
+                elif self.path == "/api/flatten":
+                    self._json({"ok": True, **dashboard.engine.queue_action("flatten")})
                 elif self.path == "/api/reset":
                     self._json({"ok": True, **dashboard.engine.queue_action("reset")})
                 elif self.path == "/api/reset_learning":
@@ -551,7 +553,8 @@ td.num{font-variant-numeric:tabular-nums}
   <span class="pill stopped" id="statusPill"><span class="led"></span><span id="statusText">…</span></span>
   <div class="status">
     <button class="btn start" id="btnStart" onclick="control('start')" disabled>&#9654; Start Trading</button>
-    <button class="btn stop" id="btnStop" onclick="control('stop')" disabled>&#9632; Stop Trading</button>
+    <button class="btn stop" id="btnStop" onclick="control('stop')" disabled title="Stop new entries only — open positions keep being managed and protected">&#9632; Stop Entries</button>
+    <button class="btn stop" id="btnFlatten" onclick="control('flatten')" disabled title="Close every open position, cancel resting entries, then halt">&#9888; Flatten &amp; Halt</button>
   </div>
 </div>
 
@@ -645,7 +648,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Open Positions <span class="count" id="posCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Symbol</th><th>Strategy</th><th>State</th><th>Kind</th><th>Side</th><th class="num">Qty</th><th class="num">Notional</th><th class="num">Lev</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">Stop</th><th class="num">Target</th><th class="num">UPL</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Symbol</th><th>Strategy</th><th>State</th><th>Kind</th><th>Side</th><th class="num">Qty</th><th class="num">Notional</th><th class="num">Lev</th><th class="num">Entry</th><th class="num">Mark</th><th class="num">Stop</th><th class="num">Target</th><th class="num">UPL</th><th>Exch Stop</th><th>Reason</th></tr></thead>
         <tbody id="posBody"></tbody>
       </table></div>
     </div>
@@ -1097,6 +1100,8 @@ function setRunning(r, venue){
   document.getElementById('statusText').textContent = (venue?venue+' · ':'')+(r?'TRADING ON':'TRADING OFF');
   document.getElementById('btnStart').disabled = r;
   document.getElementById('btnStop').disabled = !r;
+  const bf=document.getElementById('btnFlatten');
+  if(bf) bf.disabled = !(r || (window.__openPositions||0)>0);
 }
 
 function setOffline(){
@@ -1122,6 +1127,7 @@ async function pollAction(kind, msgEl){
 
 async function control(action){
   if(action==='reset' && !confirm('FULL WIPE: delete trades, wallet, positions and orders? This is not the learning reset.')) return;
+  if(action==='flatten' && !confirm('FLATTEN & HALT: close every open position, cancel resting entry orders, and stop new entries?\n\nLive exits are submitted as reduce-only market orders and confirmed from exchange fills. The dashboard will show what actually landed.')) return;
   let d={};
   try{ d=await (await fetch('/api/'+action,{method:'POST'})).json(); }catch(e){ return; }
   // The engine applies actions on its own thread; reflect the queued status
@@ -1288,6 +1294,14 @@ function renderHealth(h, fn, d){
   const extPos=h.external_positions||[];
   const unknownDetail=h.unknown_detail||[];
   const sample=h.learning_sample||{};
+  const prot=h.protection||{};
+  const hb=h.heartbeat||{};
+  const protRows=prot.positions||{};
+  const protGaps=Object.entries(protRows).filter(([s,v])=>!['protected','pending_entry','exit_pending','submitting'].includes(v.status));
+  const hbDetail=hb.enabled
+    ? ((hb.armed?'ARMED':'idle')+' · '+((hb.pending_symbols||[]).join(', ')||'no resting entry orders')+
+       (hb.error?' · '+hb.error:''))
+    : 'disabled — no order-cancelling deadman';
   const cards=[
     ['Mode', venue, h.live_trading?'LIVE capital at risk':'paper simulated', h.live_trading?'neg':''],
     ['Trading', h.trading?'ON':'OFF', h.trading?'scanning for opportunities':'entries halted', h.trading?'pos':'neg'],
@@ -1303,6 +1317,16 @@ function renderHealth(h, fn, d){
     ['Reconcile', h.live_trading?(h.reconcile_ok?'OK':'PENDING'):'n/a (paper)',
       h.live_trading?((h.last_reconcile_at?dt(h.last_reconcile_at):'never')+' · '+conflictN+' conflict · '+extPos.length+' external')
         :(h.last_reconcile_at?dt(h.last_reconcile_at):'local state is authoritative'), conflictN?'neg':''],
+    ['Exchange stops', !h.live_trading?'n/a (paper)':(prot.enabled?(protGaps.length?'GAPS':'ARMED'):'off'),
+      !h.live_trading?'local paper exits'
+        :(prot.enabled
+            ? ((protGaps.length?protGaps.map(([s,v])=>s+': '+(v.error||v.status)).join(' | '):'resting reduce-only stop on every filled position')+
+               ' · trigger '+(prot.trigger_method||'mark_price'))
+            :'protective stops disabled — positions are managed only while Lizard is online'),
+      !h.live_trading?'':(prot.enabled?(protGaps.length?'neg':'pos'):'warn')],
+    ['Entry deadman', !h.live_trading?'n/a (paper)':(hb.enabled?(hb.armed?'ARMED':'idle'):'off'),
+      !h.live_trading?'no live orders':hbDetail,
+      !h.live_trading?'':(hb.error?'neg':(hb.armed?'pos':''))],
     ['Conflicts', conflictN?String(conflictN):'0',
       conflictN?conflictDetail:'journal and exchange book agree', conflictN?'neg':'pos'],
     ['External exposure', String(extPos.length),
@@ -1468,9 +1492,13 @@ function renderOverview(d){
     <td class="num">${(d.equity?(p.notional/d.equity):0).toFixed(2)}x</td>
     <td class="num" title="fill source: funding ${p.funding_source||'—'} · time ${p.timestamp_source||'—'}">${fmt(p.entry)}</td><td class="num">${fmt(p.mark)}</td>
     <td class="num">${fmt(p.stop)}</td><td class="num">${fmt(p.target)}</td>
-    <td class="num ${cls(p.upl)}">${pnl(p.upl)}</td><td class="reason">${esc(p.reason)}</td></tr>`).join('');
-  document.getElementById('posBody').innerHTML=ps||'<tr><td colspan="14" class="empty">No open positions</td></tr>';
+    <td class="num ${cls(p.upl)}">${pnl(p.upl)}</td>
+    <td class="reason" title="${esc(p.stop_order_id||p.stop_error||'')}">${p.exchange_stop?('armored @ '+fmt(p.stop_order_price)):(p.stop_error?'<span class="badge probation">error</span>':'—')}</td>
+    <td class="reason">${esc(p.reason)}</td></tr>`).join('');
+  document.getElementById('posBody').innerHTML=ps||'<tr><td colspan="15" class="empty">No open positions</td></tr>';
   document.getElementById('posCount').textContent=(d.positions||[]).length+' open · one position per symbol';
+  const bf=document.getElementById('btnFlatten');
+  if(bf) bf.disabled = !((d.positions||[]).length || d.trading);
 
   const pend=(d.pending_orders||[]).map(p=>{
     const trail=(p.lifecycle||[]).map(e=>esc(e.state)).join(' → ');

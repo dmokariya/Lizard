@@ -305,6 +305,10 @@ class LiveBroker:
             "reduce_only": True,
             "client_order_id": pos.exit_client_id,
         }
+        # Cancel any resting orders for this product in the same request that
+        # submits the exit, so a protective stop cannot fire after we are flat
+        # (and cannot become an orphan that closes a later position).
+        body["cancel_orders_accepted"] = True
         if self.s.live_time_in_force and self.s.live_order_type != "market_order":
             body["time_in_force"] = self.s.live_time_in_force
         try:
@@ -312,6 +316,7 @@ class LiveBroker:
             pos.exit_order_id = _extract_id(resp)
             pos.state = EXIT_SUBMITTED
             pos.updated_at = _iso()
+            self._clear_stop(pos)
             log.info("LIVE exit submitted %s %s qty=%d client=%s",
                      pos.side, symbol, pos.qty, pos.exit_client_id)
         except Exception as exc:  # noqa: BLE001
@@ -352,6 +357,162 @@ class LiveBroker:
             return "missing", None
         return "missing", None
 
+    # ---- exchange-side protective stops (live only) ----
+
+    def _clear_stop(self, pos: Position) -> None:
+        pos.stop_order_id = None
+        pos.stop_client_id = None
+        pos.stop_order_price = 0.0
+        pos.stop_protected_qty = 0
+        pos.stop_error = None
+
+    def _stop_order(self, pos: Position, by_client: dict, by_order: dict) -> dict | None:
+        """The resting stop order for this position, or None when there is none."""
+        if pos.stop_order_id:
+            found = by_order.get(str(pos.stop_order_id))
+            if found is not None:
+                return found
+        if not pos.stop_client_id:
+            return None
+        found = by_client.get(pos.stop_client_id)
+        if found is None:
+            status, found = self._lookup_order(pos.stop_client_id)
+            if status == "missing":
+                # Delta answered for this exact id: the stop is gone, so the
+                # engine must place a new one rather than trust a stale journal.
+                self._clear_stop(pos)
+                return None
+            if status == "error":
+                return None
+        if found is not None:
+            pos.stop_order_id = _extract_id(found) or pos.stop_order_id
+        return found
+
+    def _round_stop(self, sym: str, price: float) -> float:
+        tick = _num(self.specs.get(sym, {}), ("tick_size",), 0.0)
+        return round(price / tick) * tick if tick > 0 else price
+
+    def _stop_body(self, pos: Position, client_id: str) -> dict:
+        return {
+            "product_symbol": pos.symbol,
+            "size": pos.qty,
+            "side": "sell" if pos.side == "long" else "buy",
+            "order_type": "market_order",
+            "stop_order_type": "stop_loss_order",
+            "stop_price": str(self._round_stop(pos.symbol, pos.stop_price)),
+            "stop_trigger_method": self.s.exchange_stop_trigger_method,
+            "reduce_only": True,
+            "client_order_id": client_id,
+        }
+
+    def ensure_protection(self) -> dict:
+        """Place/update the exchange-side stop for every live position.
+
+        Called between passes after fills are confirmed, so the journal fields
+        reflect the exchange's answer. Placement is idempotent: an uncertain
+        submission keeps its client id and is adopted by `poll_fills`, never
+        blindly re-sent.
+        """
+        status: dict = {
+            "enabled": bool(self.s.exchange_stop_enabled),
+            "at": _iso(),
+            "trigger_method": self.s.exchange_stop_trigger_method,
+            "positions": {},
+        }
+        if not self.s.exchange_stop_enabled:
+            return status
+        for sym, pos in list(self.positions.items()):
+            if not is_live(pos.state):
+                continue
+            detail = {"price": pos.stop_price, "qty": pos.qty,
+                      "order_id": pos.stop_order_id, "error": pos.stop_error}
+            if pos.entry_pending or pos.qty <= 0 or pos.stop_price <= 0:
+                detail["status"] = "pending_entry"
+            elif pos.state != OPEN:
+                detail["status"] = "exit_pending"
+            elif pos.stop_order_id:
+                if (abs(pos.stop_order_price - pos.stop_price) < 1e-9
+                        and int(pos.stop_protected_qty) == int(pos.qty)):
+                    detail["status"] = "protected"
+                else:
+                    body = {"id": pos.stop_order_id, "product_symbol": sym,
+                            "size": pos.qty,
+                            "stop_price": str(self._round_stop(sym, pos.stop_price))}
+                    product_id = self.specs.get(sym, {}).get("product_id")
+                    if product_id is not None:
+                        body["product_id"] = product_id
+                    try:
+                        self.desk.write("edit_order", body=body)
+                        pos.stop_order_price = pos.stop_price
+                        pos.stop_protected_qty = pos.qty
+                        pos.stop_error = None
+                        detail.update(status="protected", error=None,
+                                      order_id=pos.stop_order_id)
+                    except Exception as exc:  # noqa: BLE001
+                        pos.stop_error = str(exc)
+                        detail.update(status="error", error=str(exc))
+            elif pos.stop_client_id:
+                detail["status"] = "submitting"
+            else:
+                client_id = new_client_id(self.s.order_prefix)
+                pos.stop_client_id = client_id
+                try:
+                    resp = self.desk.write("place_order",
+                                           body=self._stop_body(pos, client_id))
+                    pos.stop_order_id = _extract_id(resp)
+                    pos.stop_order_price = pos.stop_price
+                    pos.stop_protected_qty = pos.qty
+                    pos.stop_error = None
+                    detail.update(status="protected", error=None,
+                                  order_id=pos.stop_order_id)
+                    log.warning("LIVE protective stop %s %s qty=%d @ %.6f order=%s",
+                                pos.side, sym, pos.qty, pos.stop_price,
+                                pos.stop_order_id)
+                except Exception as exc:  # noqa: BLE001
+                    pos.stop_error = str(exc)
+                    if submission_outcome(exc) == "rejected":
+                        pos.stop_client_id = None
+                        detail.update(status="error", error=str(exc))
+                    else:
+                        detail.update(status="submitting", error=str(exc))
+                    log.error("LIVE protective stop failed %s %s: %s", pos.side, sym, exc)
+            status["positions"][sym] = detail
+        return status
+
+    def cancel_pending_entries(self) -> dict:
+        """Cancel orders that have not become positions, for Flatten & Halt."""
+        result: dict = {"cancelled": 0, "errors": {}}
+        for sym, pos in list(self.positions.items()):
+            if is_live(pos.state) or pos.state == UNKNOWN or pos.state in (CLOSED, REJECTED):
+                # UNKNOWN is deliberately left to reconciliation: cancelling it
+                # could abandon real exposure that the exchange already filled.
+                continue
+            body: dict = {}
+            if pos.exchange_order_id:
+                body["id"] = pos.exchange_order_id
+            elif pos.client_id:
+                body["client_order_id"] = pos.client_id
+            if not body:
+                pos.state = REJECTED
+                pos.entry_pending = False
+                pos.updated_at = _iso()
+                result["cancelled"] += 1
+                continue
+            try:
+                self.desk.write("cancel_order", body=body)
+            except Exception as exc:  # noqa: BLE001
+                if getattr(exc, "status", None) == 404 or submission_outcome(exc) == "rejected":
+                    pass
+                else:
+                    result["errors"][sym] = str(exc)
+                    continue
+            pos.entry_pending = False
+            pos.state = REJECTED
+            pos.updated_at = _iso()
+            self.events.append((pos.client_id, REJECTED, "cancelled by Flatten & Halt"))
+            result["cancelled"] += 1
+        return result
+
     # ---- fill confirmation (the only place positions advance) ----
 
     def poll_fills(self) -> list[Fill]:
@@ -365,7 +526,8 @@ class LiveBroker:
         rather than being submitted a second time.
         """
         pending = [p for p in self.positions.values()
-                   if p.state in (INTENT, SUBMITTED, ACKNOWLEDGED, EXIT_SUBMITTED, UNKNOWN) or p.entry_pending]
+                   if p.state in (INTENT, SUBMITTED, ACKNOWLEDGED, EXIT_SUBMITTED, UNKNOWN)
+                   or p.entry_pending or p.stop_order_id or p.stop_client_id]
         if not pending:
             return []
         orders, fills = self._fetch_orders_fills()
@@ -380,6 +542,24 @@ class LiveBroker:
 
         confirmed: list[Fill] = []
         for pos in list(pending):
+            stop = self._stop_order(pos, by_client, by_order)
+            if stop is not None:
+                stop_state = self._order_state(stop)
+                if stop_state == "closed":
+                    pos.exit_order_id = _extract_id(stop) or pos.exit_order_id
+                    pos.exit_reason = pos.exit_reason or "stop"
+                    f = self._confirm_exit(pos, stop, fills_by_order)
+                    self._clear_stop(pos)
+                    if f is not None:
+                        confirmed.append(f)
+                    continue
+                elif stop_state in _DEAD_ORDER_STATES:
+                    # Cancelled/expired: normal exit management resumes and the
+                    # engine re-arms protection in the same pass.
+                    self._clear_stop(pos)
+                elif pos.state == OPEN and not pos.exit_client_id:
+                    # A resting protective stop needs no other work this pass.
+                    continue
             entry_phase = pos.entry_pending or pos.state in (INTENT, SUBMITTED, ACKNOWLEDGED) or (
                 pos.state == UNKNOWN and pos.exit_ref <= 0)
             if entry_phase:
@@ -686,6 +866,10 @@ class LiveBroker:
                 # read as a confirmed exit just because a fill price is present.
                 self._mark_unknown(pos, f"exit order {state} without a confirmable fill")
             return None
+        # A confirmed exit (including an exchange-triggered stop) retires the
+        # protective order too. For a partial fill this makes the engine re-arm
+        # a stop for the remaining size.
+        self._clear_stop(pos)
         filled = self._filled_size(entry, order_fills)
         if filled is not None and filled < pos.qty - 1e-9:
             return self._settle_partial(pos, price, filled, entry, order_fills)

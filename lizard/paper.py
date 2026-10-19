@@ -71,6 +71,14 @@ class Position:
     last_exit_scan_ts: float = 0.0
     trail_trigger_r: float | None = None
     trail_distance_r: float | None = None
+    # Exchange-side protective stop (live only). These are persisted so a
+    # restart can adopt, replace or confirm the resting stop instead of placing
+    # a duplicate or losing an exchange-triggered exit.
+    stop_order_id: str | None = None
+    stop_client_id: str | None = None
+    stop_order_price: float = 0.0
+    stop_protected_qty: int = 0
+    stop_error: str | None = None
 
 
 @dataclass

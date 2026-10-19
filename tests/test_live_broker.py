@@ -45,6 +45,10 @@ class FakeDesk:
         self.orders = {}
         self.fills = []
         self.placed = []
+        self.cancelled = []
+        self.edits = []
+        self.heartbeats = {}
+        self.heartbeat_acks = []
         self.fail = False
         self.fail_reject = False
         self.write_then_fail = False
@@ -59,12 +63,48 @@ class FakeDesk:
             "id": oid, "client_order_id": body.get("client_order_id"),
             "product_symbol": body.get("product_symbol"), "side": body.get("side"),
             "size": body.get("size"), "state": "open",
+            "order_type": body.get("order_type"),
+            "stop_order_type": body.get("stop_order_type"),
+            "stop_price": body.get("stop_price"),
+            "reduce_only": body.get("reduce_only"),
             "average_fill_price": None, "paid_commission": 0.0,
         }
         self.placed.append(body)
         return oid
 
     def write(self, key, path_params=None, query=None, body=None):
+        if key == "cancel_order":
+            body = body or {}
+            target = None
+            for o in self.orders.values():
+                if str(o.get("id")) == str(body.get("id")) or (
+                        body.get("client_order_id")
+                        and o.get("client_order_id") == body["client_order_id"]):
+                    target = o
+                    break
+            if target is None:
+                raise DeltaError("order not found", 404, "order_not_found")
+            target["state"] = "cancelled"
+            self.cancelled.append(body)
+            return {"id": target["id"]}
+        if key == "edit_order":
+            body = body or {}
+            o = self.orders.get(str(body.get("id")))
+            if o is None:
+                raise DeltaError("order not found", 404, "order_not_found")
+            if body.get("stop_price") is not None:
+                o["stop_price"] = body["stop_price"]
+            if body.get("size") is not None:
+                o["size"] = body["size"]
+            self.edits.append(body)
+            return {"id": o["id"]}
+        if key == "heartbeat_create":
+            body = body or {}
+            self.heartbeats[body.get("heartbeat_id")] = body
+            return {"heartbeat_id": body.get("heartbeat_id")}
+        if key == "heartbeat_ack":
+            self.heartbeat_acks.append(body or {})
+            return {"heartbeat_timestamp": "9999999999999", "process_enabled": True}
         if key != "place_order":
             raise AssertionError(f"unexpected write: {key}")
         if self.fail_reject:

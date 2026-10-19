@@ -90,7 +90,10 @@ class DeltaDesk:
             raise DeltaError(f"'{key}' is not a write endpoint", code="not_write")
         if not self.live:
             raise LiveTradingDisabled(key)
-        log.warning("LIVE TRADING call: %s %s body=%s", ep.method, ep.path, body)
+        if key == "heartbeat_ack":
+            log.debug("LIVE TRADING call: %s %s body=%s", ep.method, ep.path, body)
+        else:
+            log.warning("LIVE TRADING call: %s %s body=%s", ep.method, ep.path, body)
         return self.client.call_endpoint(key, path_params=path_params, query=query, body=body)
 
     def _fetch(self, key: str, query: dict[str, Any] | None) -> dict:
