@@ -176,6 +176,8 @@ class PaperBroker:
         kind: str = "EDGE",
         opened_at: str | None = None,
         timeframe: str | None = None,
+        trail_trigger_r: float | None = None,
+        trail_distance_r: float | None = None,
     ) -> Position:
         slip = self.slippage(entry_price)
         adverse = slip + half_spread
@@ -215,8 +217,11 @@ class PaperBroker:
             kind=kind,
             execution_model="maker_sim" if maker else "taker_sim",
             original_qty=qty, requested_qty=qty, filled_qty=qty, original_notional=notional,
-            timestamp_source="simulation", trail_trigger_r=self.s.trail_trigger_r,
-            trail_distance_r=self.s.trail_distance_r,
+            timestamp_source="simulation",
+            trail_trigger_r=(self.s.trail_trigger_r if trail_trigger_r is None
+                             else trail_trigger_r),
+            trail_distance_r=(self.s.trail_distance_r if trail_distance_r is None
+                              else trail_distance_r),
         )
         self.positions[symbol] = pos
         self.equity -= fee

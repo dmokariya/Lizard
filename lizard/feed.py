@@ -16,8 +16,9 @@ from .config import Settings
 log = logging.getLogger(__name__)
 
 try:  # websockets is optional at runtime; the app degrades to REST-only.
-    from websockets.sync.client import connect as ws_connect
+    from websockets.sync.client import connect as _ws_connect
 
+    ws_connect: Any = _ws_connect
     HAVE_WS = True
 except Exception:  # noqa: BLE001
     ws_connect = None
@@ -94,7 +95,11 @@ class DeltaFeed:
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._symbols: list[str] = list(settings.feed_symbols)
-        self._subscribed: list[str] = []
+        # Per-worker subscription state: public and private workers do not
+        # overwrite each other, and the UI can show the union truthfully.
+        self._subscribed: dict[str, list[str]] = {"public": [], "private": []}
+        self._symbols_sent: list[str] = []
+        self._resub_event = threading.Event()
         self._latest: dict[str, dict] = {}
         self._recent: deque[dict] = deque(maxlen=200)
         self._status: dict[str, dict] = {
@@ -133,12 +138,9 @@ class DeltaFeed:
             if new == self._symbols:
                 return
             self._symbols = new
-        self._resubscribe()
-
-    def _resubscribe(self) -> None:
-        # Handled inside the public worker on its next loop by re-reading symbols.
-        with self._lock:
-            self._subscribed = []
+        # The worker wakes from its 1s recv timeout and re-subscribes in place;
+        # no reconnect is needed.
+        self._resub_event.set()
 
     # ---- workers ----
 
@@ -159,26 +161,43 @@ class DeltaFeed:
                     self._mark("public", connected=True, error=None)
                     ws.send(json.dumps({"type": "enable_heartbeat"}))
                     self._subscribe_public(ws)
+                    last_message = time.monotonic()
                     while not self._stop.is_set():
+                        if self._resub_event.is_set():
+                            self._subscribe_public(ws, replace=True)
+                            last_message = time.monotonic()
                         try:
-                            raw = ws.recv(timeout=_HEARTBEAT_TIMEOUT)
+                            raw = ws.recv(timeout=1.0)
                         except TimeoutError:
-                            log.debug("feed public heartbeat timeout")
-                            break
+                            if time.monotonic() - last_message > _HEARTBEAT_TIMEOUT:
+                                log.debug("feed public heartbeat timeout")
+                                break
+                            continue
                         if raw is None:
                             break
+                        last_message = time.monotonic()
                         self._handle(raw, "public")
             except Exception as exc:  # noqa: BLE001
                 self._mark("public", connected=False, error=str(exc))
                 log.debug("feed public connection error: %s", exc)
             finally:
                 self._mark("public", connected=False)
+                with self._lock:
+                    self._subscribed["public"] = []
+                    self._symbols_sent = []
             if not self._stop.is_set():
                 self._stop.wait(5)
 
-    def _subscribe_public(self, ws) -> None:
+    def _subscribe_public(self, ws, replace: bool = False) -> None:
+        # Clear before reading so a set_symbols() that races this call leaves
+        # the event set for the next loop instead of being lost.
+        self._resub_event.clear()
         with self._lock:
             symbols = list(self._symbols)
+            previous = list(self._subscribed["public"])
+        if replace and previous:
+            ws.send(json.dumps({"type": "unsubscribe",
+                                "payload": {"channels": [{"name": n} for n in previous]}}))
         channels: list[dict] = []
         for name in DEFAULT_PUBLIC:
             ch = CHANNELS.get(name)
@@ -191,9 +210,10 @@ class DeltaFeed:
                 entry["symbols"] = symbols
             channels.append(entry)
         if channels:
-            with self._lock:
-                self._subscribed = [c["name"] for c in channels]
             ws.send(json.dumps({"type": "subscribe", "payload": {"channels": channels}}))
+            with self._lock:
+                self._subscribed["public"] = [c["name"] for c in channels]
+                self._symbols_sent = list(symbols)
 
     def _run_private(self) -> None:
         if not (self.s.api_key and self.s.api_secret):
@@ -223,6 +243,8 @@ class DeltaFeed:
                 log.debug("feed private connection error: %s", exc)
             finally:
                 self._mark("private", connected=False, authenticated=False)
+                with self._lock:
+                    self._subscribed["private"] = []
             if not self._stop.is_set():
                 self._stop.wait(10)
 
@@ -266,9 +288,9 @@ class DeltaFeed:
                 entry["symbols"] = ["all"]
             channels.append(entry)
         if channels:
-            with self._lock:
-                self._subscribed = [c["name"] for c in channels]
             ws.send(json.dumps({"type": "subscribe", "payload": {"channels": channels}}))
+            with self._lock:
+                self._subscribed["private"] = [c["name"] for c in channels]
 
     # ---- message handling ----
 
@@ -315,7 +337,7 @@ class DeltaFeed:
             latest = dict(self._latest)
             recent = list(self._recent)[-100:]
             symbols = list(self._symbols)
-            subscribed = list(self._subscribed)
+            subscribed = sorted({*self._subscribed["public"], *self._subscribed["private"]})
         active = set(subscribed)
         by_channel: dict[str, list[dict]] = {}
         for msg in latest.values():

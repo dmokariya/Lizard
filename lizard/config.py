@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -84,7 +87,9 @@ class Settings:
     risk_pct: float = 0.02          # max risk per trade.
     risk_cap_pct: float = 0.02
     reward_risk: float = 1.0        # sweep: 2R targets were unreachable (11% hit rate)
-    max_open_positions: int = 100        # soft cap; the leverage bound is what actually limits the book
+    # Hard cap enforced by pretrade_check. The leverage bound is the practical
+    # limit at the default notional_frac; this is the emergency count guard.
+    max_open_positions: int = 100
     max_per_strategy: int = 20         # new opens per strategy per pass
     max_open_per_strategy: int = 6     # global cap on a strategy's open positions
     max_random_positions: int = 3      # cap on baseline (RandomScout) positions
@@ -147,6 +152,11 @@ class Settings:
     require_go_live_gate: bool = True
     # The best strategy's Deflated Sharpe must reach this before live arming.
     go_live_min_dsr: float = 0.95
+    # The DSR must deflate for the whole search, not only the strategies in the
+    # current replay. This is the number of independent trials the operator has
+    # effectively run (parameter sweep variants + windows + strategy selection);
+    # the gate uses at least this many trials.
+    go_live_trial_count: int = 32
     # Canary sizing for live capital: scale live risk and cap live notional so
     # the first live trades stay small until live evidence matches paper.
     live_risk_scale: float = 0.05
@@ -178,8 +188,9 @@ class Settings:
     # timeframe, min 60s). Exit candles (candles_since) are never cached.
     candle_cache_seconds: int = 0
     max_holding_hours: float = 24.0
-    # PnL day boundary: hours to add to UTC midnight to define "today".
-    # 0 = UTC midnight; set 5.5 for IST so the day rolls over at local midnight.
+    # Local UTC offset in hours used for the PnL and learning calendar day.
+    # 0 = UTC; set 5.5 for IST (UTC+05:30). The day rolls at local midnight,
+    # i.e. the UTC instant is local-midnight minus this offset.
     pnl_day_offset_hours: float = 0.0
 
     # Learning. A strategy must take at least `min_sample_size` trades spread
@@ -295,7 +306,8 @@ class Settings:
     # primary timeframe, sizing each synthetic trade at `backtest_notional`.
     backtest_days: int = 30
     backtest_notional: float = 1000.0
-    backtest_resolution: str = "15m"  # override to "4h"/"1d" for longer-horizon replays
+    # Used when `backtest_timeframes` is empty (single-resolution replay).
+    backtest_resolution: str = "15m"
     # Optional multi-timeframe replay that mirrors the live decision path (each
     # symbol evaluated on every bar size, first signal past the cost gate wins).
     # Empty = single-resolution replay at `backtest_resolution`. Default to the
@@ -397,6 +409,7 @@ def load_settings() -> Settings:
         edge_rebench_minutes=_env_float("LIZARD_EDGE_REBENCH_MINUTES", base_default("edge_rebench_minutes")),
         require_go_live_gate=_env_bool("LIZARD_REQUIRE_GO_LIVE_GATE", base_default("require_go_live_gate")),
         go_live_min_dsr=_env_float("LIZARD_GO_LIVE_MIN_DSR", base_default("go_live_min_dsr")),
+        go_live_trial_count=_env_int("LIZARD_GO_LIVE_TRIAL_COUNT", base_default("go_live_trial_count")),
         live_risk_scale=_env_float("LIZARD_LIVE_RISK_SCALE", base_default("live_risk_scale")),
         live_max_notional=_env_float("LIZARD_LIVE_MAX_NOTIONAL", base_default("live_max_notional")),
         exchange_stop_enabled=_env_bool("LIZARD_EXCHANGE_STOP", base_default("exchange_stop_enabled")),
@@ -430,3 +443,26 @@ _DEFAULTS = Settings()
 
 def base_default(field: str):
     return getattr(_DEFAULTS, field)
+
+
+def settings_fingerprint(settings: Settings) -> str:
+    """Short, secret-free fingerprint of a settings snapshot.
+
+    Used to version research evidence (candidates, backtests) so a prior cannot
+    be applied after the execution model or tuning changed underneath it.
+    """
+    payload = dataclasses.asdict(settings)
+    # Secrets plus operational paths/knobs that do not change an experiment's
+    # behaviour (the temp DB path made every sweep run look like a new config).
+    for volatile in (
+        "api_key", "api_secret", "proxy_url", "ws_proxy_url",
+        "ws_public_url", "ws_private_url", "feed_enabled", "feed_symbols",
+        "db_path", "log_path", "port", "backup_dir", "backup_enabled",
+        "backup_hour", "backup_daily_keep", "backup_weekly_keep",
+        "backup_monthly_keep", "loop_seconds", "universe_refresh_seconds",
+        "account_refresh_seconds", "fetch_workers", "candidate_log_limit",
+        "rejection_log_limit", "funnel_history_limit", "book_snapshot_limit",
+    ):
+        payload.pop(volatile, None)
+    blob = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha1(blob.encode()).hexdigest()[:16]

@@ -87,10 +87,13 @@ class LearningEpochStoreTests(unittest.TestCase):
         self.assertEqual(stats["MomentumRider"]["trades"], 1)
         self.assertAlmostEqual(stats["MomentumRider"]["gross_pnl"], 3.0)
 
-    def test_pnl_breakdown_excludes_pre_epoch(self):
+    def test_pnl_breakdown_separates_cash_from_since_reset(self):
         self.store.record_trade(fill(self.old, pnl=50.0))
         self.store.reset_learning()
-        self.assertEqual(self.store.pnl_breakdown()["all"]["trades"], 0)
+        # Cash truth still counts the pre-epoch close; the since-reset learning
+        # scope does not (that is the split the UI now shows).
+        self.assertEqual(self.store.pnl_breakdown()["all"]["trades"], 1)
+        self.assertEqual(self.store.pnl_breakdown()["since_reset"]["trades"], 0)
 
     def test_pre_epoch_position_close_is_audit_only(self):
         # A position that was open at reset must settle fully but not learn.

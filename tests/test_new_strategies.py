@@ -6,8 +6,8 @@ from lizard.strategies import STRATEGIES, AnchoredVWAP, LiquiditySweep, OrderFlo
 
 
 def bars(rows):
-    return [{"time": i, "open": o, "high": h, "low": l, "close": c, "volume": v}
-            for i, (o, h, l, c, v) in enumerate(rows)]
+    return [{"time": i, "open": o, "high": h, "low": low, "close": c, "volume": v}
+            for i, (o, h, low, c, v) in enumerate(rows)]
 
 
 class RegistrationTests(unittest.TestCase):

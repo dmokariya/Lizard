@@ -20,7 +20,8 @@ from datetime import datetime, timezone
 from . import hypotheses
 from .backtest import run_backtest, run_walk_forward
 from .config import load_settings
-from .history import DEFAULT_CACHE, load as load_history
+from .history import DEFAULT_CACHE
+from .history import load as load_history
 
 log = logging.getLogger(__name__)
 
@@ -91,7 +92,7 @@ def verdicts(taker_bt: dict, maker_bt: dict, wfo: dict, min_dsr: float = 0.95) -
         "maker_beats_taker": (
             "supported" if maker_ok else "rejected",
             "; ".join(f"{n}: maker {maker_net[n]:+.1f} vs taker {taker_net.get(n, 0.0):+.1f}"
-                      for n in sorted(deltas, key=deltas.get, reverse=True)[:4]) or "no maker book"),
+                      for n in sorted(deltas, key=lambda k: deltas[k], reverse=True)[:4]) or "no maker book"),
         "low_frequency_edge": (
             "supported" if slow_ok else "rejected",
             "a slow timeframe is positive and beats 5m" if slow_ok else "no slow-TF edge over 5m"),
@@ -131,8 +132,14 @@ def main() -> int:
     args = ap.parse_args()
 
     settings = load_settings()
+    from . import backup
     from .engine import Engine  # local import keeps the CLI out of the import cycle
-    engine = Engine(settings)
+    lock = backup._acquire_db_lock(settings.db_path)
+    if lock is None:
+        print("Lizard is running (instance lock held) — use the dashboard's Edge Lab "
+              "or stop the daemon before running the offline lab")
+        return 1
+    engine = Engine(settings, recover=False)
     try:
         engine.market.refresh_universe()
         symbols = engine.market.symbols()[: args.top]
@@ -170,6 +177,7 @@ def main() -> int:
         return 0
     finally:
         engine.close()
+        lock.close()
 
 
 if __name__ == "__main__":

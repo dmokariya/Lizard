@@ -3,8 +3,8 @@ import os
 import tempfile
 import unittest
 
-from lizard import hypotheses, lab
 from lizard import history as H
+from lizard import hypotheses, lab
 from lizard.store import Store
 from tests.test_walk_forward import settings_for, synth_bars
 
@@ -34,7 +34,7 @@ class HistoryCacheTests(unittest.TestCase):
         m = FakeMarket()
         d1 = H.load(m, ["BTCUSD", "ETHUSD"], ("15m", "1h"), 30, cache_dir=tmp)
         self.assertEqual(m.calls, 2)                 # one fetch per timeframe
-        d2 = H.load(m, ["BTCUSD", "ETHUSD"], ("15m", "1h"), 30, cache_dir=tmp)
+        H.load(m, ["BTCUSD", "ETHUSD"], ("15m", "1h"), 30, cache_dir=tmp)
         self.assertEqual(m.calls, 2)                 # served from cache
         self.assertEqual(d1["timeframes"], ["15m", "1h"])
         self.assertIn("funding", d1)

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .config import Settings
+from .execution import reserved_notional
 from .lifecycle import (
     ACKNOWLEDGED,
     CLOSED,
@@ -19,7 +20,6 @@ from .lifecycle import (
     new_client_id,
 )
 from .paper import Fill, Position
-from .execution import reserved_notional
 from .risk import size_contracts
 
 log = logging.getLogger(__name__)
@@ -103,10 +103,13 @@ _ENTRY_DRIFT_LIMIT = 0.05
 
 def _contradiction(pos: Position, lp: dict) -> str | None:
     """Why the exchange book cannot be trusted as our position, or None when it
-    matches what we own. A smaller size is adopted (broker truth shrinks our
-    risk); a different side, a larger size or a wildly different entry price
-    means the book holds something we do not own and must block, not overwrite."""
+    matches what we own. Any size mismatch (including a smaller size) is a
+    conflict until confirmed exit fills reconcile it: silently shrinking
+    ownership would abandon the remainder. A different side, a different size or
+    a wildly different entry price is blocked, never overwritten."""
     raw = lp.get("size")
+    if raw is None:
+        return "exchange position has no size"
     try:
         size = int(abs(raw))
     except (TypeError, ValueError):
@@ -197,7 +200,9 @@ class LiveBroker:
              stop_price: float, target_price: float, contract_value: float, reason: str,
              half_spread: float = 0.0, funding_rate: float = 0.0,
              client_id: str | None = None, regime: str | None = None,
-             kind: str = "EDGE", timeframe: str | None = None) -> Position:
+             kind: str = "EDGE", timeframe: str | None = None,
+             trail_trigger_r: float | None = None,
+             trail_distance_r: float | None = None) -> Position:
         now = _iso()
         pos = Position(
             symbol=symbol, strategy=strategy, side=side, qty=qty, entry_price=entry_price,
@@ -208,8 +213,11 @@ class LiveBroker:
             client_id=client_id or new_client_id(self.s.order_prefix),
             state=SUBMITTED, venue="live", updated_at=now,
             kind=kind, execution_model="exchange",
-            requested_qty=qty, entry_pending=True, trail_trigger_r=self.s.trail_trigger_r,
-            trail_distance_r=self.s.trail_distance_r,
+            requested_qty=qty, entry_pending=True,
+            trail_trigger_r=(self.s.trail_trigger_r if trail_trigger_r is None
+                             else trail_trigger_r),
+            trail_distance_r=(self.s.trail_distance_r if trail_distance_r is None
+                              else trail_distance_r),
         )
         body = {
             "product_symbol": symbol,
@@ -285,10 +293,19 @@ class LiveBroker:
             pos.exit_client_id = new_client_id(self.s.order_prefix)
         status, existing = self._lookup_order(pos.exit_client_id)
         if existing is not None:
-            pos.exit_order_id = _extract_id(existing)
-            pos.state = EXIT_SUBMITTED
-            pos.updated_at = _iso()
-            return None
+            if self._order_state(existing) in _DEAD_ORDER_STATES:
+                # The reused id belongs to a refused/cancelled exit. Adopting it
+                # as EXIT_SUBMITTED used to park the position UNKNOWN forever
+                # (no stop, entries blocked). Retry under a fresh client id.
+                log.warning("LIVE exit %s dead (%s); retrying with a new id",
+                            symbol, self._order_state(existing))
+                pos.exit_client_id = new_client_id(self.s.order_prefix)
+                pos.exit_order_id = None
+            else:
+                pos.exit_order_id = _extract_id(existing)
+                pos.state = EXIT_SUBMITTED
+                pos.updated_at = _iso()
+                return None
         if status == "error":
             # The exchange cannot be reached to prove whether an exit already
             # exists: never submit blind, park it as unresolved instead.
@@ -548,10 +565,10 @@ class LiveBroker:
                 if stop_state == "closed":
                     pos.exit_order_id = _extract_id(stop) or pos.exit_order_id
                     pos.exit_reason = pos.exit_reason or "stop"
-                    f = self._confirm_exit(pos, stop, fills_by_order)
+                    confirmed_fill = self._confirm_exit(pos, stop, fills_by_order)
                     self._clear_stop(pos)
-                    if f is not None:
-                        confirmed.append(f)
+                    if confirmed_fill is not None:
+                        confirmed.append(confirmed_fill)
                     continue
                 elif stop_state in _DEAD_ORDER_STATES:
                     # Cancelled/expired: normal exit management resumes and the
@@ -578,9 +595,9 @@ class LiveBroker:
             entry = self._exit_order(pos, by_client, by_order)
             if entry is None:
                 continue
-            f = self._confirm_exit(pos, entry, fills_by_order)
-            if f is not None:
-                confirmed.append(f)
+            confirmed_fill = self._confirm_exit(pos, entry, fills_by_order)
+            if confirmed_fill is not None:
+                confirmed.append(confirmed_fill)
         return confirmed
 
     def _entry_order(self, pos: Position, by_client: dict, by_order: dict) -> dict | None:
@@ -787,8 +804,7 @@ class LiveBroker:
                 continue
         return fallback, "observation_estimate"
 
-    @staticmethod
-    def _filled_size(entry: dict | None, fills: list[dict]) -> float | None:
+    def _filled_size(self, entry: dict | None, fills: list[dict]) -> float | None:
         """Size the exchange actually filled, or None when it is not stated."""
         if entry is not None:
             if "unfilled_size" in entry and "size" in entry:
@@ -804,6 +820,14 @@ class LiveBroker:
                 size = 0.0
             if math.isfinite(size) and size > 0:
                 return size
+            # A closed order carrying a size and no unfilled remainder filled
+            # that whole size. Without this, a closed order with no explicit
+            # filled-size field was treated as a full close even when the
+            # exchange only filled part of it.
+            if self._order_state(entry) == "closed" and "size" in entry:
+                total = _num(entry, ("size",), 0.0)
+                if math.isfinite(total) and total > 0:
+                    return total
         if fills:
             total = sum(abs(_num(f, ("size", "filled_size", "amount"), 0.0)) for f in fills)
             if total > 0:
@@ -858,22 +882,38 @@ class LiveBroker:
         oid = str(pos.exit_order_id) if pos.exit_order_id else None
         order_fills = fills_by_order.get(oid or "", [])
         price = self._fill_price(entry, order_fills)
-        if state != "closed" or not price or price <= 0:
+        filled = self._filled_size(entry, order_fills)
+        confirmed = state == "closed" or (
+            state in _DEAD_ORDER_STATES and price and price > 0 and filled and filled > 0)
+        if not confirmed:
             if state in _DEAD_ORDER_STATES:
                 # Refused without a confirmable fill: the position is still
-                # held, so park it as unresolved instead of looping
-                # submissions or inventing a close. A dead order must never be
-                # read as a confirmed exit just because a fill price is present.
-                self._mark_unknown(pos, f"exit order {state} without a confirmable fill")
+                # held. Clear the dead attempt and return to OPEN so the next
+                # pass submits a fresh exit (the old reused id would loop).
+                pos.exit_client_id = None
+                pos.exit_order_id = None
+                pos.state = OPEN
+                pos.updated_at = _iso()
+                self.events.append((pos.client_id, OPEN,
+                                    f"exit order {state} without a fill; will retry"))
+                log.warning("LIVE exit order %s for %s %s; retrying",
+                            state, pos.symbol, pos.client_id)
+            return None
+        if not price or price <= 0:
+            self._mark_unknown(pos, f"exit order {state} without a usable fill price")
             return None
         # A confirmed exit (including an exchange-triggered stop) retires the
         # protective order too. For a partial fill this makes the engine re-arm
         # a stop for the remaining size.
         self._clear_stop(pos)
-        filled = self._filled_size(entry, order_fills)
-        if filled is not None and filled < pos.qty - 1e-9:
+        if filled is None:
+            # A closed order with no filled size cannot be safely archived: the
+            # residual would silently become an unmanaged external position.
+            self._mark_unknown(pos, "exit closed with unknown filled size")
+            return None
+        if filled < pos.qty - 1e-9:
             return self._settle_partial(pos, price, filled, entry, order_fills)
-        if filled is not None and (not float(filled).is_integer() or filled > pos.qty):
+        if not float(filled).is_integer() or filled > pos.qty:
             self._mark_unknown(pos, "exit fill exceeds owned quantity")
             return None
         exit_fee = (pos.exit_fee or 0.0) + self._fill_fee(entry, order_fills)

@@ -215,7 +215,7 @@ class LiveBrokerTests(unittest.TestCase):
         self.assertEqual(pos.state, lc.REJECTED)
 
     def test_exit_only_for_live_positions(self):
-        pos = self.open()
+        self.open()
         self.assertIsNone(self.broker.close("BTCUSD", 105.0, "target"))  # still ACKNOWLEDGED
 
     def intent(self, client_id="crash-1"):

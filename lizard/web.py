@@ -37,6 +37,30 @@ def _json_safe(obj):
     return obj
 
 
+def origin_allowed(headers, fallback_host: str = "") -> bool:
+    """True when a POST is same-origin (or non-browser).
+
+    The dashboard mutates trading state and has no auth; a browser on any site
+    can otherwise POST to 127.0.0.1:4002. Requests without Origin/Referer
+    (curl, scripts) are still allowed.
+    """
+    host = (headers.get("Host") or fallback_host or "").strip()
+    for header in ("Origin", "Referer"):
+        value = (headers.get(header) or "").strip()
+        if not value:
+            continue
+        try:
+            netloc = urlparse(value).netloc
+        except ValueError:
+            return False
+        if netloc and netloc != host:
+            return False
+    content_type = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if content_type and content_type != "application/json":
+        return False
+    return True
+
+
 def _tail_lines(path: str, max_bytes: int = 262144) -> list[str]:
     try:
         with open(path, "rb") as f:
@@ -86,10 +110,6 @@ class Dashboard:
         with self._lock:
             return self._snapshot
 
-    def patch(self, **kwargs) -> None:
-        with self._lock:
-            self._snapshot = {**self._snapshot, **kwargs}
-
     @property
     def log_path(self) -> str:
         return getattr(self.engine.s, "log_path", "")
@@ -125,10 +145,10 @@ class Dashboard:
 
     def _pnl_payload(self) -> dict:
         out = self.engine.store.pnl_breakdown(self.engine.s.pnl_day_offset_hours)
-        # Lifetime truth is the wallet, not the epoch-filtered breakdown.
-        out["lifetime"] = {"net_pnl": round(
-            self.engine.store.realized_pnl(self.engine.execution_model), 2)}
+        # Lifetime truth is the whole paper account, not one execution model.
+        out["lifetime"] = {"net_pnl": round(self.engine.store.account_realized_pnl(), 2)}
         out["learning_epoch"] = self.engine.store.learning_epoch()
+        out["execution_model"] = self.engine.execution_model
         return out
 
     def _learning_payload(self) -> dict:
@@ -207,7 +227,10 @@ class Dashboard:
 
     def _edges_payload(self) -> dict:
         view = self.engine.edge_view()
-        return {**view, "history": self.engine.store.edge_state_history(limit=100)}
+        return {**view,
+                "history": self.engine.store.edge_state_history(
+                    limit=100, execution_model=self.engine.execution_model),
+                "execution_model": self.engine.execution_model}
 
     def _candidates_payload(self, qs: dict) -> dict:
         store = self.engine.store
@@ -218,14 +241,16 @@ class Dashboard:
         strategy = (qs.get("strategy", [""])[0] or "").strip() or None
         resolved = (qs.get("resolved", ["1"])[0] or "1").lower() not in ("0", "false", "no")
         rows = store.candidate_rows(resolved=resolved, strategy=strategy, limit=limit,
-                                    exclude_exploration=True)
+                                    exclude_exploration=True,
+                                    execution_model=store.execution_model)
         keys = ("at", "strategy", "symbol", "side", "regime", "kind", "accepted",
                 "reject_reason", "entry_ref", "stop_price", "target_price", "hyp_net",
                 "fwd_15m", "fwd_30m", "fwd_1h", "fwd_4h", "mfe_pct", "mae_pct", "rel_rank",
                 "trend_sign", "funding_z", "ob_imbalance", "spread_bps", "atr_pct", "vol_dir",
                 "sweep_state", "families_aligned", "families_present", "resolved",
                 "resolution_status")
-        return {"summary": store.candidate_summary(), "resolved": resolved, "limit": limit,
+        return {"summary": store.candidate_summary(store.execution_model),
+                "resolved": resolved, "limit": limit,
                 "strategies": list(STRATEGIES.keys()),
                 "rows": [{k: r.get(k) for k in keys} for r in rows]}
 
@@ -370,6 +395,10 @@ class Dashboard:
                     return {}
 
             def do_POST(self) -> None:  # noqa: N802
+                port = getattr(self.server, "server_port", dashboard.port)
+                if not origin_allowed(self.headers, f"127.0.0.1:{port}"):
+                    self._json({"ok": False, "error": "cross-origin request refused"}, 403)
+                    return
                 if self.path == "/api/delta/call":
                     self._json(dashboard._delta_call(self._body()))
                 elif self.path == "/api/start":
@@ -664,7 +693,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Strategies &amp; Learning Decisions <span class="count" id="stratCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">ATR Stop</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">ATR Stop</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Net PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
         <tbody id="stratBody"></tbody>
       </table></div>
     </div>
@@ -773,7 +802,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Learning — strategies accumulating evidence <span class="count" id="lnCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Progress</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Gross PnL</th><th>Decision</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Progress</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Net PnL</th><th>Decision</th></tr></thead>
         <tbody id="lnBody"></tbody>
       </table></div>
     </div>
@@ -799,7 +828,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Decisions — allocation per strategy <span class="count" id="dcCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">ATR Stop</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Gross PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">ATR Stop</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Net PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
         <tbody id="dcBody"></tbody>
       </table></div>
     </div>
@@ -1094,10 +1123,11 @@ const tradeLimit=100;
 const tradeFilters={strategy:'',reason:'',q:''};
 let tradeTotal=0;
 
-function setRunning(r, venue){
+function setRunning(r, venue, derisked){
   const pill=document.getElementById('statusPill');
-  pill.className='pill '+(r?'running':'stopped');
-  document.getElementById('statusText').textContent = (venue?venue+' · ':'')+(r?'TRADING ON':'TRADING OFF');
+  pill.className='pill '+(!r?'stopped':(derisked?'warn':'running'));
+  document.getElementById('statusText').textContent =
+    (venue?venue+' · ':'')+(r?(derisked?'TRADING ON · ENTRIES PAUSED':'TRADING ON'):'TRADING OFF');
   document.getElementById('btnStart').disabled = r;
   document.getElementById('btnStop').disabled = !r;
   const bf=document.getElementById('btnFlatten');
@@ -1184,7 +1214,7 @@ function showView(name){
 async function poll(){
   let d={};
   try{ const r=await fetch('/api/snapshot'); d=await r.json(); }catch(e){ setOffline(); return; }
-  setRunning(!!d.trading, d.venue);
+  setRunning(!!d.trading, d.venue, !!((d.health||{}).derisked));
   if(currentView==='overview'){
     // Only rebuild the (large) overview DOM when engine state actually changed;
     // the 3s tick then costs a JSON parse, not a full table re-render.
@@ -1192,7 +1222,7 @@ async function poll(){
                (d.positions||[]).length,(d.trades||[]).length,(d.questions||[]).length].join('|');
     if(key!==lastRenderKey){ lastRenderKey=key; renderOverview(d); }
   }
-  else if(currentView==='notrade') loadFunnel();
+  else if(currentView==='notrade'){ loadFunnel(); loadRejections(); }
 }
 
 function renderWallet(w){
@@ -1630,29 +1660,30 @@ async function loadPnL(){
   let d={};
   try{ d=await (await fetch('/api/pnl')).json(); }catch(e){ return; }
   const T=d.today||{}, O=d.old||{}, A=d.all||{}, L=d.lifetime||{};
+  const S=d.since_reset||{};
   const cards=[
     ['Today Net PnL', '$'+pnl(T.net_pnl), fmtInt(T.trades)+' trades · '+((T.win_rate||0)*100).toFixed(1)+'% win · cash (incl. exploration)', cls(T.net_pnl)],
     ['Today Gross PnL', '$'+pnl(T.gross_pnl), 'before charges', cls(T.gross_pnl)],
     ['Today Total Charges', '$'+fmt(T.total_cost), 'fees $'+fmt(T.fees)+' · exec $'+fmt(T.execution_cost)+' · funding $'+fmt(T.funding), 'neg'],
-    ['Since-Reset Net PnL', '$'+pnl(A.net_pnl), fmtInt(A.trades)+' cash trades since the learning reset · '+((A.win_rate||0)*100).toFixed(1)+'% win', cls(A.net_pnl)],
-    ['Since-Reset Gross PnL', '$'+pnl(A.gross_pnl), 'before charges', cls(A.gross_pnl)],
-    ['Since-Reset Charges', '$'+fmt(A.total_cost), 'fees $'+fmt(A.fees)+' · exec $'+fmt(A.execution_cost)+' · funding $'+fmt(A.funding), 'neg'],
-    ['Lifetime Net PnL', '$'+pnl(L.net_pnl), 'all closed trades on this model (wallet truth)', cls(L.net_pnl)],
+    ['Since-Reset Net PnL', '$'+pnl(S.net_pnl), fmtInt(S.trades)+' cash trades since the learning reset · '+((S.trades?S.net_pnl/S.trades:0).toFixed(2))+' avg', cls(S.net_pnl)],
+    ['Since-Reset Gross PnL', '$'+pnl(S.gross_pnl), 'before charges', cls(S.gross_pnl)],
+    ['Since-Reset Charges', '$'+fmt(S.total_cost), 'model '+esc(d.execution_model||'—'), 'neg'],
+    ['Lifetime Net PnL', '$'+pnl(L.net_pnl), 'all paper models (account truth)', cls(L.net_pnl)],
   ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div>`+
     `<div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
   document.getElementById('pnlCards').innerHTML=cards;
-  document.getElementById('pnlDay').textContent='day '+esc(d.day)+' · boundary '+esc((d.boundary||'').slice(11,16))+
+  document.getElementById('pnlDay').textContent='day '+esc(d.day)+' · local boundary '+esc((d.boundary||'').slice(11,16))+
     ' UTC · learning epoch '+(d.learning_epoch?esc(String(d.learning_epoch).slice(0,10)):'none');
 
   const cmp=[
-    ['Gross PnL (pre-cost)', pnl(T.gross_pnl), pnl(A.gross_pnl), cls(T.gross_pnl), cls(A.gross_pnl)],
-    ['Entry fees −', fmt(T.entry_fees), fmt(A.entry_fees), 'neg', 'neg'],
-    ['Exit fees −', fmt(T.exit_fees), fmt(A.exit_fees), 'neg', 'neg'],
-    ['Slippage −', fmt(T.slippage), fmt(A.slippage), 'neg', 'neg'],
-    ['Spread −', fmt(T.spread), fmt(A.spread), 'neg', 'neg'],
-    ['Funding ±', fmt(T.funding), fmt(A.funding), cls(-T.funding), cls(-A.funding)],
-    ['Total charges −', fmt(T.total_cost), fmt(A.total_cost), 'neg', 'neg'],
-    ['Net PnL (= gross − charges)', pnl(T.net_pnl), pnl(A.net_pnl), cls(T.net_pnl), cls(A.net_pnl)],
+    ['Gross PnL (pre-cost)', pnl(T.gross_pnl), pnl(S.gross_pnl), cls(T.gross_pnl), cls(S.gross_pnl)],
+    ['Entry fees −', fmt(T.entry_fees), fmt(S.entry_fees), 'neg', 'neg'],
+    ['Exit fees −', fmt(T.exit_fees), fmt(S.exit_fees), 'neg', 'neg'],
+    ['Slippage −', fmt(T.slippage), fmt(S.slippage), 'neg', 'neg'],
+    ['Spread −', fmt(T.spread), fmt(S.spread), 'neg', 'neg'],
+    ['Funding ±', fmt(T.funding), fmt(S.funding), cls(-T.funding), cls(-S.funding)],
+    ['Total charges −', fmt(T.total_cost), fmt(S.total_cost), 'neg', 'neg'],
+    ['Net PnL (= gross − charges)', pnl(T.net_pnl), pnl(S.net_pnl), cls(T.net_pnl), cls(S.net_pnl)],
   ].map(([l,t,a,kt,ka])=>`<tr><td class="reason">${l}</td>`+
     `<td class="num ${kt}">${t}</td><td class="num ${ka}">${a}</td></tr>`).join('');
   document.getElementById('pnlCompare').innerHTML=cmp;
@@ -1789,10 +1820,12 @@ async function loadEdges(){
   const sm=d.summary||{};
   const counts={};
   list.forEach(s=>{counts[s.state]=(counts[s.state]||0)+1;});
-  document.getElementById('egMeta').textContent='min sample '+fmtInt(d.min_sample||0)+' resolutions over '+fmtInt(d.min_days||0)+' active days · regime '+esc(d.regime||'—')+' · forward outcomes at 15m/30m/1h/4h after costs, independent of acceptance';
+  document.getElementById('egMeta').textContent='model '+esc(d.execution_model||'—')+' · min sample '+fmtInt(d.min_sample||0)+' resolutions over '+fmtInt(d.min_days||0)+' active days · regime '+esc(d.regime||'—')+' · newest resolved '+dt(sm.newest_resolved_at)+' · forward outcomes at 15m/30m/1h/4h after costs, independent of acceptance';
   const cards=[
     ['Candidates recorded',fmtInt(sm.candidates||0),'taken + rejected', ''],
     ['Forward resolved',fmtInt(sm.resolved||0),'horizon outcomes measured', (sm.resolved?'pos':'')],
+    ['Pending resolution',fmtInt(sm.pending||0),'oldest '+dt(sm.oldest_pending_at), (sm.pending?'warn':'')],
+    ['Legacy (no model)',fmtInt(sm.legacy||0),'old rows excluded from this model',(sm.legacy?'warn':'')],
     ['Accepted',fmtInt(sm.accepted||0),'became trades',''],
     ['Validated edge',fmtInt(counts.EDGE||0),'survives OOS + costs',(counts.EDGE?'pos':'')],
     ['Promising',fmtInt(counts.PROMISING||0),'forward-positive, unconfirmed',''],
@@ -2420,11 +2453,11 @@ document.getElementById('otNext').addEventListener('click',()=>{tradeOffset+=tra
 document.getElementById('candStrategy').addEventListener('change',()=>loadCandidates());
 document.getElementById('candResolved').addEventListener('change',()=>loadCandidates());
 
-setRunning(INITIAL_TRADING);
+setRunning(INITIAL_TRADING, '', false);
 
 // Polling only while the tab is visible: a hidden dashboard tab does no browser
 // or server work, so leaving it open in the background is effectively free.
-let pollTimer=null, tabTimer=null, buildTimer=null;
+let pollTimer=null, tabTimer=null, buildTimer=null, tabTick=0;
 async function checkBuild(){
   try{
     const r=await fetch('/healthz'); const d=await r.json();
@@ -2438,12 +2471,21 @@ function startTimers(){
   pollTimer=setInterval(poll,3000);
   buildTimer=setInterval(checkBuild,15000);
   tabTimer=setInterval(()=>{
+    tabTick++;
     if(currentView==='exits') loadExits();
     else if(currentView==='learning') loadLearning();
     else if(currentView==='decisions') loadDecisions();
+    else if(currentView==='pnl') loadPnL();
+    else if(currentView==='notrade'){ loadFunnel(); loadRejections(); }
     else if(currentView==='feed') loadFeed();
     else if(currentView==='logs') loadLogs('all');
     else if(currentView==='errors') loadLogs('error');
+    // Heavier evidence panels refresh on a slower cadence while selected.
+    else if(currentView==='candidates' && tabTick%6===0) loadCandidates();
+    else if(currentView==='edges' && tabTick%6===0) loadEdges();
+    else if(currentView==='backtest' && tabTick%6===0) loadBacktest();
+    else if(currentView==='walkforward' && tabTick%6===0) loadWalkForward();
+    else if(currentView==='delta' && tabTick%6===0) loadDelta();
   },5000);
 }
 function stopTimers(){

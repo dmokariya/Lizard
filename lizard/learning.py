@@ -1,14 +1,31 @@
 from __future__ import annotations
 
-from .config import Settings
+from datetime import datetime, timezone
+
+from .config import Settings, settings_fingerprint
 
 
-def assess(stats: dict | None, settings: Settings) -> dict:
+def _stale_days(last_at: str | None, now: datetime | None = None) -> float | None:
+    """Age in days of the latest evidence, or None when it is unknown."""
+    if not last_at:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(last_at).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return max(0.0, ((now or datetime.now(timezone.utc)) - stamp).total_seconds() / 86400.0)
+
+
+def assess(stats: dict | None, settings: Settings, now: datetime | None = None) -> dict:
     """Evidence-based assessment of a strategy: state + risk weight + reason.
 
     A strategy is only promoted or demoted once it has taken at least
     `min_sample_size` trades spread across `promotion_days` consecutive calendar
     days. Until then it stays in `learning` and keeps trading at reduced risk.
+    The streak is the *current* trailing streak, and evidence older than
+    `promotion_days` is treated as stale rather than promotion-grade.
     """
     s = stats or {}
     trades = s.get("trades", 0)
@@ -17,6 +34,7 @@ def assess(stats: dict | None, settings: Settings) -> dict:
     expectancy = s.get("expectancy", 0.0)
     profit_factor = s.get("profit_factor", 0.0)
     avg_capture = s.get("avg_capture", 0.0)
+    stale = _stale_days(s.get("last_at"), now)
 
     base = {
         "trades": trades,
@@ -27,16 +45,22 @@ def assess(stats: dict | None, settings: Settings) -> dict:
         "avg_capture": avg_capture,
         "required_trades": settings.min_sample_size,
         "required_days": settings.promotion_days,
+        "last_at": s.get("last_at"),
+        "stale_days": None if stale is None else round(stale, 2),
     }
 
     # Until a strategy has a full sample it keeps trading at the learning
     # weight; capture and expectancy are only judged once there is real
     # evidence (min_sample_size trades across promotion_days days).
-    if trades < settings.min_sample_size or active_days < settings.promotion_days or span_days < settings.promotion_days - 1:
+    if (trades < settings.min_sample_size or active_days < settings.promotion_days
+            or span_days < settings.promotion_days - 1
+            or (stale is not None and stale > settings.promotion_days)):
         reason = (
             f"learning: {trades}/{settings.min_sample_size} trades, "
             f"{active_days}/{settings.promotion_days} days"
         )
+        if stale is not None and stale > settings.promotion_days:
+            reason += f" (stale: last trade {stale:.1f}d ago)"
         return {**base, "state": "learning", "weight": settings.learning_weight, "reason": reason}
 
     # Full sample gathered: a strategy that keeps little of its favourable
@@ -58,25 +82,28 @@ def assess(stats: dict | None, settings: Settings) -> dict:
     return {**base, "state": "probation", "weight": settings.explore_weight, "reason": reason}
 
 
-def has_sample(stats: dict | None, settings: Settings) -> bool:
+def has_sample(stats: dict | None, settings: Settings, now: datetime | None = None) -> bool:
     """True when a stats bucket meets the full promotion sample gate."""
     s = stats or {}
+    stale = _stale_days(s.get("last_at"), now)
     return (s.get("trades", 0) >= settings.min_sample_size
             and s.get("consecutive_days", 0) >= settings.promotion_days
-            and s.get("span_days", 0.0) >= settings.promotion_days - 1)
+            and s.get("span_days", 0.0) >= settings.promotion_days - 1
+            and (stale is None or stale <= settings.promotion_days))
 
 
 def plan(strategy_names: list[str], regime_stats: dict[tuple[str, str], dict],
-         overall_stats: dict[str, dict], settings: Settings, regime: str) -> dict[str, dict]:
+         settings: Settings, regime: str,
+         now: datetime | None = None) -> dict[str, dict]:
     """Assess each strategy using only evidence from the current regime."""
     out: dict[str, dict] = {}
     for name in strategy_names:
         pair = regime_stats.get((name, regime))
-        if has_sample(pair, settings):
-            out[name] = assess(pair, settings)
+        if has_sample(pair, settings, now):
+            out[name] = assess(pair, settings, now)
             continue
         if pair:
-            out[name] = assess(pair, settings)   # partial regime sample -> learning
+            out[name] = assess(pair, settings, now)   # partial regime sample -> learning
         else:
             out[name] = {
                 "trades": 0, "required_trades": settings.min_sample_size,
@@ -147,13 +174,17 @@ def tuned_exits(capture: float, trades: int, span_days: float, expectancy: float
     c = min(max(capture, 0.0), 1.0)
     shape = 1.0 + settings.tune_target_capture - c
     atr = min(max(settings.atr_stop_mult * shape, settings.tune_min_mult), settings.tune_max_mult)
-    trigger = min(max(settings.trail_trigger_r * shape, 1.0), 4.0)
-    distance = min(max(settings.trail_distance_r * shape, 0.5), 3.0)
-    return {
-        "atr_stop_mult": round(atr, 3),
-        "trail_trigger_r": round(trigger, 3),
-        "trail_distance_r": round(distance, 3),
-    }
+    out = {"atr_stop_mult": round(atr, 3)}
+    # Trailing is off by default because a 1R target + 2.5R trigger is
+    # unreachable and a sub-target trigger clips winners. The tuner must not
+    # silently re-enable a policy the operator disabled: only tune trail values
+    # when both are already enabled.
+    if settings.trail_trigger_r > 0 and settings.trail_distance_r > 0:
+        trigger = min(max(settings.trail_trigger_r * shape, 1.0), 4.0)
+        distance = min(max(settings.trail_distance_r * shape, 0.5), 3.0)
+        out["trail_trigger_r"] = round(trigger, 3)
+        out["trail_distance_r"] = round(distance, 3)
+    return out
 
 
 def apply_backtest_prior(allocations: dict[str, dict], backtest: dict | None, settings: Settings) -> dict[str, dict]:
@@ -165,6 +196,10 @@ def apply_backtest_prior(allocations: dict[str, dict], backtest: dict | None, se
     if not backtest:
         return allocations
     if settings.live_trading or settings.fill_mode == "maker" or backtest.get("model_version") != "execution_v2":
+        return allocations
+    # Evidence recorded under different settings is not evidence for this book.
+    expected = settings_fingerprint(settings)
+    if backtest.get("settings_fingerprint") != expected:
         return allocations
     bt_strategies = backtest.get("taker") or (backtest.get("strategies") if backtest.get("fill_mode") == "taker" else {}) or {}
     for name, alloc in allocations.items():

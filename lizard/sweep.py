@@ -20,12 +20,14 @@ import tempfile
 import time
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
 import lizard.backtest as bt
+from lizard import exits as exits_mod
 from lizard import indicators as ind
-from lizard.config import load_settings
+from lizard.config import load_settings, settings_fingerprint
 from lizard.engine import Engine
 from lizard.strategies import STRATEGIES, Signal
 
@@ -56,7 +58,7 @@ class RecBroker(_Base):
 # stop-exits whose holding window touched the target at least once. The counting
 # scanner is installed only for the duration of a variant (see run_variant), so
 # importing this module never mutates the shared backtest module.
-_orig_scan = bt.scan_bars
+_orig_scan = exits_mod.scan_bars
 _AMB = {"stop_exits": 0, "stop_but_target_touched": 0}
 
 
@@ -164,7 +166,11 @@ def fetch(eng: Engine, symbols: list[str], days: int, res: str) -> tuple[dict, d
 
 def regimes_for(symbols: list[str], bars_by_sym: dict, days: int, res: str,
                 trend_ma: int, settings) -> list[str]:
-    """Regime array for the reference symbol, cached per (symbols, trend_ma, days, res)."""
+    """Breadth-vote regimes, matching the live engine and backtest default.
+
+    The old single-reference detector made sweep evidence use a different
+    regime gate than the app it was tuning.
+    """
     key = _hash(symbols + [str(days), res])
     path = CACHE / f"regime_{key}_ma{trend_ma}_{days}_{res}.json"
     ref = symbols[0] if symbols else "BTCUSD"
@@ -173,9 +179,8 @@ def regimes_for(symbols: list[str], bars_by_sym: dict, days: int, res: str,
         arr = json.loads(path.read_text())
         if len(arr) == len(ref_bars):
             return arr
-    from lizard.regime import detect as detect_regime
     rs = dataclasses.replace(settings, trend_ma=trend_ma)
-    arr = [detect_regime(ref_bars[:i + 1], rs)[0] for i in range(len(ref_bars))]
+    arr = bt._breadth_regimes(symbols, bars_by_sym, rs, ref)
     path.write_text(json.dumps(arr))
     return arr
 
@@ -197,8 +202,10 @@ def run_variant(label: str, settings, symbols, bars, specs, funding, regimes_arr
     _AMB["stop_but_target_touched"] = 0
     # Install the diagnostic scanner only for this run and restore it after, so
     # importing/running the harness never leaves a mutated shared module.
-    prev_scan = bt.scan_bars
-    bt.scan_bars = _scan_counting
+    # `scan_exit` lives in lizard.exits and calls that module's global
+    # `scan_bars`; patching backtest.scan_bars (a mere re-export) did nothing.
+    prev_scan = exits_mod.scan_bars
+    exits_mod.scan_bars = _scan_counting
     try:
         holder: dict = {}
         res = bt.run_backtest(settings, symbols, bars, specs,
@@ -206,9 +213,11 @@ def run_variant(label: str, settings, symbols, bars, specs, funding, regimes_arr
                               spread_bps_by_sym=spread_bps_by_sym, broker_out=holder,
                               broker_factory=RecBroker, null=null, seed=seed)
     finally:
-        bt.scan_bars = prev_scan
+        exits_mod.scan_bars = prev_scan
     broker = holder["broker"]
-    return {"label": label, "secs": round(time.time() - t0, 1), **summarize(res, broker)}
+    return {"label": label, "secs": round(time.time() - t0, 1),
+            "config_hash": settings_fingerprint(settings),
+            **summarize(res, broker)}
 
 
 def _null_signal(name: str, symbol: str, bars: list[dict], settings, rng=None) -> list:
@@ -235,11 +244,15 @@ def _null_signal(name: str, symbol: str, bars: list[dict], settings, rng=None) -
 def _null_walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at,
                              per_strategy, per_regime, broker,
                              spread_bps_by_sym: dict[str, float] | None = None,
-                             resolution: str | None = None) -> None:
+                             resolution: str | None = None,
+                             rng: random.Random | None = None,
+                             tuning: dict | None = None) -> None:
     """Copy of bt._walk_cross_section with the momentum ranks shuffled: identical
     sizing, exits and regime gates, zero information in the picks."""
     name = "CrossSection"
     cls = STRATEGIES[name]
+    settings = dataclasses.replace(settings, **((tuning or {}).get(name) or {}))
+    shuffle_rng = rng or random
     lb = settings.cross_sectional_lookback
     ref_sym = symbols[0] if symbols else None
     ref_bars = bars_by_sym.get(ref_sym) if ref_sym else []
@@ -260,7 +273,7 @@ def _null_walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at,
         t = float(b["time"])
         entry_ts = t + tf_secs
         reg = regime_at(entry_ts)
-        if reg == "neutral" or reg not in cls.regimes:
+        if not cls.regime_allows(reg):
             continue
         scored: list[tuple[float, str, float, float, float]] = []
         for sym in symbols:
@@ -275,7 +288,7 @@ def _null_walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at,
             scored.append((closes[sym][j] / prev - 1.0, sym, closes[sym][j], atr_val, cv))
         if len(scored) < 2 * settings.cross_sectional_k:
             continue
-        random.shuffle(scored)
+        shuffle_rng.shuffle(scored)
         k = settings.cross_sectional_k
         picks = [(sym, "long", entry, entry - settings.atr_stop_mult * a, cv)
                  for _, sym, entry, a, cv in scored[:k]] + \
@@ -294,7 +307,9 @@ def _null_walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at,
             half_spread = bt._half_spread(entry, settings, (spread_bps_by_sym or {}).get(sym))
             bars_sym = bars_by_sym.get(sym) or []
             pos = broker.open(sym, name, side, qty, entry, stop, target, cv, "null random",
-                              half_spread=half_spread, funding_rate=0.0)
+                              half_spread=half_spread, funding_rate=0.0,
+                              trail_trigger_r=settings.trail_trigger_r,
+                              trail_distance_r=settings.trail_distance_r)
             exit_ref, reason, best, worst, exit_t = bt._scan_exit(pos, bars_sym, entry_ts, settings,
                                                                   settings.max_holding_hours)
             free_after[sym] = exit_t if exit_t is not None else float("inf")
@@ -311,8 +326,16 @@ def _null_walk_cross_section(symbols, bars_by_sym, settings, specs, regime_at,
             per_regime.setdefault((name, reg), []).append(row)
 
 
+# Random-entry null controls: same exits/sizing/regime gates, coin-flip
+# direction. A strategy config "has edge" only if it beats its null.
+COMBO = {"atr_stop_mult": 3.0, "reward_risk": 1.0,
+         "trail_trigger_r": 2.5, "trail_distance_r": 1.5}
+OLDBASE = {"reward_risk": 2.0, "trail_trigger_r": 1.5, "trail_distance_r": 1.0,
+           "atr_stop_mult": 2.0, "min_risk_cost_mult": 5.0}
+
 VARIANTS = [
-    ("baseline", {}),
+    # The old 14d/15m baseline (explicit settings) versus the current defaults.
+    ("oldbaseline", dict(OLDBASE)),
     ("newdefaults", {}),
     ("taker", {"fill_mode": "taker"}),
     ("atr 1.0", {"atr_stop_mult": 1.0}),
@@ -340,7 +363,7 @@ HORIZONS = [("15m", 30), ("1h", 30), ("1h", 90), ("4h", 90), ("1d", 180)]
 
 # Follow-ups: do the best single levers compose, and do they hold on a different
 # window/resolution (overfit check)? (label, res, days, setting changes)
-EXTRA = [
+EXTRA: list[tuple[str, str, int, dict[str, Any]]] = [
     ("rr1+trail late", "15m", 14, {"reward_risk": 1.0, "trail_trigger_r": 2.5, "trail_distance_r": 1.5}),
     ("atr3+rr1", "15m", 14, {"atr_stop_mult": 3.0, "reward_risk": 1.0}),
     ("atr3+rr1+trail late", "15m", 14, {"atr_stop_mult": 3.0, "reward_risk": 1.0,
@@ -352,12 +375,6 @@ EXTRA = [
     ("H 1h/90d newdefaults", "1h", 90, {}),
 ]
 
-# Random-entry null controls: same exits/sizing/regime gates, coin-flip
-# direction. A strategy config "has edge" only if it beats its null.
-COMBO = {"atr_stop_mult": 3.0, "reward_risk": 1.0,
-         "trail_trigger_r": 2.5, "trail_distance_r": 1.5}
-OLDBASE = {"reward_risk": 2.0, "trail_trigger_r": 1.5, "trail_distance_r": 1.0,
-           "atr_stop_mult": 2.0, "min_risk_cost_mult": 5.0}
 # realcost labels substitute the measured per-symbol spreads in
 # .sweep_cache/spreads.json (DB book snapshots + Corwin-Schultz) for the flat
 # spread_bps guess.
@@ -384,18 +401,18 @@ def main():
     eng = Engine(s)
     CACHE.mkdir(parents=True, exist_ok=True)
     results: list[dict] = []
-    done: set[str] = set()
+    done: dict[str, str | None] = {}
     if OUT.exists():
         try:
             results = json.loads(OUT.read_text())
-            done = {r["label"] for r in results}
+            done = {r["label"]: r.get("config_hash") for r in results}
         except ValueError:
             results = []
     try:
         eng.market.refresh_universe(force=True)
         symbols = eng.market.symbols()
         specs = eng.market.product_specs()
-        print(f"universe: {len(symbols)} symbols; {len(done)}/{len(VARIANTS) + len(HORIZONS)} variants already done",
+        print(f"universe: {len(symbols)} symbols; {len(done)} labelled result(s) on disk",
               flush=True)
 
         spread_map: dict[str, float] | None = None
@@ -404,13 +421,17 @@ def main():
                           for k, v in json.loads(SPREADS_FILE.read_text())["symbols"].items()}
 
         def queue(label: str, settings, bars, funding, regimes_arr) -> None:
-            if label in done:
+            fingerprint = settings_fingerprint(settings)
+            if done.get(label) == fingerprint:
                 return
             if label.startswith("realcost") and not spread_map:
                 raise RuntimeError(f"{label}: {SPREADS_FILE} missing — run the spread estimator first")
+            # A label reused after a config change must not keep stale numbers.
+            results[:] = [r for r in results if r.get("label") != label]
             r = run_variant(label, settings, symbols, bars, specs, funding, regimes_arr,
                             spread_bps_by_sym=spread_map if label.startswith("realcost") else None)
             results.append(r)
+            done[label] = fingerprint
             OUT.write_text(json.dumps(results, indent=2))
             t, d = r["total"], r["diag"]
             amb = d["stop_ambiguity"]
@@ -427,8 +448,6 @@ def main():
         base_reg = regimes_for(symbols, bars, DAYS, RES, base.trend_ma, base)
 
         for label, changes in VARIANTS:
-            if label in done:
-                continue
             reg = (regimes_for(symbols, bars, DAYS, RES, changes["trend_ma"], base)
                    if "trend_ma" in changes else base_reg)
             st = dataclasses.replace(base, **changes) if changes else base
@@ -436,8 +455,6 @@ def main():
 
         for res, days in HORIZONS:
             label = f"H {res}/{days}d"
-            if label in done:
-                continue
             hb, hf = fetch(eng, symbols, days, res)
             hbase = dataclasses.replace(s, backtest_days=days, backtest_resolution=res)
             hreg = regimes_for(symbols, hb, days, res, hbase.trend_ma, hbase)
@@ -445,8 +462,6 @@ def main():
 
         extra_data: dict[tuple[str, int], tuple[dict, dict, list[str], object]] = {}
         for label, res, days, changes in EXTRA:
-            if label in done:
-                continue
             if (res, days) not in extra_data:
                 eb, ef = fetch(eng, symbols, days, res)
                 ebase = dataclasses.replace(s, backtest_days=days, backtest_resolution=res)

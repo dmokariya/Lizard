@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
-import hashlib
 import json
 import logging
 import math
@@ -11,16 +10,15 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import backup
-from . import hypotheses
+from . import backup, funnel, hypotheses, research
+from . import stats as lab_stats
 from .backtest import run_backtest, run_walk_forward
-from .config import Settings
+from .config import Settings, settings_fingerprint
 from .delta_client import DeltaClient
 from .delta_desk import DeltaDesk
+from .execution import MODEL_VERSION, RES_SECONDS, complete_bars, covers, geometry, round_trip_cost
+from .exits import excursions, scan_exit
 from .feed import DeltaFeed
-from .exits import excursions, scan_bars, scan_exit
-from .execution import MODEL_VERSION, RES_SECONDS, geometry, round_trip_cost, complete_bars, covers, reserved_notional
-from . import funnel
 from .learning import apply_backtest_prior, plan, timeframe_multipliers, tuned_exits
 from .lifecycle import (
     ACKNOWLEDGED,
@@ -36,28 +34,17 @@ from .lifecycle import (
     is_terminal,
     new_client_id,
 )
+from .live import LiveBroker
 from .market import Market, settlement_rate_sum
 from .paper import PaperBroker, Position
 from .reconcile import parse_positions, total_balance
-from . import research
 from .regime import detect_market as detect_market_regime
 from .risk import drawdown_breach, drawdown_pause, pretrade_check
 from .store import Store
-from .strategies import STRATEGIES
-from .strategies import BaseStrategy
-from .live import LiveBroker
+from .strategies import STRATEGIES, BaseStrategy
 
 log = logging.getLogger(__name__)
 
-
-def _settings_fingerprint(settings: Settings) -> str:
-    """Short, secret-free fingerprint of a settings snapshot, so a candidate's
-    provenance can be recorded without storing the whole Settings object."""
-    payload = dataclasses.asdict(settings)
-    for secret in ("api_key", "api_secret", "proxy_url", "ws_proxy_url"):
-        payload.pop(secret, None)
-    blob = json.dumps(payload, sort_keys=True, default=str)
-    return hashlib.sha1(blob.encode()).hexdigest()[:16]
 
 # Non-terminal states loaded from the durable journal on restart. INTENT is
 # always rolled back in paper (the adapter was never called); in live it is
@@ -66,7 +53,8 @@ _RECOVERABLE = (INTENT, SUBMITTED, ACKNOWLEDGED, FILLED, OPEN, EXIT_SUBMITTED, U
 
 
 class Engine:
-    def __init__(self, settings: Settings, recover: bool = True) -> None:
+    def __init__(self, settings: Settings, recover: bool = True,
+                 read_only_store: bool = False) -> None:
         self.s = settings
         self.client = DeltaClient(
             settings.delta_base_url,
@@ -78,7 +66,9 @@ class Engine:
         self.desk = DeltaDesk(self.client, settings)
         self.feed = DeltaFeed(self.client, settings)
         self.execution_model = "exchange" if settings.live_trading else f"{settings.fill_mode}_sim"
-        self.store = Store(settings.db_path, execution_model=self.execution_model)
+        self.store = Store(settings.db_path, execution_model=self.execution_model,
+                           day_offset_hours=settings.pnl_day_offset_hours,
+                           read_only=read_only_store)
         drift = self.store.model_drift()
         if drift:
             log.warning(
@@ -86,7 +76,8 @@ class Engine:
                 "accumulated under %s but the live model is %s — learning restarts "
                 "from zero. Restore the original FILL_MODE or reset learning.",
                 drift, self.execution_model)
-        hypotheses.seed(self.store)
+        if not self.store.read_only:
+            hypotheses.seed(self.store)
         self.broker: PaperBroker | LiveBroker = self._make_broker(settings)
         self.last_pass_at: datetime | None = None
         self.trading_enabled = self._load_trading_enabled()
@@ -157,7 +148,7 @@ class Engine:
         # uptime to pass the retry window before its first backup.
         self._last_backup_attempt: float = float("-inf")
         self._edge_dirty: bool = True
-        self._edge_states: dict[str, dict] = self.store.edge_states()
+        self._edge_states: dict[str, dict] = self.store.edge_states(self.execution_model)
         self._edge_view: dict = {"enabled": False, "strategies": [], "conditional": [],
                                  "family_lift": [], "summary": {}}
         if recover:
@@ -196,7 +187,7 @@ class Engine:
             return
         try:
             self.store.record_rejection(
-                strategy=name or getattr(sig, "strategy", ""),
+                strategy=str(name or getattr(sig, "strategy", "")),
                 symbol=getattr(sig, "symbol", ""), side=getattr(sig, "side", ""),
                 entry_ref=float(getattr(sig, "entry_price", 0.0) or 0.0),
                 stop_price=float(getattr(sig, "stop_price", 0.0) or 0.0),
@@ -215,10 +206,16 @@ class Engine:
                            realized=wallet["realized_pnl"])
 
     def _peak_key(self) -> str:
-        return f"peak_equity:{self.broker.venue}"
+        # v2: the wallet now spans every paper simulation model, so the old
+        # single-model peak is not comparable. Starting from current equity
+        # avoids a spurious catastrophic halt on the first restart after the
+        # accounting migration.
+        return f"peak_equity:{self.broker.venue}:account_v2"
 
     def _load_peak_equity(self) -> float:
         raw = self.store.get_meta(self._peak_key())
+        if raw is None and self.store.get_meta(f"peak_equity:{self.broker.venue}") is not None:
+            log.warning("peak equity baseline re-based for account-wide wallet accounting")
         try:
             return max(float(raw), self.broker.equity) if raw is not None else self.broker.equity
         except (TypeError, ValueError):
@@ -249,12 +246,12 @@ class Engine:
             original_qty=row.get("original_qty") or 0,
             requested_qty=row.get("requested_qty") or 0,
             filled_qty=row.get("filled_qty") or 0,
-            entry_pending=row.get("entry_pending") or 0,
+            entry_pending=bool(row.get("entry_pending") or 0),
             original_notional=row.get("original_notional") or 0,
             partial_exit_value=row.get("partial_exit_value") or 0,
             funding_cost=row.get("funding_cost") or 0,
-            funding_source=row.get("funding_source"),
-            timestamp_source=row.get("timestamp_source"),
+            funding_source=str(row.get("funding_source") or "estimate"),
+            timestamp_source=str(row.get("timestamp_source") or "observation"),
             best_price=row.get("best_price"),
             worst_price=row.get("worst_price"),
             mfe=row.get("mfe") or 0,
@@ -300,11 +297,19 @@ class Engine:
             pos = self._row_to_position(row)
             existing = self.broker.positions.get(pos.symbol)
             if existing is not None:
-                # Re-recovery of the same durable identity is idempotent; only a
-                # different owner for the same symbol is a real conflict.
+                # Re-recovery of the same durable identity is idempotent. A
+                # different owner for the same symbol is a journal conflict:
+                # keep the first, park the duplicate as UNKNOWN for the
+                # operator instead of bricking startup.
                 if existing.client_id == pos.client_id:
                     continue
-                raise RuntimeError(f"duplicate durable ownership for {pos.symbol}; reconcile journal first")
+                log.error("duplicate durable ownership for %s: keeping %s, "
+                          "parking %s as UNKNOWN", pos.symbol, existing.client_id, pos.client_id)
+                self.store.log_event(pos.client_id, UNKNOWN,
+                                     f"duplicate journal owner for {pos.symbol}")
+                row["state"] = UNKNOWN
+                self.store.save_position(self._row_to_position({**row, "state": UNKNOWN}))
+                continue
             self.broker.positions[pos.symbol] = pos
             recovered_fees += pos.entry_fee or 0.0
         if not self.broker.positions:
@@ -423,6 +428,7 @@ class Engine:
             return {"ok": False, "error": "lab already running"}
         self._lab_running = True
         self._lab_error = None
+        epoch = self.store.learning_epoch()
         try:
             from . import lab as lab_mod
             from .history import load as load_history
@@ -445,6 +451,9 @@ class Engine:
                 min_dsr=min_dsr, maker_settings=maker_settings)
             if calibration is not None:
                 report["maker_calibration"] = calibration
+            if self.store.learning_epoch() != epoch:
+                log.warning("edge lab discarded: learning epoch changed mid-run")
+                return {"ok": False, "error": "learning epoch changed mid-run"}
             report.update(at=datetime.now(timezone.utc).isoformat(), days=days,
                           timeframes=list(tfs), symbols=len(symbols))
             hypotheses.seed(self.store)
@@ -477,16 +486,19 @@ class Engine:
             spread = self._measured_spread_by_sym() or None
             # The maker book is theoretical (fill probability is a prior, not a
             # certainty); always produce the conservative taker book beside it.
+            tuning = dict(self._tuning)
             result = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
                                   fill_mode="maker", timeframes=bt_tfs, bars_by_tf=bars_by_tf,
-                                  spread_bps_by_sym=spread)
+                                  spread_bps_by_sym=spread, tuning=tuning)
             taker = run_backtest(self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
                                  fill_mode="taker", timeframes=bt_tfs, bars_by_tf=bars_by_tf,
-                                 spread_bps_by_sym=spread)
+                                 spread_bps_by_sym=spread, tuning=tuning)
             result["execution_model"] = "maker_sim"
             result["theoretical"] = True
             taker["execution_model"] = "taker_sim"
-            taker["theoretical"] = True
+            taker["theoretical"] = False
+            result["settings_fingerprint"] = settings_fingerprint(self.s)
+            taker["settings_fingerprint"] = settings_fingerprint(self.s)
             result["taker"] = taker["strategies"]
             result["cost_compare"] = {
                 "maker_net": round(sum(s["net_pnl"] for s in result["strategies"].values()), 2),
@@ -501,17 +513,22 @@ class Engine:
                     self.s, symbols, bars, specs, funding_by_sym=funding_by_sym,
                     folds=self.s.wfo_folds, fill_mode="taker",
                     null_seeds=self.s.wfo_null_seeds, timeframes=bt_tfs, bars_by_tf=bars_by_tf,
-                    spread_bps_by_sym=spread)
+                    spread_bps_by_sym=spread, tuning=tuning)
             except Exception as exc:  # noqa: BLE001
                 log.warning("walk-forward failed: %s", exc)
-            self.store.save_backtest(
-                result, {"days": self.s.backtest_days, "resolution": self.s.backtest_resolution,
-                         "timeframes": list(self.s.backtest_timeframes),
-                         "symbols": len(symbols), "notional": self.s.backtest_notional}
-            )
+            # Only persist evidence that still belongs to the current learning
+            # epoch and settings. Saving first and checking after let a run that
+            # completed across a reset be reloaded from SQLite on the next start.
             if self.store.learning_epoch() != self._backtest_epoch:
                 log.warning("backtest discarded: learning epoch changed mid-run")
                 return {"ok": False, "error": "learning epoch changed mid-run"}
+            self.store.save_backtest(
+                result, {"days": self.s.backtest_days,
+                         "resolution": self.s.backtest_resolution,
+                         "timeframes": list(self.s.backtest_timeframes),
+                         "symbols": len(symbols), "notional": self.s.backtest_notional,
+                         "settings_fingerprint": result["settings_fingerprint"]}
+            )
             self._backtest_latest = result
             log.info("backtest complete: %d symbols, %d days", len(symbols), self.s.backtest_days)
             return {"ok": True, "backtest": result}
@@ -522,16 +539,15 @@ class Engine:
         finally:
             self._backtest_running = False
 
-    def _allocations(self, regime_stats: dict, overall_stats: dict) -> dict:
-        allocs = plan(list(STRATEGIES.keys()), regime_stats, overall_stats, self.s, self._regime)
+    def _allocations(self, regime_stats: dict) -> dict:
+        allocs = plan(list(STRATEGIES.keys()), regime_stats, self.s, self._regime)
         allocs = apply_backtest_prior(allocs, self._backtest_latest, self.s)
-        # Dislocation-research allocation cap. It is derived only from an
-        # adequate forward sample; otherwise the existing learning weight is
-        # left untouched so the live plan is never overwritten by a thin sample.
-        # The result never exceeds 1.0, so it cannot raise the hard risk ceilings.
-        # Almost every state only reduces or holds risk. A learning strategy may
-        # rise toward its cap only once forward evidence is VALIDATING or EDGE,
-        # i.e. after an out-of-sample confirmation, never on a thin sample.
+        # Dislocation-research allocation. It is derived only from an adequate,
+        # model-matched forward sample; otherwise the learning plan is left
+        # untouched. UNPROVEN/PROMISING/DEGRADED/REJECTED only cut risk. A
+        # VALIDATING/EDGE state may lift a still-learning strategy toward its
+        # evidence cap (never above the normal maximum of 1.0, and never above
+        # the hard risk ceilings applied later at order time).
         if self.s.edge_research_enabled:
             for name, alloc in allocs.items():
                 edge = self._edge_states.get(name) or {}
@@ -540,12 +556,17 @@ class Engine:
                 base = float(alloc.get("weight", 0.0) or 0.0)
                 if not edge.get("data_adequate"):
                     weight = base
+                elif state in ("VALIDATING", "EDGE") and alloc.get("state") in ("learning", "active"):
+                    weight = min(1.0, max(base, cap))
+                    if weight > base:
+                        alloc["reason"] += f" · edge {state} lifted {base:.2f}->{weight:.2f}"
                 else:
                     weight = min(base, cap)
                 alloc["edge_state"] = state
                 alloc["edge_cap"] = round(cap, 3)
                 alloc["weight"] = round(weight, 3)
-                if abs(weight - base) > 1e-9:
+                if abs(weight - base) > 1e-9 and not (
+                        state in ("VALIDATING", "EDGE") and weight > base):
                     alloc["reason"] += f" · edge {state} cap {cap:.2f}"
         if self.execution_model == "maker_sim":
             for alloc in allocs.values():
@@ -617,7 +638,7 @@ class Engine:
                   "at": datetime.now(timezone.utc).isoformat(), "params": params,
                   "result": None, "error": None}
         self._actions.append(action)
-        self._action_log[action["id"]] = action
+        self._action_log[self._action_seq] = action
         for old in sorted(self._action_log)[:-50]:
             self._action_log.pop(old, None)
         return action
@@ -674,11 +695,19 @@ class Engine:
             log.warning("action %s failed: %s", kind, exc)
 
     def _has_unmanaged_exposure(self) -> bool:
-        """True when a full wipe would abandon real/uncertain exposure."""
-        for pos in self.broker.positions.values():
-            if pos.state == UNKNOWN:
+        """True when a full wipe would abandon real/uncertain exposure.
+
+        This scans the *journal*, not just the current broker: rows written by
+        another venue/model are isolated on recovery, so a paper-mode reset must
+        still see and protect real exchange ownership.
+        """
+        for row in self.store.load_positions():
+            state = row.get("state") or ""
+            if is_terminal(state):
+                continue
+            if state == UNKNOWN:
                 return True
-            if self.s.live_trading and not is_terminal(pos.state):
+            if row.get("venue") == "live" or (row.get("execution_model") or "") == "exchange":
                 return True
         return False
 
@@ -716,12 +745,19 @@ class Engine:
         self._tuning = {}
         self._funnel = funnel.empty()
         self._funnel_lifetime = funnel.empty()
+        self._skips = {"cooldown": 0, "width": 0, "risk": 0}
         self._last_candidate = {}
         self._edge_states = {}
         self._edge_view = {"enabled": False, "strategies": [], "conditional": [],
                            "family_lift": [], "summary": {}}
         self._edge_dirty = True
+        self._edge_bench_at = {}
         self._last_edge_recompute = 0.0
+        self._last_edge_resolve = 0.0
+        try:
+            self.store.set_meta("lab_latest", "")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("lab cache clear failed: %s", exc)
         log.warning("LEARNING RESET -> epoch %s (preserved: %s)", info["epoch"], before)
         return {"ok": True, **info, "preserved": before}
 
@@ -746,8 +782,8 @@ class Engine:
     def wallet_deposit(self, amount: float, note: str = "") -> dict:
         if self.s.live_trading:
             return {"ok": False, "error": "wallet is on Delta in live mode; deposit there"}
-        if amount <= 0:
-            return {"ok": False, "error": "amount must be positive"}
+        if not math.isfinite(amount) or amount <= 0:
+            return {"ok": False, "error": "amount must be a positive finite number"}
         tx = self.store.wallet_deposit(amount, note)
         self.broker.deposit(amount)
         log.info("WALLET deposit %.2f (%s)", amount, note or "-")
@@ -756,11 +792,16 @@ class Engine:
     def wallet_withdraw(self, amount: float, note: str = "") -> dict:
         if self.s.live_trading:
             return {"ok": False, "error": "wallet is on Delta in live mode; withdraw there"}
-        if amount <= 0:
-            return {"ok": False, "error": "amount must be positive"}
-        if amount > self.broker.equity:
-            return {"ok": False, "error": "insufficient wallet balance",
-                    "balance": round(self.broker.equity, 2)}
+        if not math.isfinite(amount) or amount <= 0:
+            return {"ok": False, "error": "amount must be a positive finite number"}
+        # Open exposure still needs margin: do not let the operator withdraw the
+        # cash that backs the current book.
+        required = self.broker.total_notional() / max(self.s.max_total_leverage, 1e-9)
+        available = max(0.0, self.broker.equity - required)
+        if amount > available:
+            return {"ok": False, "error": "insufficient free balance (open positions reserve margin)",
+                    "balance": round(self.broker.equity, 2),
+                    "free": round(available, 2), "reserved": round(required, 2)}
         tx = self.store.wallet_withdraw(amount, note)
         self.broker.withdraw(amount)
         log.info("WALLET withdraw %.2f (%s)", amount, note or "-")
@@ -776,6 +817,8 @@ class Engine:
             "withdrawals": round(summary["withdrawals"], 2),
             "net_deposits": round(summary["net_deposits"], 2),
             "realized_pnl": round(summary["realized_pnl"], 2),
+            "realized_pnl_model": round(summary["realized_pnl_model"], 2),
+            "evidence_model": self.execution_model,
             "transactions": self.store.wallet_transactions(100),
             "live": bool(self.s.live_trading),
         }
@@ -796,12 +839,12 @@ class Engine:
             self._apply_action(action)
         if self._reset_pending:
             self._reset_pending = False
-            action = self._pending_reset_action
+            reset_action = self._pending_reset_action
             self._pending_reset_action = None
             if self._has_unmanaged_exposure():
-                if action is not None:
-                    action["status"] = "error"
-                    action["error"] = "refused: live/uncertain exposure exists"
+                if reset_action is not None:
+                    reset_action["status"] = "error"
+                    reset_action["error"] = "refused: live/uncertain exposure exists"
                 log.error("refusing full reset: live/uncertain exposure exists — "
                           "close or reconcile owned positions first")
                 return
@@ -826,9 +869,9 @@ class Engine:
             self._tuning = {}
             self._backtest_latest = None
             self._wfo_latest = None
-            if action is not None:
-                action["status"] = "applied"
-                action["result"] = {"reset": True}
+            if reset_action is not None:
+                reset_action["status"] = "applied"
+                reset_action["result"] = {"reset": True}
             log.info("reset: learning history and paper account cleared")
 
     def _context(self, cls, sym: str, ticker: dict | None, funding: dict[str, list[float]]) -> dict:
@@ -847,9 +890,11 @@ class Engine:
 
     def _regime_allows(self, cls) -> bool:
         """A strategy with declared regimes is suppressed outside them."""
-        if not cls.regimes or self._regime == "neutral":
-            return True
-        return self._regime in cls.regimes
+        fn = getattr(cls, "regime_allows", None)
+        if fn is not None:
+            return bool(fn(self._regime))
+        regimes = getattr(cls, "regimes", ())
+        return not regimes or self._regime == "neutral" or self._regime in regimes
 
     def _passes_cost(self, sig, ticker: dict | None) -> bool:
         """The cost/width gate, applied early so a too-tight short-timeframe
@@ -969,6 +1014,7 @@ class Engine:
 
     def _feature_from_bars(self, bars: list[dict], s: Settings) -> dict:
         import numpy as np
+
         from . import indicators as ind
 
         out: dict = {"trend_sign": None, "atr_pct": None, "vol_dir": None, "sweep_state": None}
@@ -1092,7 +1138,7 @@ class Engine:
         except ValueError:
             return
         risk_frac = abs(ref - stop) / ref if ref > 0 else 0.0
-        tuned = self._tuned_settings(name)
+        tuned = self._tuned_settings(name, getattr(sig, "timeframe", "") or "")
         # Store only what forward scoring needs plus a settings fingerprint, not
         # the whole Settings dump (which bloated candidates to ~3.7 KB each).
         spec = {
@@ -1104,10 +1150,11 @@ class Engine:
             "funding_interval_hours": tuned.funding_interval_hours,
             "trail_trigger_r": tuned.trail_trigger_r,
             "trail_distance_r": tuned.trail_distance_r,
-            "settings_hash": _settings_fingerprint(tuned),
+            "settings_hash": settings_fingerprint(tuned),
         }
         self._pass_candidates.append({
-            "at": now.isoformat(), "strategy": name, "symbol": sym, "side": side,
+            "at": now.isoformat(), "execution_model": self.execution_model,
+            "strategy": name, "symbol": sym, "side": side,
             "regime": regime or self._regime, "entry_ref": ref, "stop_price": stop,
             "target_price": target,
             "execution_spec": json.dumps(spec),
@@ -1155,6 +1202,8 @@ class Engine:
         except (TypeError, ValueError):
             return None, "unsupported"
         if spec.get("version") != MODEL_VERSION:
+            return None, "legacy"
+        if spec.get("model") != self.execution_model:
             return None, "legacy"
         try:
             stored = spec.get("settings")
@@ -1215,7 +1264,9 @@ class Engine:
         horizon = max(4, self.s.max_holding_hours) * 3600.0 + bar
         lookup = max(self.s.edge_resolve_lookup_hours, self.s.funding_holding_hours + 24) * 3600.0
         try:
-            pending = self.store.pending_candidates(horizon, lookup, self.s.edge_resolve_limit)
+            pending = self.store.pending_candidates(
+                horizon, lookup, self.s.edge_resolve_limit,
+                execution_model=self.execution_model)
         except Exception as exc:  # noqa: BLE001
             log.debug("pending candidates read failed: %s", exc)
             return 0
@@ -1269,7 +1320,8 @@ class Engine:
                 and now - self._last_edge_recompute < self.s.edge_recompute_seconds):
             return
         rows = self.store.candidate_rows(resolved=True, limit=self.s.candidate_log_limit,
-                                         exclude_exploration=True)
+                                         exclude_exploration=True,
+                                         execution_model=self.execution_model)
         by_strategy: dict[str, list[dict]] = {}
         for r in rows:
             by_strategy.setdefault(r["strategy"], []).append(r)
@@ -1286,7 +1338,8 @@ class Engine:
             states[name] = result
             if prior != result["state"] or self._edge_dirty:
                 try:
-                    self.store.save_edge_state(name, result, cap)
+                    self.store.save_edge_state(name, result, cap,
+                                               execution_model=self.execution_model)
                 except Exception as exc:  # noqa: BLE001
                     log.debug("edge state persist failed: %s", exc)
         self._edge_states = states
@@ -1295,7 +1348,7 @@ class Engine:
             "regime": self._regime,
             "min_sample": self.s.edge_min_sample,
             "min_days": self.s.edge_min_days,
-            "summary": self.store.candidate_summary(),
+            "summary": self.store.candidate_summary(self.execution_model),
             "strategies": [states[n] for n in STRATEGIES],
             "conditional": research.conditional_tables(rows, self.s),
             "family_lift": research.family_lift(rows),
@@ -1312,20 +1365,19 @@ class Engine:
         return self._edge_view
 
     def _log_daily_evidence(self) -> None:
-        """At most once per UTC day, print a compact one-liner + per-strategy
+        """At most once per local day, print a compact one-liner + per-strategy
         read of the forward evidence and current states to the log, so progress
         can be seen without opening the dashboard. Durable across restart via
         meta, so a restart does not spam it."""
         now = datetime.now(timezone.utc)
-        today = now.date().isoformat()
+        today = self.store.local_day(now)
         if self.store.get_meta("evidence_daily_at") == today:
             return
-        # Close-of-day record: on the first pass of a new day, report the day that
-        # just completed (realized PnL for that date) plus the cumulative forward
-        # evidence as it stands now.
-        report = (now.date() - timedelta(days=1)).isoformat()
+        # Close-of-day record: on the first pass of a new local day, report the
+        # day that just completed plus the cumulative forward evidence.
+        report = self.store.local_day(now - timedelta(days=1))
         try:
-            summary = self.store.candidate_summary()
+            summary = self.store.candidate_summary(self.execution_model)
             day = self.store.day_summary(report)
             strategies = [s for s in self._edge_view.get("strategies", []) if s.get("samples")]
             strategies.sort(key=lambda s: s.get("expectancy", 0.0), reverse=True)
@@ -1449,6 +1501,11 @@ class Engine:
                 errors["quotes"] = str(exc)
         if self.s.live_trading:
             try:
+                # Populate the product registry from Delta before the first
+                # reconciliation: on a fresh process the universe has not run
+                # yet, and an empty registry made reconcile fail on every
+                # startup pass.
+                self.market.ensure_products()
                 self._confirm_fills()
                 self.reconcile_live(self.market.product_specs())
                 self._sync_journal()
@@ -1470,7 +1527,10 @@ class Engine:
                                        "trigger_method": None, "positions": {}}
             return
         try:
-            self._protection_status = self.broker.ensure_protection()
+            ensure = getattr(self.broker, "ensure_protection", None)
+            if ensure is None:
+                raise RuntimeError("broker has no exchange-stop protection")
+            self._protection_status = ensure()
         except Exception as exc:  # noqa: BLE001
             self._protection_status = {"enabled": True,
                                        "at": datetime.now(timezone.utc).isoformat(),
@@ -1587,14 +1647,8 @@ class Engine:
             # a fetch failure cannot masquerade as fresh quotes.
             log.warning("tickers fetch failed (using last marks): %s", exc)
             tickers = dict(self._last_tickers)
-        self.feed.set_symbols(symbols[:10])
+        self.feed.set_symbols(symbols[:10] or list(self.s.feed_symbols))
         self._archive_book(tickers)
-
-        if self.s.live_trading:
-            # Delta is the source of truth: mirror the account, then advance any
-            # in-flight position using exchange records only (never LTP).
-            self.reconcile_live(specs)
-        self._confirm_fills()
 
         bars_by_tf: dict[str, dict[str, list[dict]]] = {}
         for tf in s.timeframes:
@@ -1614,7 +1668,7 @@ class Engine:
         self._aggregate_stats = aggregate_stats
         self._timeframe_stats = self.store.timeframe_stats()
         self._tf_weights = timeframe_multipliers(self._timeframe_stats, s)
-        allocations = self._allocations(regime_stats, aggregate_stats)
+        allocations = self._allocations(regime_stats)
 
         open_positions = self.broker.positions
 
@@ -1738,8 +1792,9 @@ class Engine:
                         self._bump("capacity_rejected")
                         continue
                     if self._cooling(name, sym):
-                        sig, _ = self._evaluate(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding,
-                                                prefer_unthrottled=True)
+                        sig, _ = self._evaluate(  # type: ignore[assignment]
+                            STRATEGIES[name], name, sym, bars_by_tf, ticker, funding,
+                            prefer_unthrottled=True)
                         if sig is not None:
                             self._bump("cooldown_rejected")
                             self._record_rejection("cooldown_rejected", name, sig)
@@ -1747,8 +1802,9 @@ class Engine:
                                                  "cooldown_rejected", regime=self._regime)
                         self._skips["cooldown"] += 1
                         continue
-                    sig, reason = self._evaluate(STRATEGIES[name], name, sym, bars_by_tf, ticker, funding,
-                                                 prefer_unthrottled=True)
+                    sig, reason = self._evaluate(  # type: ignore[assignment]
+                        STRATEGIES[name], name, sym, bars_by_tf, ticker, funding,
+                        prefer_unthrottled=True)
                     if sig is None:
                         self._bump(reason)
                         continue
@@ -1781,9 +1837,14 @@ class Engine:
                 ordered = sorted(candidates, key=lambda c: (
                     open_by_strategy.get(c[0], 0), lifetime.get(c[0], 0), c[0]))
                 handled: set[int] = set()
-                winner = None
                 for cname, csig, ckind in ordered:
                     handled.add(id(csig))
+                    if self._cooling(cname, sym):
+                        self._bump("cooldown_rejected")
+                        self._record_rejection("cooldown_rejected", cname, csig)
+                        self._note_candidate(cname, csig, ticker, ckind, False,
+                                             "cooldown_rejected", regime=self._regime)
+                        continue
                     if per_strategy[cname] >= s.max_per_strategy or \
                             open_by_strategy.get(cname, 0) >= s.max_open_per_strategy:
                         self._bump("capacity_rejected")
@@ -1795,7 +1856,6 @@ class Engine:
                         per_strategy[cname] += 1
                         open_by_strategy[cname] = open_by_strategy.get(cname, 0) + 1
                         lifetime[cname] = lifetime.get(cname, 0) + 1
-                        winner = (cname, csig)
                         break
                     if sym in open_positions:
                         break  # uncertain submission reserves the symbol
@@ -1838,17 +1898,19 @@ class Engine:
         """Persist any lifecycle state the adapter advanced (e.g. SUBMITTED ->
         OPEN on a confirmed fill) so the journal always matches the book."""
         stored = self.store.position_states()
+        rows = []
         for pos in list(self.broker.positions.values()):
             if is_terminal(pos.state):
                 continue
+            pos.updated_at = datetime.now(timezone.utc).isoformat()
+            rows.append(pos)
             if stored.get(pos.client_id) != pos.state:
-                self._journal(pos, "adapter sync")
+                self.store.log_event(pos.client_id, pos.state, "adapter sync")
                 if pos.state == OPEN:
                     self._bump("filled")
                 elif pos.state == REJECTED:
                     self._bump("rejected")
-            else:
-                self.store.save_position(pos)
+        self.store.save_positions(rows)
 
     def _archive_closed(self, pos, fill) -> None:
         """Record a verified close exactly once and drop it from the live book."""
@@ -1878,10 +1940,11 @@ class Engine:
             if pos is not None and pos.state == CLOSED:
                 self._archive_closed(pos, fill)
         self._sync_journal()
-        for client_id, state, detail in getattr(self.broker, "events", [])[:]:
+        events = getattr(self.broker, "events", [])
+        for client_id, state, detail in events[:]:
             self.store.log_event(client_id, state, detail)
-        if getattr(self.broker, "events", None):
-            self.broker.events.clear()
+        if events:
+            events.clear()
 
     def _lifecycle_trail(self, client_id: str) -> list[dict]:
         if not client_id:
@@ -1904,7 +1967,9 @@ class Engine:
         symbol) and positions we did not open are shown but never managed. A
         provider read failure leaves state untouched (fail-safe).
         """
-        self.broker.set_specs(specs)
+        set_specs = getattr(self.broker, "set_specs", None)
+        if set_specs is not None:
+            set_specs(specs)
         state = self.desk.refresh_account()
         balances, positions = state["balances"], state["positions"]
         balance = total_balance(balances["data"]) if balances["ok"] else None
@@ -1943,7 +2008,9 @@ class Engine:
         # park the whole book as UNKNOWN.
         if balances["ok"] and positions["ok"] and balance is not None:
             status["drift"] = round(self.broker.equity - balance, 2)
-            self.broker.sync_account(balance, live_positions)
+            sync = getattr(self.broker, "sync_account", None)
+            if sync is not None:
+                sync(balance, live_positions)
             status["external"] = len(getattr(self.broker, "external", []))
             status["conflicts"] = len(getattr(self.broker, "conflicts", {}))
             status["unknown"] = sum(1 for p in self.broker.positions.values()
@@ -2075,7 +2142,7 @@ class Engine:
             self._record_rejection("cost_rejected", name, sig, detail="zero stop distance")
             note(False, "cost_rejected")
             return False
-        if self.s.max_spread_bps > 0:
+        if name != "RandomScout" and self.s.max_spread_bps > 0:
             spread_bps = self._spread_by_sym.get(sym)
             if spread_bps is not None and spread_bps > self.s.max_spread_bps:
                 self._bump("cost_rejected")
@@ -2122,6 +2189,7 @@ class Engine:
         # Timeframe overlay: throttle a bar size whose own settled evidence is
         # poor, without benching the strategy on its other timeframes.
         sig_tf = getattr(sig, "timeframe", "") or ""
+        tuned = self._tuned_settings(name, sig_tf)
         weight *= self._tf_weights.get((name, sig_tf), 1.0)
         # Exploration is always sized at the small exploration weight.
         if kind == "EXPLORATION":
@@ -2177,6 +2245,8 @@ class Engine:
             half_spread=half_spread, funding_rate=funding_rate,
             client_id=client_id, regime=regime or "neutral", kind=kind,
             timeframe=sig_tf or None,
+            trail_trigger_r=tuned.trail_trigger_r,
+            trail_distance_r=tuned.trail_distance_r,
         )
         if pos is None:
             self._bump("rejected")
@@ -2256,16 +2326,6 @@ class Engine:
                           regime=self._regime, kind="EXPLORATION"):
                 scout_open += 1
 
-    def _scan_bars(self, pos, bars: list[dict], opened_ts: float):
-        """Walk bars after entry, oldest-first, to find which level was hit first.
-
-        Also tracks the most favourable (`best`) and most adverse (`worst`) price
-        seen while the position was open, for MFE/MAE. When a single bar spans
-        both stop and target we assume the stop (the pessimistic ordering); gaps
-        through a level fill at the bar open.
-        """
-        return scan_bars(pos, bars, opened_ts, self._tuned_settings(getattr(pos, "strategy", "")))[:4]
-
     def _excursions(self, pos, best: float | None, worst: float | None) -> tuple[float, float]:
         """MFE/MAE in currency terms, measured from the actual entry fill."""
         return excursions(pos, best, worst)
@@ -2294,20 +2354,35 @@ class Engine:
     def reconcile(self) -> None:
         """Shared exit path: scan bars for stop/target/trail/time on every
         confirmed position and hand the exit to the adapter. Paper closes
-        synchronously; live submits and confirms later via fill records."""
+        synchronously; live submits and confirms later via fill records.
+
+        In live mode this refuses to submit exits until the account has been
+        reconciled: journal truth alone is not proof that the exchange still
+        holds the position. Protective exchange stops keep running separately.
+        """
         now = datetime.now(timezone.utc)
+        if self.s.live_trading and not self._reconcile_status.get("ok"):
+            self._exit_status.setdefault("errors", {})["reconcile"] = (
+                "account not reconciled; live exits paused")
+            return
         positions = {sym: p for sym, p in self.broker.positions.items() if is_live(p.state)}
         if not positions:
             return
         opened_epochs: dict[str, float] = {}
+        starts: dict[str, int] = {}
+        end = int(now.timestamp()) + 60
         for sym, pos in positions.items():
             try:
                 opened_epochs[sym] = datetime.fromisoformat(pos.opened_at).timestamp()
             except (ValueError, TypeError):
                 opened_epochs[sym] = now.timestamp()
-        start = int(min(opened_epochs.values())) - 60
-        end = int(now.timestamp()) + 60
-        bars_by_sym = self.market.candles_since(list(positions), self.s.exit_resolution, start, end)
+            # Only refetch bars that have not been scanned: the exit scanner
+            # skips everything at/below last_exit_scan_ts, so this turns a
+            # multi-day full-history download into ~one bar per pass.
+            last = float(getattr(pos, "last_exit_scan_ts", 0) or 0)
+            starts[sym] = int(max(opened_epochs[sym] - 60, last if last > 0 else 0))
+        bars_by_sym = self.market.candles_since_map(
+            list(positions), self.s.exit_resolution, starts, end)
 
         for sym in list(positions):
             # A failure scanning or closing one symbol must never abort the
@@ -2317,6 +2392,9 @@ class Engine:
             except Exception as exc:  # noqa: BLE001
                 self._exit_status.setdefault("errors", {})[sym] = str(exc)
                 log.warning("exit management failed for %s: %s", sym, exc)
+        live = [p for sym, p in self.broker.positions.items()
+                if not is_terminal(p.state) and positions.get(sym) is p]
+        self.store.save_positions(live)
 
     def _manage_one_exit(self, sym, pos, bars_by_sym, opened_epochs, now) -> None:
         bars = complete_bars(bars_by_sym.get(sym, []), self.s.exit_resolution, now.timestamp())
@@ -2362,7 +2440,6 @@ class Engine:
                 if ticker and sym in self._quote_at and (now - self._quote_at[sym]).total_seconds() < max(60, self.s.loop_seconds * 2):
                     exit_ref, reason = self._mid(ticker, 0.0), "time"
         pos.mfe, pos.mae = self._excursions(pos, best, worst)
-        self.store.save_position(pos)
         if exit_ref is None:
             return
         # Close at the event time (the bar the exit was detected on), not the
@@ -2421,9 +2498,10 @@ class Engine:
         """
         result: dict = {"attempted": 0, "confirmed": 0, "submitted": 0,
                         "cancelled_entries": 0, "errors": {}}
-        if self.s.live_trading and hasattr(self.broker, "cancel_pending_entries"):
+        cancel = getattr(self.broker, "cancel_pending_entries", None)
+        if self.s.live_trading and cancel is not None:
             try:
-                cancelled = self.broker.cancel_pending_entries()
+                cancelled = cancel()
                 result["cancelled_entries"] = cancelled.get("cancelled", 0)
                 result["errors"].update(cancelled.get("errors", {}))
             except Exception as exc:  # noqa: BLE001
@@ -2434,7 +2512,17 @@ class Engine:
             result["attempted"] += 1
             try:
                 ticker = self._last_tickers.get(sym)
-                ref = self._mid(ticker, pos.entry_price)
+                ref = self._mid(ticker, 0.0)
+                if ref <= 0:
+                    if not self.s.live_trading:
+                        # Never invent a flat fill at entry during a quote
+                        # outage: that would report a zero-PnL liquidation.
+                        result["errors"][sym] = "no usable mark; paper flatten skipped"
+                        log.error("flatten %s skipped: no usable mark", sym)
+                        continue
+                    # Live execution prices come from the exchange; entry price
+                    # is only the bookkeeping reference for the order record.
+                    ref = pos.entry_price
                 try:
                     funding = self._exit_funding_cost(
                         pos, datetime.now(timezone.utc).timestamp())
@@ -2466,7 +2554,7 @@ class Engine:
         go-live gate reads the paper book while live rows accrue under exchange)."""
         aggregate_stats = self.store.strategy_stats(execution_model=execution_model)
         regime_stats = self.store.regime_stats(execution_model=execution_model)
-        allocations = self._allocations(regime_stats, aggregate_stats)
+        allocations = self._allocations(regime_stats)
         open_by_strategy: dict[str, int] = {}
         for p in self.broker.positions.values():
             open_by_strategy[p.strategy] = open_by_strategy.get(p.strategy, 0) + 1
@@ -2503,6 +2591,8 @@ class Engine:
                 "learning_days": alloc.get("active_days", 0),
                 "learning_regime": self._regime, "evidence_model": execution_model or self.execution_model,
                 "consecutive_days": st.get("consecutive_days", 0),
+                "last_at": st.get("last_at"),
+                "stale_days": alloc.get("stale_days"),
                 "trail_trigger_r": self._tuning.get(name, {}).get("trail_trigger_r", self.s.trail_trigger_r),
                 "trail_distance_r": self._tuning.get(name, {}).get("trail_distance_r", self.s.trail_distance_r),
                 "trades": st.get("trades", 0),
@@ -2529,6 +2619,9 @@ class Engine:
                 "weight": alloc["weight"],
                 "edge_state": self._edge_states.get(name, {}).get("state", "UNPROVEN"),
                 "edge_cap": alloc.get("edge_cap", 1.0),
+                "edge_samples": self._edge_states.get(name, {}).get("samples", 0),
+                "edge_active_days": self._edge_states.get(name, {}).get("active_days", 0),
+                "edge_adequate": bool(self._edge_states.get(name, {}).get("data_adequate")),
                 "edge_bench_at": (bench_at.isoformat() if (bench_at := self._edge_bench_at.get(name)) else None),
                 "edge_rebench_minutes": self.s.edge_rebench_minutes,
                 "benched": benched,
@@ -2626,7 +2719,8 @@ class Engine:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"candles unavailable: {exc}"}
 
-        acc = {h: {"buy": [], "sell": []} for h in horizons_min}
+        acc: dict[int, dict[str, list[float]]] = {
+            h: {"buy": [], "sell": []} for h in horizons_min}
         for sym, group in by_sym.items():
             bars = sorted(bars_by_sym.get(sym) or [], key=lambda b: float(b.get("time", 0)))
             if not bars:
@@ -2702,7 +2796,7 @@ class Engine:
             "fill_prob": round(fill, 4),
             "buy_fill_prob": buy_fill,
             "sell_fill_prob": sell_fill,
-            "adverse_selection_bps": round(adverse, 2),
+            "adverse_selection_bps": round(float(adverse or 0.0), 2),
             "adverse_selection_source": "markout" if mo.get("ok") else "configured",
             "snapshots": ev.get("snapshots", 0),
             "configured_fill_prob": self.s.maker_fill_prob,
@@ -2766,9 +2860,22 @@ class Engine:
         wfo = self.walk_forward_latest() or {}
         beats_null = any(bool((st or {}).get("beats_null"))
                          for st in (wfo.get("strategies") or {}).values())
-        best_dsr = max(((st or {}).get("multiple_testing") or {}).get("deflated_sharpe", 0.0)
-                       for st in (wfo.get("strategies") or {}).values()) if wfo.get("strategies") else 0.0
-        realized = self.store.realized_pnl(evidence_model)
+        wfo_mt = wfo.get("multiple_testing") or {}
+        sr_std = float(wfo_mt.get("trial_sharpe_std") or 0.0)
+        n_trials = max(int(wfo_mt.get("n_trials") or 0), int(self.s.go_live_trial_count))
+        dsrs: list[float] = []
+        for st in (wfo.get("strategies") or {}).values():
+            mt = (st or {}).get("multiple_testing") or {}
+            if mt.get("sharpe") is not None:
+                dsrs.append(lab_stats.deflated_sharpe_from_moments(mt, n_trials, sr_std)
+                            ["deflated_sharpe"])
+            else:
+                dsrs.append(float(mt.get("deflated_sharpe") or 0.0))
+        best_dsr = max(dsrs) if dsrs else 0.0
+        # Both sides of the PnL criterion must use the same epoch scope as the
+        # sample/regime criteria. Lifetime PnL made the gate impossible to pass
+        # on old history while the sample it compared against was post-reset.
+        realized = self.store.realized_pnl(evidence_model, since_epoch=True)
         criteria = {
             "active_strategy": bool(active),
             "sample_days": (sample.get("days") or 0) >= self.s.promotion_days,
@@ -2787,7 +2894,9 @@ class Engine:
             "regimes_covered": regimes_covered,
             "realized_pnl": round(realized, 2),
             "best_deflated_sharpe": round(best_dsr, 4),
-            "min_deflated_sharpe": self.s.go_live_min_dsr,
+            "min_deflated_sharpe": round(float(self.s.go_live_min_dsr or 0.0), 4),
+            "dsr_trials": n_trials,
+            "pnl_scope": "since learning reset",
             "required_days": self.s.promotion_days,
             "enforced": bool(self.s.require_go_live_gate),
             "canary_risk_scale": self.s.live_risk_scale,
@@ -3026,8 +3135,8 @@ class Engine:
     def snapshot(self) -> dict:
         strategies = self.strategy_view()
 
-        positions = []
-        pending = []
+        positions: list[dict] = []
+        pending: list[dict] = []
         unrealized_total = 0.0
         for sym, p in self.broker.positions.items():
             ticker = self._last_tickers.get(sym)

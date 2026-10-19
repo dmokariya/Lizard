@@ -8,7 +8,7 @@ import os
 import sys
 import time
 
-from .config import Settings, load_settings
+from .config import load_settings
 from .engine import Engine
 from .web import Dashboard
 
@@ -83,7 +83,9 @@ def main(argv: list[str] | None = None) -> int:
     # --check is a read-only connectivity probe: construct the engine without
     # recovering/mutating the journal so it is safe to run beside a live daemon.
     if args.check:
-        engine = Engine(settings, recover=False)
+        # Read-only store: the probe must not migrate/backfill/compact beside a
+        # running daemon, and must not create a database that does not exist.
+        engine = Engine(settings, recover=False, read_only_store=True)
         result = engine.connection_test()
         print(result)
         engine.close()
@@ -111,7 +113,9 @@ def main(argv: list[str] | None = None) -> int:
         lock_handle.close()
         return 1
 
-    engine = Engine(settings)
+    # Reset commands must work even when the journal contains a duplicate or
+    # otherwise unrecoverable row: they operate on the store, not the broker.
+    engine = Engine(settings, recover=not (args.reset or args.reset_learning))
 
     if args.reset:
         if engine._has_unmanaged_exposure():

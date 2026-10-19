@@ -5,17 +5,19 @@ import math
 import random
 from collections import Counter
 from datetime import datetime, timezone
+from typing import Any
 
 import numpy as np
 
 from . import indicators as ind
 from . import stats as lab_stats
 from .config import Settings
-from .exits import excursions, scan_bars, scan_exit
-from .execution import RES_SECONDS, MODEL_VERSION
+from .execution import MODEL_VERSION, RES_SECONDS
+from .exits import excursions, scan_exit
 from .market import settlement_rate_sum
 from .paper import PaperBroker
-from .regime import detect as _detect_regime, detect_series, vote_labels
+from .regime import detect as _detect_regime
+from .regime import detect_series, vote_labels
 from .strategies import STRATEGIES
 
 # Re-exported so sweep harness can monkeypatch without importing regime directly
@@ -60,6 +62,14 @@ _BACKTEST_STRATEGIES = (
     "RSISwing", "SqueezePlay", "VolumeVortex", "TrendTrail",
     "LiquiditySweep", "VolumeProfile", "AnchoredVWAP",
 )
+
+
+def _regime_allows(cls, regime: str) -> bool:
+    fn = getattr(cls, "regime_allows", None)
+    if fn is not None:
+        return bool(fn(regime))
+    regimes = getattr(cls, "regimes", ())
+    return not regimes or regime == "neutral" or regime in regimes
 
 
 def _round_trip(settings: Settings, spread_bps: float | None = None) -> float:
@@ -135,7 +145,8 @@ def _walk_strategy(name: str, cls, sym: str, bars_by_tf: dict, settings: Setting
                    regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker,
                    spread_bps_by_sym: dict[str, float] | None = None,
                    signal_fn=None, timeframes: tuple[str, ...] | None = None,
-                   per_timeframe: dict | None = None) -> None:
+                   per_timeframe: dict | None = None,
+                   tuning: dict | None = None) -> None:
     """Replay one strategy for one symbol, mirroring the live `_evaluate` loop.
 
     The clock is the shortest timeframe; at each closed bar the timeframes are
@@ -154,13 +165,18 @@ def _walk_strategy(name: str, cls, sym: str, bars_by_tf: dict, settings: Setting
     tf_bars = {tf: (bars_by_tf.get(tf) or []) for tf in timeframes}
     tf_times = {tf: [float(b.get("time", 0)) for b in tf_bars[tf]] for tf in timeframes}
     tf_secs = {tf: RES_SECONDS[tf] for tf in timeframes}
+    tf_settings = {}
+    for tf in timeframes:
+        overrides = (tuning or {}).get((name, tf)) or (tuning or {}).get(name) or {}
+        tf_settings[tf] = (dataclasses.replace(settings, **overrides)
+                           if overrides else settings)
     free_after = float("-inf")
     for i in range(len(clock)):
         t = float(clock[i].get("time", 0)) + tf_secs[clock_tf]
         if t <= free_after:
             continue
         reg = regime_at(t)
-        if cls.regimes and reg != "neutral" and reg not in cls.regimes:
+        if not _regime_allows(cls, reg):
             continue
         fired = None
         for tf in timeframes:
@@ -173,11 +189,12 @@ def _walk_strategy(name: str, cls, sym: str, bars_by_tf: dict, settings: Setting
             window = tf_bars[tf][max(0, j + 1 - bl):j + 1]
             if not window:
                 continue
+            tf_cfg = tf_settings[tf]
             try:
                 if signal_fn is not None:
-                    sigs = signal_fn(name, sym, window, settings)
+                    sigs = signal_fn(name, sym, window, tf_cfg)
                 else:
-                    sigs = cls().generate(sym, window, settings, context=None)
+                    sigs = cls().generate(sym, window, tf_cfg, context=None)
             except Exception:  # noqa: BLE001
                 continue
             if not sigs:
@@ -188,13 +205,13 @@ def _walk_strategy(name: str, cls, sym: str, bars_by_tf: dict, settings: Setting
             if entry <= 0 or stop <= 0 or entry == stop:
                 continue
             dist = abs(entry - stop)
-            if settings.min_risk_cost_mult > 0 and dist / entry < settings.min_risk_cost_mult * _round_trip(settings, sym_bps):
+            if tf_cfg.min_risk_cost_mult > 0 and dist / entry < tf_cfg.min_risk_cost_mult * _round_trip(tf_cfg, sym_bps):
                 continue
-            fired = (tf, sig)
+            fired = (tf, sig, tf_cfg)
             break
         if fired is None:
             continue
-        tf, sig = fired
+        tf, sig, tf_cfg = fired
         entry = float(sig.entry_price)
         stop = float(sig.stop_price)
         qty = int(settings.backtest_notional / (cv * entry))
@@ -202,7 +219,9 @@ def _walk_strategy(name: str, cls, sym: str, bars_by_tf: dict, settings: Setting
             continue
         half_spread = _half_spread(entry, settings, sym_bps)
         pos = broker.open(sym, name, sig.side, qty, entry, stop, sig.target_price, cv, sig.reason,
-                          half_spread=half_spread, funding_rate=0.0, timeframe=tf)
+                          half_spread=half_spread, funding_rate=0.0, timeframe=tf,
+                          trail_trigger_r=tf_cfg.trail_trigger_r,
+                          trail_distance_r=tf_cfg.trail_distance_r)
         pos.opened_at = datetime.fromtimestamp(t, timezone.utc).isoformat()
         exit_ref, reason, best, worst, exit_t = _scan_exit(pos, clock, t, settings, settings.max_holding_hours)
         free_after = exit_t if exit_t is not None else float("inf")
@@ -237,9 +256,11 @@ def _atr_series(bars: list[dict], period: int) -> list[float]:
 def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Settings, specs: dict,
                         regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker,
                         spread_bps_by_sym: dict[str, float] | None = None,
-                        resolution: str | None = None) -> None:
+                        resolution: str | None = None,
+                        tuning: dict | None = None) -> None:
     name = "CrossSection"
     cls = STRATEGIES[name]
+    settings = dataclasses.replace(settings, **((tuning or {}).get(name) or {}))
     lb = settings.cross_sectional_lookback
     ref_sym = symbols[0] if symbols else None
     ref_bars = bars_by_sym.get(ref_sym) if ref_sym else []
@@ -263,7 +284,7 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
         # read before the fill could have happened.
         entry_ts = t + tf_secs
         reg = regime_at(entry_ts)
-        if reg == "neutral" or reg not in cls.regimes:
+        if not _regime_allows(cls, reg):
             continue
         scored: list[tuple[float, str, float, float, float]] = []
         for sym in symbols:
@@ -301,7 +322,9 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
             half_spread = _half_spread(entry, settings, (spread_bps_by_sym or {}).get(sym))
             bars_sym = bars_by_sym.get(sym) or []
             pos = broker.open(sym, name, side, qty, entry, stop, target, cv, "relative momentum",
-                              half_spread=half_spread, funding_rate=0.0)
+                              half_spread=half_spread, funding_rate=0.0,
+                              trail_trigger_r=settings.trail_trigger_r,
+                              trail_distance_r=settings.trail_distance_r)
             pos.opened_at = datetime.fromtimestamp(entry_ts, timezone.utc).isoformat()
             exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars_sym, entry_ts, settings, settings.max_holding_hours)
             free_after[sym] = exit_t if exit_t is not None else float("inf")
@@ -323,11 +346,13 @@ def _walk_cross_section(symbols: list[str], bars_by_sym: dict, settings: Setting
 def _walk_funding_carry(symbols: list[str], bars_by_sym: dict, funding_by_sym: dict, settings: Settings,
                         specs: dict, regime_at, per_strategy: dict, per_regime: dict, broker: PaperBroker,
                         spread_bps_by_sym: dict[str, float] | None = None,
-                        null: bool = False, rng=None, resolution: str | None = None) -> None:
+                        null: bool = False, rng=None, resolution: str | None = None,
+                        tuning: dict | None = None) -> None:
     """Market-neutral funding carry: rank the universe by funding as of each bar,
     short the highest and long the lowest, hold to the max horizon."""
     name = "FundingCarry"
     cls = STRATEGIES[name]
+    settings = dataclasses.replace(settings, **((tuning or {}).get(name) or {}))
     ref_sym = symbols[0] if symbols else None
     ref_bars = bars_by_sym.get(ref_sym) if ref_sym else []
     if not ref_bars or not funding_by_sym:
@@ -395,7 +420,9 @@ def _walk_funding_carry(symbols: list[str], bars_by_sym: dict, funding_by_sym: d
             half_spread = _half_spread(entry, settings, (spread_bps_by_sym or {}).get(sym))
             bars_sym = bars_by_sym.get(sym) or []
             pos = broker.open(sym, name, side, qty, entry, stop, target, cv, "funding carry",
-                              half_spread=half_spread, funding_rate=0.0)
+                              half_spread=half_spread, funding_rate=0.0,
+                              trail_trigger_r=settings.trail_trigger_r,
+                              trail_distance_r=settings.trail_distance_r)
             pos.opened_at = datetime.fromtimestamp(entry_ts, timezone.utc).isoformat()
             exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars_sym, entry_ts, settings, settings.max_holding_hours)
             free_after[sym] = exit_t if exit_t is not None else float("inf")
@@ -419,10 +446,12 @@ def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: lis
                   funding_rates: list[float], settings: Settings, specs: dict, regime_at,
                   per_strategy: dict, per_regime: dict, broker: PaperBroker,
                   spread_bps_by_sym: dict[str, float] | None = None,
-                  signal_fn=None, resolution: str | None = None) -> None:
+                  signal_fn=None, resolution: str | None = None,
+                  tuning: dict | None = None) -> None:
     """Backtest FundingFarmer against historical funding rates (carry)."""
     if not bars or not funding_rates:
         return
+    settings = dataclasses.replace(settings, **((tuning or {}).get(name) or {}))
     res = resolution or settings.backtest_resolution
     cv = (specs.get(sym) or {}).get("contract_value", 1.0) or 1.0
     sym_bps = (spread_bps_by_sym or {}).get(sym)
@@ -433,7 +462,7 @@ def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: lis
         if t <= free_after:
             continue
         reg = regime_at(t)
-        if cls.regimes and reg != "neutral" and reg not in cls.regimes:
+        if not _regime_allows(cls, reg):
             continue
         j = bisect.bisect_right(funding_times, t)
         if j == 0:
@@ -462,7 +491,9 @@ def _walk_funding(name: str, cls, sym: str, bars: list[dict], funding_times: lis
             continue
         half_spread = _half_spread(entry, settings, sym_bps)
         pos = broker.open(sym, name, sig.side, qty, entry, stop, sig.target_price, cv, sig.reason,
-                          half_spread=half_spread, funding_rate=funding_rates[j - 1], timeframe=res)
+                          half_spread=half_spread, funding_rate=funding_rates[j - 1], timeframe=res,
+                          trail_trigger_r=settings.trail_trigger_r,
+                          trail_distance_r=settings.trail_distance_r)
         pos.opened_at = datetime.fromtimestamp(t, timezone.utc).isoformat()
         exit_ref, reason, best, worst, exit_t = _scan_exit(pos, bars, t, settings, settings.funding_holding_hours)
         free_after = exit_t if exit_t is not None else float("inf")
@@ -490,7 +521,8 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
             null: bool = False, seed: int | None = None,
             broker_out: dict | None = None, broker_factory=None,
             bars_by_tf: dict | None = None,
-            timeframes: tuple[str, ...] | None = None):
+            timeframes: tuple[str, ...] | None = None,
+            tuning: dict | None = None):
     """One full candle+funding replay returning raw per-strategy/per-regime rows.
 
     Shared by `run_backtest` and `run_walk_forward`. With `null=True` every
@@ -541,18 +573,21 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
     # books so the UI can show both; strategies ignore it, only fills/costs differ.
     broker_settings = dataclasses.replace(settings, fill_mode=fill_mode) if fill_mode else settings
     broker = (broker_factory or PaperBroker)(broker_settings, starting_equity=1_000_000_000.0)
-    broker.funding_by_sym = funding_by_sym or {}
+    setattr(broker, "funding_by_sym", funding_by_sym or {})
     if broker_out is not None:
         broker_out["broker"] = broker
 
     signal_fn = None
-    cross_fn = _walk_cross_section
+    cross_fn: Any = _walk_cross_section
     rng = None
     if null:
         from . import sweep
 
         rng = random.Random(seed if seed is not None else 12345)
-        signal_fn = lambda name, sym, bars, settings: sweep._null_signal(name, sym, bars, settings, rng=rng)
+
+        def signal_fn(name, sym, bars, settings):
+            return sweep._null_signal(name, sym, bars, settings, rng=rng)
+
         cross_fn = sweep._null_walk_cross_section
 
     for name in _BACKTEST_STRATEGIES:
@@ -560,11 +595,18 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
         for sym in symbols:
             _walk_strategy(name, cls, sym, _sym_bars(sym), settings, specs,
                            regime_at, per_strategy, per_regime, broker, spread_bps_by_sym,
-                           signal_fn=signal_fn, timeframes=timeframes, per_timeframe=per_timeframe)
+                           signal_fn=signal_fn, timeframes=timeframes,
+                           per_timeframe=per_timeframe, tuning=tuning)
     ctx_tf = settings.context_timeframe if settings.context_timeframe in timeframes else timeframes[-1]
     cross_bars = {sym: (bars_by_tf.get(ctx_tf) or {}).get(sym) or [] for sym in symbols}
-    cross_fn(symbols, cross_bars, settings, specs, regime_at, per_strategy,
-             per_regime, broker, spread_bps_by_sym, resolution=ctx_tf)
+    if null:
+        cross_fn(symbols, cross_bars, settings, specs, regime_at, per_strategy,
+                 per_regime, broker, spread_bps_by_sym, resolution=ctx_tf,
+                 rng=rng, tuning=tuning)
+    else:
+        cross_fn(symbols, cross_bars, settings, specs, regime_at, per_strategy,
+                 per_regime, broker, spread_bps_by_sym, resolution=ctx_tf,
+                 tuning=tuning)
     if funding_by_sym:
         cls = STRATEGIES["FundingFarmer"]
         clock_tf = timeframes[0]
@@ -573,10 +615,11 @@ def _replay(settings: Settings, symbols: list[str], bars_by_sym: dict, specs: di
             _walk_funding("FundingFarmer", cls, sym, (bars_by_tf.get(clock_tf) or {}).get(sym) or [],
                           [x[0] for x in series], [x[1] for x in series],
                           settings, specs, regime_at, per_strategy, per_regime, broker,
-                          spread_bps_by_sym, signal_fn=signal_fn, resolution=clock_tf)
+                          spread_bps_by_sym, signal_fn=signal_fn, resolution=clock_tf,
+                          tuning=tuning)
         _walk_funding_carry(symbols, cross_bars, funding_by_sym, settings, specs, regime_at,
                             per_strategy, per_regime, broker, spread_bps_by_sym,
-                            null=null, rng=rng, resolution=ctx_tf)
+                            null=null, rng=rng, resolution=ctx_tf, tuning=tuning)
     return per_strategy, per_regime, per_timeframe, ref_times, regimes
 
 
@@ -589,7 +632,8 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
                   broker_out: dict | None = None, broker_factory=None,
                   null: bool = False, seed: int | None = None,
                   timeframes: tuple[str, ...] | None = None,
-                  bars_by_tf: dict | None = None) -> dict:
+                  bars_by_tf: dict | None = None,
+                  tuning: dict | None = None) -> dict:
     """Walk-forward replay of the candle + funding strategies over historical bars.
 
     Reuses the same signal, exit (`scan_bars`) and cost (`PaperBroker`) logic as
@@ -603,7 +647,7 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
     per_strategy, per_regime, per_timeframe, _ref_times, _regimes_out = _replay(
         settings, symbols, bars_by_sym, specs, regime_ref, funding_by_sym, _regimes,
         fill_mode, spread_bps_by_sym, broker_out=broker_out, broker_factory=broker_factory,
-        null=null, seed=seed, bars_by_tf=bars_by_tf, timeframes=tf_order)
+        null=null, seed=seed, bars_by_tf=bars_by_tf, timeframes=tf_order, tuning=tuning)
 
     all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer", "FundingCarry")
     strategy_out = {n: _stats(per_strategy.get(n, [])) for n in all_names}
@@ -635,7 +679,8 @@ def run_backtest(settings: Settings, symbols: list[str], bars_by_sym: dict,
         "model_version": MODEL_VERSION,
         "scope": "independent fixed-notional strategy replay; not a shared portfolio",
         "at": datetime.now(timezone.utc).isoformat(),
-        "resolution": settings.backtest_resolution,
+        "resolution": tf_order[0],
+        "backtest_resolution": settings.backtest_resolution,
         "timeframes": list(tf_order),
         "days": settings.backtest_days,
         "symbols": len(symbols),
@@ -652,7 +697,8 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
                      spread_bps_by_sym: dict[str, float] | None = None,
                      null_seeds: int = 1, _regimes: list[str] | None = None,
                      timeframes: tuple[str, ...] | None = None,
-                     bars_by_tf: dict | None = None) -> dict:
+                     bars_by_tf: dict | None = None,
+                     tuning: dict | None = None) -> dict:
     """Real-data multi-fold walk-forward over the fetched history.
 
     The window is split into `folds` contiguous time segments. Every trade is
@@ -667,13 +713,14 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
     tf_order = tuple(timeframes) if timeframes else (settings.backtest_resolution,)
     per_strategy, _per_regime, per_timeframe, _times, _regimes_out = _replay(
         settings, symbols, bars_by_sym, specs, regime_ref, funding_by_sym, _regimes,
-        fill_mode, spread_bps_by_sym, bars_by_tf=bars_by_tf, timeframes=tf_order)
+        fill_mode, spread_bps_by_sym, bars_by_tf=bars_by_tf, timeframes=tf_order,
+        tuning=tuning)
     null_runs: list[dict] = []
     for i in range(max(0, int(null_seeds))):
         null_per, _pr, _pt, _t, _r = _replay(
             settings, symbols, bars_by_sym, specs, regime_ref, funding_by_sym, _regimes,
             fill_mode, spread_bps_by_sym, null=True, seed=1000 + i,
-            bars_by_tf=bars_by_tf, timeframes=tf_order)
+            bars_by_tf=bars_by_tf, timeframes=tf_order, tuning=tuning)
         null_runs.append(null_per)
 
     all_names = (*_BACKTEST_STRATEGIES, "CrossSection", "FundingFarmer", "FundingCarry")
@@ -759,6 +806,7 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
     mt_block = {
         "n_trials": n_trials,
         "trial_sharpe_std": round(math.sqrt(sr_variance), 4),
+        "trial_sharpe_variance": round(sr_variance, 6),
         "best_strategy": best,
         "best_deflated_sharpe": out[best]["multiple_testing"]["deflated_sharpe"],
     }
@@ -768,7 +816,8 @@ def run_walk_forward(settings: Settings, symbols: list[str], bars_by_sym: dict, 
         "scope": "independent fixed-notional strategy replay; not a shared portfolio",
         "at": datetime.now(timezone.utc).isoformat(),
         "folds": folds,
-        "resolution": settings.backtest_resolution,
+        "resolution": tf_order[0],
+        "backtest_resolution": settings.backtest_resolution,
         "timeframes": list(tf_order),
         "days": settings.backtest_days,
         "symbols": len(symbols),

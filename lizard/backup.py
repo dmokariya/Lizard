@@ -196,7 +196,9 @@ def create_backup(db_path: str, dest_dir: str | None = None, *,
                 try:
                     z.write(launch, "launchd/com.lizard.agent.plist")
                 except OSError:
-                    manifest["included_files"].remove("launchd/com.lizard.agent.plist")
+                    included_files = manifest.get("included_files")
+                    if isinstance(included_files, list):
+                        included_files.remove("launchd/com.lizard.agent.plist")
             z.writestr("manifest.json", json.dumps(manifest, indent=2))
 
         # Validate the finished archive before publishing it.
@@ -245,32 +247,34 @@ def apply_retention(dest_dir: str, daily: int = 7, weekly: int = 4,
             entries.append((name, dt))
     entries.sort(key=lambda e: e[1], reverse=True)
     keep = {name for name, _ in entries[:max(1, daily)]}
-    seen_weeks = set()
+    seen_weeks: set[tuple[int, int]] = set()
     added = 0
-    for name, dt in entries:
-        if name in keep:
-            continue
-        week = dt.isocalendar()[:2]
-        if week in seen_weeks:
-            continue
-        seen_weeks.add(week)
-        keep.add(name)
-        added += 1
-        if added >= weekly:
-            break
-    seen_months = set()
+    if weekly > 0:
+        for name, dt in entries:
+            if name in keep:
+                continue
+            week = dt.isocalendar()[:2]
+            if week in seen_weeks:
+                continue
+            seen_weeks.add(week)
+            keep.add(name)
+            added += 1
+            if added >= weekly:
+                break
+    seen_months: set[tuple[int, int]] = set()
     added = 0
-    for name, dt in entries:
-        if name in keep:
-            continue
-        month = (dt.year, dt.month)
-        if month in seen_months:
-            continue
-        seen_months.add(month)
-        keep.add(name)
-        added += 1
-        if added >= monthly:
-            break
+    if monthly > 0:
+        for name, dt in entries:
+            if name in keep:
+                continue
+            month = (dt.year, dt.month)
+            if month in seen_months:
+                continue
+            seen_months.add(month)
+            keep.add(name)
+            added += 1
+            if added >= monthly:
+                break
     deleted = []
     for name, _ in entries:
         if name not in keep:

@@ -2,7 +2,7 @@ import dataclasses
 import os
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from lizard.config import load_settings
 from lizard.engine import Engine

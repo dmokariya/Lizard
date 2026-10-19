@@ -89,15 +89,13 @@ class Market:
             return self._universe
 
         tickers = self._raw_tickers(force=True)
-        # Cursor-paginate so a server-side page cap cannot truncate the universe.
-        products = self.client.products_all(page_size=100)
-        if not isinstance(products, list):
-            raise ValueError("invalid products registry")
-        self._products = {p["symbol"]: p for p in products if p.get("symbol")}
-        tickers = [{**t, **{k: v for k, v in self._products.get(t.get("symbol"), {}).items()
+        self.ensure_products(force=True)
+        tickers = [{**t, **{k: v for k, v in self._products.get(str(t.get("symbol") or ""), {}).items()
                            if k in ("contract_type", "contract_value", "tick_size", "id")},
-                    "product_id": self._products.get(t.get("symbol"), {}).get("id", t.get("product_id")),
-                    "product_trading_status": self._products.get(t.get("symbol"), {}).get("trading_status", t.get("product_trading_status"))}
+                    "product_id": self._products.get(str(t.get("symbol") or ""), {}).get(
+                        "id", t.get("product_id")),
+                    "product_trading_status": self._products.get(str(t.get("symbol") or ""), {}).get(
+                        "trading_status", t.get("product_trading_status"))}
                    for t in tickers]
         perps = [t for t in tickers if t.get("contract_type") in self.settings.contract_types]
         operational = [t for t in perps if t.get("product_trading_status") == "operational"]
@@ -131,13 +129,27 @@ class Market:
                  self.settings.min_turnover_usd / 1000.0)
         return self._universe
 
+    def ensure_products(self, force: bool = False) -> list[dict]:
+        """Load and cache the full product registry (cursor-paginated).
+
+        Available before universe discovery so a first-pass live reconciliation
+        has contract multipliers instead of failing on an empty registry.
+        """
+        if self._products and not force:
+            return list(self._products.values())
+        products = self.client.products_all(page_size=100)
+        if not isinstance(products, list):
+            raise ValueError("invalid products registry")
+        self._products = {p["symbol"]: p for p in products if p.get("symbol")}
+        return products
+
     def symbols(self) -> list[str]:
         return [u["symbol"] for u in self._universe]
 
     def product_specs(self) -> dict[str, dict]:
         return {sym: {**p, "product_id": p.get("id"), "contract_value": _f(p.get("contract_value"))}
                 for sym, p in self._products.items() if _f(p.get("contract_value")) > 0}
-        
+
 
     def tickers_map(self, symbols: list[str] | None = None) -> dict[str, dict]:
         tickers = self._raw_tickers()
@@ -220,7 +232,9 @@ class Market:
     def funding_history_deep(self, symbols: list[str], days: int = 30) -> dict[str, list[tuple[float, float]]]:
         """Funding-rate history per symbol over `days`, as (time, rate) oldest-first.
 
-        Used to backtest FundingFarmer against historical carry.
+        Used to backtest FundingFarmer against historical carry. Chunked like
+        price candles: a 90-180 day 1h request exceeds the provider's response
+        cap and used to truncate the series silently.
         """
         end = int(time.time())
         start = end - days * 24 * 3600
@@ -228,7 +242,7 @@ class Market:
 
         def fetch(sym: str) -> tuple[str, list[tuple[float, float]]]:
             try:
-                bars = self.client.candles(f"FUNDING:{sym}", resolution="1h", start_sec=start, end_sec=end) or []
+                bars = self._candles_chunked(f"FUNDING:{sym}", "1h", start, end)
                 bars.sort(key=lambda b: b.get("time", 0))
                 return sym, [(float(b["time"]), _f(b.get("close"))) for b in bars if b.get("close") is not None]
             except Exception as exc:  # noqa: BLE001
@@ -295,6 +309,20 @@ class Market:
         end = int(time.time())
         return self.candles_since(symbols, resolution, end - days * 86400, end, limit=limit)
 
+    def _candles_chunked(self, sym: str, resolution: str, start_sec: int, end_sec: int) -> list[dict]:
+        """All candles in [start, end], chunked under the provider's bar cap."""
+        seconds = self._RES_SECONDS[resolution]
+        cursor = int(start_sec)
+        by_time: dict[float, dict] = {}
+        while cursor < end_sec:
+            chunk_end = min(end_sec, cursor + 1900 * seconds)
+            chunk = self.client.candles(sym, resolution=resolution,
+                                        start_sec=cursor, end_sec=chunk_end) or []
+            for bar in chunk:
+                by_time[float(bar["time"])] = bar
+            cursor = chunk_end
+        return [by_time[t] for t in sorted(by_time)]
+
     def candles_since(
         self,
         symbols: list[str],
@@ -305,20 +333,13 @@ class Market:
     ) -> dict[str, list[dict]]:
         """Candles in [start_sec, end_sec], oldest-first, for exit reconstruction."""
         out: dict[str, list[dict]] = {}
+        end = end_sec or int(time.time())
 
         def fetch(sym: str) -> tuple[str, list[dict]]:
             try:
-                end = end_sec or int(time.time())
-                seconds = self._RES_SECONDS[resolution]
-                cursor = start_sec
-                by_time = {}
-                while cursor < end:
-                    chunk_end = min(end, cursor + 1900 * seconds)
-                    chunk = self.client.candles(sym, resolution=resolution, start_sec=cursor, end_sec=chunk_end) or []
-                    for bar in chunk:
-                        by_time[float(bar["time"])] = bar
-                    cursor = chunk_end
-                bars = [by_time[t] for t in sorted(by_time)]
+                if start_sec >= end:
+                    return sym, []
+                bars = self._candles_chunked(sym, resolution, start_sec, end)
                 return sym, bars[-limit:] if limit else bars
             except Exception as exc:  # noqa: BLE001
                 log.warning("candles %s %s failed: %s", sym, resolution, exc)
@@ -330,4 +351,27 @@ class Market:
             for fut in as_completed(futures):
                 sym, bars = fut.result()
                 out[sym] = bars
+        return out
+
+    def candles_since_map(
+        self,
+        symbols: list[str],
+        resolution: str,
+        starts: dict[str, int],
+        end_sec: int | None = None,
+        limit: int = 0,
+    ) -> dict[str, list[dict]]:
+        """Per-symbol start times, so exit management only refetches new bars.
+
+        Delegates to `candles_since` per symbol so the public method remains
+        the single fetch seam (and is monkeypatchable in tests).
+        """
+        out: dict[str, list[dict]] = {}
+        end = end_sec or int(time.time())
+        for sym in symbols:
+            start = int(starts.get(sym, end))
+            if start >= end:
+                out[sym] = []
+                continue
+            out[sym] = self.candles_since([sym], resolution, start, end).get(sym, [])
         return out

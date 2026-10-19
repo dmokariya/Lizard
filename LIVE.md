@@ -24,21 +24,28 @@ Action: dump one real `wallet_balances` and `positions_margined` response, compa
 with `total_balance()` / `parse_positions()` in `lizard/reconcile.py`, and fix any
 field that differs.
 
-## 2. Auto live order placement is not wired yet
+## 2. Live order placement IS wired (when armed)
 
-Live mode currently only **mirrors** the provider (balance + positions) and pauses
-paper trading. It does not yet turn strategy signals into real orders. To trade live:
+With `DELTA_LIVE_TRADING=1` (or `--live`), strategy entries and exits are submitted to
+Delta through `DeltaDesk.write()` → `place_order` (`live.py`). A market order is
+acknowledged and only becomes `OPEN` from exchange order/fill records; exits are
+reduce-only and confirmed the same way. **There is no paper fallback in live mode.**
 
-- Route strategy entries/exits through `DeltaDesk.write()` → `place_order` /
-  `bracket_order` / `close_all` instead of the `PaperBroker`.
-- Reconcile fills/positions back into the store so learning stays accurate.
+- Exits are only submitted after a successful account reconciliation proves the
+  exchange still holds the position. If the account read fails, protective exchange
+  stops keep running but journal-based exits are paused.
+- A refused/cancelled exit returns the position to `OPEN` and retries under a fresh
+  client id; a closed order with an unknown filled size is parked `UNKNOWN` rather
+  than archived with possible residual exposure.
+- The go-live gate (active strategy, epoch sample days, 2 regimes, WFO beats null,
+  deflated Sharpe over the configured trial count, positive since-reset paper PnL)
+  blocks new live entries. It does not block exits.
 
-## 3. Wallet deposit/withdraw are local-only
+## 3. Wallet deposit/withdraw in live mode
 
-`/api/wallet/deposit` and `/api/wallet/withdraw` mutate the local `wallet` table and
-the in-memory broker. In live mode the broker balance is overwritten by reconciliation
-each cycle, so these buttons are meaningless — real deposits/withdrawals happen on the
-exchange. Decide whether to hide/disable them when live.
+`/api/wallet/deposit` and `/api/wallet/withdraw` return an error in live mode: the
+balance is the provider's and real cash movements happen on the exchange. In paper
+mode, withdrawals must leave margin for open positions.
 
 ## 4. Drawdown guard now tracks peak equity
 
@@ -61,4 +68,10 @@ lower `max_total_leverage` further if that is still too tight.
 
 - Arm live: `DELTA_LIVE_TRADING=1` (or `uv run lizard --live`).
 - The dashboard shows a **Live Reconciliation** panel (balance, drift, positions,
-  error) — check it first if anything looks off.
+  conflicts, error) — check it first if anything looks off.
+- A full `--reset` is refused while any live/uncertain journal row exists, including
+  rows isolated under another venue/model. Use `--reset-learning` to start fresh
+  evidence without abandoning ownership.
+- `--check` uses a read-only database connection and does not migrate, backfill or
+  compact the journal; the offline `lizard.lab` CLI refuses to run while the daemon
+  holds the instance lock.

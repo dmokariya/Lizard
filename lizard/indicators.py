@@ -143,9 +143,9 @@ def supertrend(
         return np.zeros(n), np.full(n, np.nan)
     atr_ = atr(high, low, close, period).tolist()
     h = high.tolist()
-    l = low.tolist()
+    lows = low.tolist()
     c = close.tolist()
-    hl2 = [(h[i] + l[i]) / 2.0 for i in range(n)]
+    hl2 = [(h[i] + lows[i]) / 2.0 for i in range(n)]
     trend = [0.0] * n
     band = [math.nan] * n
     final_up = [math.nan] * n

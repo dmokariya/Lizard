@@ -1,5 +1,4 @@
 import unittest
-from dataclasses import replace
 
 from lizard.config import Settings
 from lizard.paper import Position

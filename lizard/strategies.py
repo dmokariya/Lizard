@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -21,7 +22,7 @@ class Signal:
     timeframe: str = ""  # set by the engine to the bar timeframe that fired
 
 
-def _arrays(bars: list[dict]) -> dict[str, np.ndarray]:
+def _arrays(bars: list[dict]) -> dict[str, Any]:
     n = len(bars)
     open_ = np.array([b["open"] for b in bars], dtype=float)
     high = np.array([b["high"] for b in bars], dtype=float)
@@ -41,6 +42,12 @@ class BaseStrategy:
     # Market regimes the signal is valid in ("trend" / "mean_reversion"); empty
     # means regime-agnostic. The engine suppresses the strategy outside these.
     regimes: tuple[str, ...] = ()
+
+    @classmethod
+    def regime_allows(cls, regime: str) -> bool:
+        """Live/backtest parity: neutral permits every strategy, not only
+        regime-agnostic ones; declared regimes are suppressed outside them."""
+        return not cls.regimes or regime == "neutral" or regime in cls.regimes
 
     def generate(self, symbol: str, bars: list[dict], settings: Settings, context: dict | None = None) -> list[Signal]:
         raise NotImplementedError
@@ -504,7 +511,7 @@ class VolumeProfile(BaseStrategy):
         atr_ = ind.atr(high, low, close, settings.atr_period)
         if np.isnan(atr_[-1]) or atr_[-1] <= 0:
             return []
-        w_hi, w_lo, w_cl, w_v = high[-lb:], low[-lb:], close[-lb:], volume[-lb:]
+        w_hi, w_lo, _w_cl, w_v = high[-lb:], low[-lb:], close[-lb:], volume[-lb:]
         lo = float(np.min(w_lo))
         hi = float(np.max(w_hi))
         if hi <= lo:
@@ -564,11 +571,13 @@ class AnchoredVWAP(BaseStrategy):
             return []
 
         def avwap(end: int) -> float:
-            h, l, c, v = high[end - anchor:end], low[end - anchor:end], close[end - anchor:end], volume[end - anchor:end]
+            h, lows, c, v = (
+                high[end - anchor:end], low[end - anchor:end],
+                close[end - anchor:end], volume[end - anchor:end])
             cv = float(np.sum(v))
             if cv <= 0:
                 return float(np.mean(c))
-            return float(np.sum(((h + l + c) / 3.0) * v) / cv)
+            return float(np.sum(((h + lows + c) / 3.0) * v) / cv)
 
         cur = avwap(a["n"])
         prev = avwap(a["n"] - 1)

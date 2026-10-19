@@ -3,7 +3,6 @@ fail-closed preflight, partial fills, non-finite risk inputs and the restart
 matrix. Paper behaviour is unchanged; these lock in what happens when the
 exchange and the journal disagree."""
 import dataclasses
-import math
 import os
 import tempfile
 import unittest
@@ -323,15 +322,18 @@ class PartialExitTests(unittest.TestCase):
         self.assertAlmostEqual(fills[0].pnl, 11.0)
         self.assertAlmostEqual(fills[0].gross_pnl, 11.0)
 
-    def test_dead_exit_order_is_unknown_not_a_false_close(self):
+    def test_dead_exit_order_returns_to_open_for_a_fresh_retry(self):
+        # A refused exit is still held; it must not be parked UNKNOWN forever
+        # (that left the position without a stop and blocked new entries).
         desk = FakeDesk()
         b = LiveBroker(desk, load_settings())
         p = self._open_confirmed(b, desk, qty=1)
         b.close("BTCUSD", 105.0, "target")
         desk.orders[str(p.exit_order_id)]["state"] = "rejected"
         self.assertEqual(b.poll_fills(), [])
-        self.assertEqual(p.state, lc.UNKNOWN)
-        self.assertIsNotNone(p.reason)
+        self.assertEqual(p.state, lc.OPEN)
+        self.assertIsNone(p.exit_client_id)
+        self.assertIsNone(p.exit_order_id)
 
     def test_cancelled_exit_with_a_price_is_not_a_false_close(self):
         # A cancelled exit that still carries a fill price must never be read as
@@ -344,7 +346,8 @@ class PartialExitTests(unittest.TestCase):
         order["state"] = "cancelled"
         order["average_fill_price"] = 105.0
         self.assertEqual(b.poll_fills(), [])
-        self.assertEqual(p.state, lc.UNKNOWN)
+        self.assertEqual(p.state, lc.OPEN)
+        self.assertIsNone(p.exit_client_id)
 
 
 # ---------------------------------------------------------------- section 7

@@ -418,23 +418,24 @@ class EngineResearchTests(unittest.TestCase):
     def test_edge_allocation_only_acts_on_adequate_evidence(self):
         self.engine._regime = "neutral"
         self.engine._edge_states = {}
-        base = self.engine._allocations({}, {})["MomentumRider"]["weight"]
+        base = self.engine._allocations({})["MomentumRider"]["weight"]
         self.assertAlmostEqual(base, self.s.learning_weight)
 
         self.engine._edge_states = {"MomentumRider": {
             "state": "PROMISING", "multiplier": 0.5, "data_adequate": False}}
         self.assertAlmostEqual(
-            self.engine._allocations({}, {})["MomentumRider"]["weight"], base)
+            self.engine._allocations({})["MomentumRider"]["weight"], base)
 
         self.engine._edge_states = {"MomentumRider": {
             "state": "EDGE", "multiplier": 1.0, "data_adequate": True}}
+        # Validating/EDGE evidence may lift a still-learning strategy to its cap.
         self.assertAlmostEqual(
-            self.engine._allocations({}, {})["MomentumRider"]["weight"], base)
+            self.engine._allocations({})["MomentumRider"]["weight"], 1.0)
 
         self.engine._edge_states = {"MomentumRider": {
             "state": "DEGRADED", "multiplier": 0.25, "data_adequate": True}}
         self.assertAlmostEqual(
-            self.engine._allocations({}, {})["MomentumRider"]["weight"], 0.25)
+            self.engine._allocations({})["MomentumRider"]["weight"], 0.25)
 
     def test_engine_resolves_pending_candidate_and_populates_edge_view(self):
         now = datetime.now(timezone.utc)

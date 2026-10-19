@@ -37,40 +37,9 @@ KEYS: tuple[str, ...] = (
     "closed",
 )
 
-# Human labels for the dashboard.
-LABELS: dict[str, str] = {
-    "universe_raw": "Tickers seen",
-    "universe_operational": "Operational perps",
-    "universe_above_turnover": "Above turnover floor",
-    "universe": "Universe",
-    "valid_data": "Valid data",
-    "strategy_evaluations": "Strategy evaluations",
-    "signals": "Signals",
-    "no_signal": "No signal",
-    "evaluation_error": "Strategy raised an error",
-    "regime_rejected": "Regime rejected",
-    "cooldown_rejected": "Cooldown rejected",
-    "cost_rejected": "Cost rejected",
-    "edge_cost_rejected": "Edge below cost",
-    "edge_cost_probe": "Edge gate re-probe",
-    "go_live_blocked": "Live entries blocked by go-live gate",
-    "risk_rejected": "Risk rejected",
-    "preflight_rejected": "Live preflight blocked",
-    "symbol_conflict": "Symbol already held",
-    "not_selected": "Lost selection to another strategy",
-    "capacity_rejected": "Capacity/leverage rejected",
-    "duplicate_rejected": "Duplicate idempotency",
-    "exploration_rejected": "Exploration on live disabled",
-    "eligible": "Eligible",
-    "intents": "Intents",
-    "submitted": "Submitted",
-    "acknowledged": "Acknowledged",
-    "filled": "Filled",
-    "rejected": "Broker rejected",
-    "submission_uncertain": "Submission uncertain",
-    "unknown_pending": "Unknown/pending",
-    "closed": "Closed",
-}
+# Current gauges, not lifetime counters. Merging them would add the same open
+# orders once per pass and inflate a "lifetime" number without meaning.
+GAUGES: frozenset[str] = frozenset({"unknown_pending"})
 
 
 def empty() -> dict[str, int]:
@@ -81,7 +50,10 @@ def bump(counts: dict[str, int], key: str, n: int = 1) -> None:
     counts[key] = counts.get(key, 0) + n
 
 
-def merge(total: dict[str, int], counts: dict[str, int]) -> dict[str, int]:
+def merge(total: dict[str, int], counts: dict[str, int],
+          include_gauges: bool = False) -> dict[str, int]:
     for k in KEYS:
+        if k in GAUGES and not include_gauges:
+            continue
         total[k] = total.get(k, 0) + int(counts.get(k, 0) or 0)
     return total

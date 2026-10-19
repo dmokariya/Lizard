@@ -6,18 +6,18 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 
-from lizard import backtest, funnel, research
+from lizard import backtest, funnel
+from lizard import indicators as ind
+from lizard import lifecycle as lc
 from lizard.config import Settings, load_settings
 from lizard.engine import Engine
 from lizard.execution import MODEL_VERSION
-from lizard import indicators as ind
 from lizard.exits import scan_bars
 from lizard.feed import CHANNELS, DEFAULT_PRIVATE, DEFAULT_PUBLIC, DeltaFeed
 from lizard.paper import Fill, Position
 from lizard.regime import detect, detect_series
 from lizard.risk import drawdown_pause
 from lizard.store import Store
-from lizard import lifecycle as lc
 
 
 def exec_spec(**over):
@@ -162,12 +162,14 @@ class ActionQueueTests(unittest.TestCase):
     def test_full_reset_refused_with_unmanaged_exposure(self):
         tmp = tempfile.mkdtemp()
         e = Engine(settings_for(tmp, live_trading=True))
-        e.broker.positions["BTCUSD"] = Position(
+        pos = Position(
             symbol="BTCUSD", strategy="MomentumRider", side="long", qty=1,
             entry_price=100.0, stop_price=95.0, target_price=110.0, contract_value=1.0,
             notional=100.0, entry_fee=0.0, opened_at=datetime.now(timezone.utc).isoformat(),
             reason="r", client_id="u1", state=lc.UNKNOWN, venue="live",
             execution_model="exchange")
+        e.broker.positions["BTCUSD"] = pos
+        e.store.save_position(pos)   # the guard now scans the durable journal
         e.request_reset()
         e.drain_actions()
         self.assertIn("BTCUSD", e.broker.positions)   # wipe refused, exposure kept
@@ -176,12 +178,14 @@ class ActionQueueTests(unittest.TestCase):
     def test_refused_reset_action_is_reported_as_error_not_applied(self):
         tmp = tempfile.mkdtemp()
         e = Engine(settings_for(tmp, live_trading=True))
-        e.broker.positions["BTCUSD"] = Position(
+        pos = Position(
             symbol="BTCUSD", strategy="MomentumRider", side="long", qty=1,
             entry_price=100.0, stop_price=95.0, target_price=110.0, contract_value=1.0,
             notional=100.0, entry_fee=0.0, opened_at=datetime.now(timezone.utc).isoformat(),
             reason="r", client_id="u1", state=lc.UNKNOWN, venue="live",
             execution_model="exchange")
+        e.broker.positions["BTCUSD"] = pos
+        e.store.save_position(pos)
         action = e.queue_action("reset")
         e.drain_actions()
         log = {x["id"]: x for x in e.actions_view()}
@@ -261,7 +265,7 @@ class BreadthRegimeTests(unittest.TestCase):
         bars = {"A": mk(0.02), "B": mk(0.02), "C": mk(0.02)}
         labels = backtest._breadth_regimes(["A", "B", "C"], bars, s, "A")
         self.assertEqual(len(labels), len(bars["A"]))
-        self.assertTrue(all(l == "trend" for l in labels[40:]))
+        self.assertTrue(all(label == "trend" for label in labels[40:]))
 
 
 class IndicatorRuleTests(unittest.TestCase):
@@ -298,7 +302,7 @@ class FeedSubscriptionTests(unittest.TestCase):
     def test_active_channels_reflect_sent_subscriptions(self):
         tmp = tempfile.mkdtemp()
         feed = DeltaFeed(None, settings_for(tmp))
-        feed._subscribed = ["ticker", "trades"]
+        feed._subscribed = {"public": ["ticker", "trades"], "private": []}
         snap = feed.snapshot()
         active = {c["name"] for c in snap["channels"] if c["active"]}
         self.assertEqual(active, {"ticker", "trades"})

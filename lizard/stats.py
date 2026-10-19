@@ -101,3 +101,21 @@ def trial_sharpe_variance(sharpes: list[float]) -> float:
     if len(sharpes) < 2:
         return 0.0
     return _std(sharpes) ** 2
+
+
+def deflated_sharpe_from_moments(m: dict, n_trials: int, sr_std: float) -> dict:
+    """Re-deflate an already-summarised Sharpe for a larger search.
+
+    Walk-forward results store the moments (`sharpe`, `n`, `skew`, `kurtosis`)
+    rather than the raw returns, so a gate can account for trials that happened
+    outside the replay (parameter sweeps, windows, strategy selection).
+    """
+    sr = float(m.get("sharpe") or 0.0)
+    n = int(m.get("n") or 0)
+    sr0 = expected_max_sharpe(sr_std, n_trials)
+    dsr = probabilistic_sharpe_ratio(sr, n, float(m.get("skew") or 0.0),
+                                     float(m.get("kurtosis") or 3.0),
+                                     benchmark_sr=sr0)
+    return {"deflated_sharpe": round(dsr, 4),
+            "expected_max_sharpe": round(sr0, 4),
+            "n_trials": int(n_trials)}
