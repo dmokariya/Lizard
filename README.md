@@ -40,9 +40,16 @@ fills; it never infers a live fill from last price.
   withheld until it learns to retain profit.
 - Promotion/demotion is decided only after a (strategy, regime) pair has taken **10 trades across
   10 continuous calendar days** (`min_sample_size` / `promotion_days`).
+- **Risk-normalized promotion**: the default gate ranks by **net R-multiple** (net PnL / initial
+  risk), so position size, stop width and the learning weight a trade happened under do not bias
+  the decision. ROI on invested notional and dollar expectancy stay visible beside it. Set
+  `promotion_basis=roi` to compare a raw ROI gate, or `promotion_basis=dollar` for the old gate.
+  Legacy trades without an initial-risk stamp keep the dollar gate until 10 R-stamped trades exist.
 - **Fair allocation**: when several strategies signal on the same symbol, it goes to the least
   represented one (fewest open positions, then fewest lifetime trades) rather than a random
   first-wins race.
+- The Strategies, Learning and Decisions tables show **R / Trade** next to **ROI / Trade**, so the
+  risk-normalized gate and the raw-invested-capital comparison are visible together.
 - **Hard safety caps**: gross exposure is bounded by `max_total_leverage` (5x), a per-position /
   per-symbol cap, and `max_open_positions` (100, emergency count guard). The leverage bound is what
   normally limits the book (~20 positions at `notional_frac` 0.25).
@@ -182,7 +189,9 @@ Edit `lizard/config.py` for strategy tuning: `starting_equity` (10,000 — initi
 `max_open_positions` (100 hard count guard — the leverage bound normally limits the book),
 `max_total_leverage` (5x), `max_drawdown_pct` (25% soft pause on new entries),
 `max_drawdown_from_peak_pct` (45% hard flatten + halt),
-`universe_size`, `min_sample_size` (10), `promotion_days` (10), `promote_profit_factor` (1.2),
+`universe_size`, `min_sample_size` (10), `promotion_days` (10), `promotion_basis` (`r`; also
+`roi` or `dollar`), `promote_expectancy` (0), `promote_r_expectancy` (0), `promote_roi_pct` (0),
+`promote_profit_factor` (1.2),
 `max_open_per_strategy` (6), `random_reserve` (1), `notional_frac` (0.25 — 20 positions at 5x),
 the exit knobs `trail_trigger_r` (0.0, disabled) / `trail_distance_r` (0.0, disabled) and
 `max_holding_hours` (24h time-exit), the cost-aware entry knobs `reentry_cooldown_min` (15) /

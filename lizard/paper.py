@@ -104,6 +104,7 @@ class Fill:
     spread_cost: float = 0.0
     gross_pnl: float = 0.0
     notional: float = 0.0
+    initial_risk: float = 0.0
     mfe: float = 0.0
     mae: float = 0.0
     return_pct: float = 0.0
@@ -297,6 +298,7 @@ class PaperBroker:
         self.equity += net + pos.entry_fee
         self.realized += net
         return_pct = (net / pos.notional * 100.0) if pos.notional else 0.0
+        initial_risk = abs(pos.entry_price - pos.stop_price) * pos.qty * pos.contract_value
         pos.state = CLOSED
         pos.exit_ref = exit_ref
         pos.exit_price = exit_price
@@ -326,6 +328,7 @@ class PaperBroker:
             spread_cost=spread_cost,
             gross_pnl=gross,
             notional=pos.notional,
+            initial_risk=initial_risk,
             return_pct=return_pct,
             client_id=pos.client_id,
             kind=pos.kind,

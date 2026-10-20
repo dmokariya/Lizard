@@ -156,6 +156,7 @@ class Dashboard:
         return {
             "min_sample_size": self.engine.s.min_sample_size,
             "promotion_days": self.engine.s.promotion_days,
+            "promotion_basis": self.engine.s.promotion_basis,
             "regime": self.engine._regime,
             "timeframes": list(self.engine.s.timeframes),
             "bench_strategies": list(self.engine.s.bench_strategies),
@@ -693,7 +694,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Strategies &amp; Learning Decisions <span class="count" id="stratCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">ATR Stop</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Net PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">ATR Stop</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">R / Trade</th><th class="num">ROI / Trade</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Net PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
         <tbody id="stratBody"></tbody>
       </table></div>
     </div>
@@ -710,7 +711,7 @@ td.num{font-variant-numeric:tabular-nums}
       <div class="section-head">Trade Excursions &amp; Return <span class="count" id="excCount"></span></div>
       <div class="cards" id="excCards"></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th class="num">MFE/MAE</th><th class="num">Avg Capture</th><th class="num">Avg Return %</th><th class="num">Avg Invested</th></tr></thead>
+        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Avg MFE</th><th class="num">Avg MAE</th><th class="num">MFE/MAE</th><th class="num">Avg Capture</th><th class="num">Avg ROI %</th><th class="num">Avg Invested</th></tr></thead>
         <tbody id="excBody"></tbody>
       </table></div>
     </div>
@@ -718,7 +719,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Recent Trade History — lifetime <span class="count" id="tradeCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Closed</th><th>Strategy</th><th>Kind</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th>Reason</th></tr></thead>
+        <thead><tr><th>Closed</th><th>Strategy</th><th>Kind</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">R</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">ROI %</th><th>Reason</th></tr></thead>
         <tbody id="tradeBody"></tbody>
       </table></div>
     </div>
@@ -772,7 +773,7 @@ td.num{font-variant-numeric:tabular-nums}
         <input class="input" id="otSearch" placeholder="Search symbol / strategy / reason">
       </div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Closed</th><th>Opened</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th>Reason</th><th>Life</th></tr></thead>
+        <thead><tr><th>Closed</th><th>Opened</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">R</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">ROI %</th><th>Reason</th><th>Life</th></tr></thead>
         <tbody id="otBody"></tbody>
       </table></div>
       <div class="pager">
@@ -792,7 +793,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Exit Events <span class="count" id="exCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Closed</th><th>Symbol</th><th>Strategy</th><th>Side</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">Return %</th><th class="num">Held</th><th>Exit</th></tr></thead>
+        <thead><tr><th>Closed</th><th>Symbol</th><th>Strategy</th><th>Side</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Costs</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">R</th><th class="num">MFE</th><th class="num">MAE</th><th class="num">ROI %</th><th class="num">Held</th><th>Exit</th></tr></thead>
         <tbody id="exBody"></tbody>
       </table></div>
     </div>
@@ -802,7 +803,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Learning — strategies accumulating evidence <span class="count" id="lnCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Progress</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Net PnL</th><th>Decision</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Progress</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">R / Trade</th><th class="num">ROI / Trade</th><th class="num">Net PnL</th><th>Decision</th></tr></thead>
         <tbody id="lnBody"></tbody>
       </table></div>
     </div>
@@ -810,7 +811,7 @@ td.num{font-variant-numeric:tabular-nums}
       <div class="section-head">Per-regime evidence — allocation for <span id="lnRegime" class="count"></span></div>
       <div class="controls"><span class="logpath" id="lnBench"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>Regime</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Capture</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Regime</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Wins</th><th class="num">Win %</th><th class="num">R / Trade</th><th class="num">ROI / Trade</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Capture</th></tr></thead>
         <tbody id="lnRegimeBody"></tbody>
       </table></div>
     </div>
@@ -828,7 +829,7 @@ td.num{font-variant-numeric:tabular-nums}
     <div class="section">
       <div class="section-head">Decisions — allocation per strategy <span class="count" id="dcCount"></span></div>
       <div style="overflow-x:auto"><table>
-        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">ATR Stop</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Win %</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Net PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
+        <thead><tr><th>Strategy</th><th>Endpoint</th><th>State</th><th>Weight</th><th class="num">ATR Stop</th><th class="num">Open</th><th class="num">Trades</th><th class="num">Days</th><th class="num">Win %</th><th class="num">R / Trade</th><th class="num">ROI / Trade</th><th class="num">Expectancy</th><th class="num">Profit Factor</th><th class="num">Net PnL</th><th class="num">Costs</th><th>Decision</th></tr></thead>
         <tbody id="dcBody"></tbody>
       </table></div>
     </div>
@@ -1109,9 +1110,14 @@ const execOf = (t) => (t.slippage_cost||0)+(t.spread_cost||0);
 const costCells = (t) => `<td class="num">${pnl(t.gross_pnl)}</td>`+
   `<td class="num">${fmt(feesOf(t))}</td><td class="num">${fmt(execOf(t))}</td>`+
   `<td class="num ${cls(-t.funding)}" title="source ${t.funding_source||'—'} · time ${t.timestamp_source||'—'}">${fmt(t.funding)}</td>`;
-const excursionCells = (t) => `<td class="num pos">${fmt(t.mfe)}</td>`+
-  `<td class="num neg">${fmt(t.mae)}</td>`+
-  `<td class="num ${cls(t.return_pct)}">${fmt(t.return_pct)}%</td>`;
+const rOf = (t) => (t.initial_risk>0 ? t.pnl/t.initial_risk : null);
+const excursionCells = (t) => {
+  const r=rOf(t);
+  return `<td class="num" title="net PnL / initial risk">${r==null?'—':fmt(r)+'R'}</td>`+
+    `<td class="num pos">${fmt(t.mfe)}</td>`+
+    `<td class="num neg">${fmt(t.mae)}</td>`+
+    `<td class="num ${cls(t.return_pct)}">${fmt(t.return_pct)}%</td>`;
+};
 
 const INITIAL_TRADING=__TRADING__;
 const BUILD='__BUILD__';
@@ -1494,10 +1500,10 @@ function renderOverview(d){
     ['Avg MFE', '$'+fmt(x.avg_mfe), 'best $'+fmt(x.best_mfe), 'pos'],
     ['Avg MAE', '$'+fmt(x.avg_mae), 'worst $'+fmt(x.worst_mae), 'neg'],
     ['MFE / MAE', (x.mfe_mae_ratio?x.mfe_mae_ratio.toFixed(2):'—'), 'reward vs heat', ''],
-    ['Avg Return %', fmt(x.avg_return_pct)+'%', 'per invested capital', cls(x.avg_return_pct)],
+    ['Avg ROI %', fmt(x.avg_return_pct)+'%', 'per invested notional', cls(x.avg_return_pct)],
     ['Avg Capture', ((x.avg_capture||0)*100).toFixed(1)+'%', 'net kept of MFE', cls(x.avg_capture)],
-    ['Best Return %', fmt(x.best_return_pct)+'%', 'single trade', 'pos'],
-    ['Worst Return %', fmt(x.worst_return_pct)+'%', 'single trade', 'neg'],
+    ['Best ROI %', fmt(x.best_return_pct)+'%', 'single trade', 'pos'],
+    ['Worst ROI %', fmt(x.worst_return_pct)+'%', 'single trade', 'neg'],
   ].map(([label,val,sub,k])=>`<div class="card"><div class="label">${esc(label)}</div>`+
     `<div class="val ${k}">${val}</div><div class="sub">${esc(sub)}</div></div>`).join('');
   document.getElementById('excCards').innerHTML=excCards;
@@ -1546,6 +1552,8 @@ function renderOverview(d){
     <td><span class="badge ${s.benched?'benched':s.state}">${s.benched?'benched':s.state}</span></td>
     <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'} · trail trigger ${s.trail_trigger_r}R / distance ${s.trail_distance_r}R (0 = off)">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td><td class="num">${s.wins}</td>
     <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
+    <td class="num" title="net R per trade · ${s.r_trades||0} R-stamped trades · promotion basis ${esc(s.promotion_basis||'r')}">${s.avg_r==null?'—':fmt(s.avg_r)}R</td>
+    <td class="num ${cls(s.avg_return_pct)}">${fmt(s.avg_return_pct)}%</td>
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
     <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
     <td class="num neg">${fmt(s.total_cost)}</td>
@@ -1562,7 +1570,7 @@ function renderOverview(d){
     <td class="num">${fmtInt(t.qty)}</td><td class="num">${fmt(t.entry_price)}</td><td class="num">${fmt(t.exit_price)}</td><td class="num">${fmt(t.notional)}</td>
     ${costCells(t)}
     <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>${excursionCells(t)}<td>${reasonBadge(t.reason)}</td></tr>`).join('');
-  document.getElementById('tradeBody').innerHTML=ts||'<tr><td colspan="18" class="empty">No closed trades yet</td></tr>';
+  document.getElementById('tradeBody').innerHTML=ts||'<tr><td colspan="19" class="empty">No closed trades yet</td></tr>';
   document.getElementById('tradeCount').textContent=(d.trades||[]).length+' recent';
 }
 
@@ -1593,7 +1601,7 @@ async function loadTrades(reset){
     ${costCells(t)}
     <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>${excursionCells(t)}<td>${reasonBadge(t.reason)}</td>
     <td><button class="btn" style="padding:2px 8px" onclick="showLife('${esc(t.client_id||'')}')">Life</button></td></tr>`).join('');
-  document.getElementById('otBody').innerHTML=rows||'<tr><td colspan="19" class="empty">No trades match</td></tr>';
+  document.getElementById('otBody').innerHTML=rows||'<tr><td colspan="20" class="empty">No trades match</td></tr>';
   document.getElementById('otCount').textContent=tradeTotal+' trades';
   const from=tradeTotal?tradeOffset+1:0, to=Math.min(tradeOffset+tradeLimit,tradeTotal);
   document.getElementById('otPage').textContent=from+'–'+to+' of '+tradeTotal;
@@ -1638,7 +1646,7 @@ async function loadExits(){
     <td class="num ${cls(t.pnl)}">${pnl(t.pnl)}</td>${excursionCells(t)}
     <td class="num reason">${dur(t.holding_seconds)}</td>
     <td>${reasonBadge(t.reason)}</td></tr>`).join('');
-  document.getElementById('exBody').innerHTML=rows||'<tr><td colspan="17" class="empty">No exit events yet</td></tr>';
+  document.getElementById('exBody').innerHTML=rows||'<tr><td colspan="18" class="empty">No exit events yet</td></tr>';
   document.getElementById('exCount').textContent=(d.trades||[]).length+' exits';
 }
 
@@ -1688,7 +1696,7 @@ async function loadPnL(){
     `<td class="num ${kt}">${t}</td><td class="num ${ka}">${a}</td></tr>`).join('');
   document.getElementById('pnlCompare').innerHTML=cmp;
 
-  const hd=`<tr><th>Closed</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Entry Fee</th><th class="num">Exit Fee</th><th class="num">Slippage</th><th class="num">Spread</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">Return %</th></tr>`;
+  const hd=`<tr><th>Closed</th><th>Strategy</th><th>Symbol</th><th>Side</th><th class="num">Qty</th><th class="num">Entry</th><th class="num">Exit</th><th class="num">Invested</th><th class="num">Gross</th><th class="num">Entry Fee</th><th class="num">Exit Fee</th><th class="num">Slippage</th><th class="num">Spread</th><th class="num">Funding</th><th class="num">Net PnL</th><th class="num">ROI %</th></tr>`;
   ['pnlTodayWHead','pnlTodayLHead','pnlOldWHead','pnlOldLHead'].forEach(id=>document.getElementById(id).innerHTML=hd);
   const empty='<tr><td colspan="16" class="empty">No trades</td></tr>';
   document.getElementById('pnlTodayWBody').innerHTML=(T.winners||[]).map(pnlRow).join('')||empty;
@@ -1721,12 +1729,14 @@ async function loadLearning(){
       <td class="num">${s.learning_days||0}/${needDays}</td>
       <td class="num">${s.wins}</td>
       <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
+      <td class="num" title="net R per trade · ${s.r_trades||0} R-stamped trades">${s.avg_r==null?'—':fmt(s.avg_r)}R</td>
+      <td class="num ${cls(s.avg_return_pct)}">${fmt(s.avg_return_pct)}%</td>
       <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
       <td class="reason">${esc(s.reason)}</td></tr>`;
   }).join('');
-  document.getElementById('lnBody').innerHTML=rows||'<tr><td colspan="10" class="empty">No strategies are learning right now</td></tr>';
+  document.getElementById('lnBody').innerHTML=rows||'<tr><td colspan="12" class="empty">No strategies are learning right now</td></tr>';
   document.getElementById('lnCount').textContent=list.length+' learning';
-  document.getElementById('lnRegime').textContent=esc(d.regime||'—');
+  document.getElementById('lnRegime').textContent=esc(d.regime||'—')+' · promotion basis '+(d.promotion_basis||'r');
   const bench=d.bench_strategies||[];
   document.getElementById('lnBench').textContent='Null-prior bench: '+(bench.length?bench.join(', '):'none — every non-baseline strategy may open new positions');
   const rs=d.regime_stats||{};
@@ -1736,11 +1746,13 @@ async function loadLearning(){
     return `<tr><td>${esc(name)}</td><td><span class="badge learning">${esc(reg)}</span></td>`+
       `<td class="num">${v.trades||0}</td><td class="num">${v.consecutive_days||0}</td><td class="num">${v.wins||0}</td>`+
       `<td class="num">${((v.win_rate||0)*100).toFixed(1)}%</td>`+
+      `<td class="num" title="${v.r_trades||0} R-stamped trades">${v.avg_r==null?'—':fmt(v.avg_r)}R</td>`+
+      `<td class="num ${cls(v.avg_return_pct)}">${fmt(v.avg_return_pct)}%</td>`+
       `<td class="num ${cls(v.expectancy)}">${pnl(v.expectancy)}</td>`+
       `<td class="num ${v.profit_factor>1?'pos':(v.profit_factor<1?'neg':'')}">${v.profit_factor==null?'∞':Number(v.profit_factor).toFixed(2)}</td>`+
       `<td class="num ${cls(v.avg_capture)}">${((v.avg_capture||0)*100).toFixed(1)}%</td></tr>`;
   }).join('');
-  document.getElementById('lnRegimeBody').innerHTML=rrows||'<tr><td colspan="9" class="empty">No regime-specific evidence yet</td></tr>';
+  document.getElementById('lnRegimeBody').innerHTML=rrows||'<tr><td colspan="11" class="empty">No regime-specific evidence yet</td></tr>';
   const ts=d.timeframe_stats||{};
   const tfw=d.timeframe_weights||{};
   const tkeys=Object.keys(ts).sort();
@@ -1772,11 +1784,13 @@ async function loadDecisions(){
     <td><span class="badge ${s.benched?'benched':s.state}">${s.benched?'benched':s.state}</span></td>
     <td>${s.weight}</td><td class="num" title="${s.tuned?'self-tuned from capture':'base'} · trail trigger ${s.trail_trigger_r}R / distance ${s.trail_distance_r}R (0 = off)">${s.atr_stop_mult}${s.tuned?'*':''}</td><td class="num">${s.open_positions||0}/${s.max_open||0}</td><td class="num">${s.trades}</td><td class="num">${s.days||0}/${s.required_days||0}</td>
     <td class="num">${(s.win_rate*100).toFixed(1)}%</td>
+    <td class="num" title="net R per trade · ${s.r_trades||0} R-stamped trades · promotion basis ${esc(s.promotion_basis||'r')}">${s.avg_r==null?'—':fmt(s.avg_r)}R</td>
+    <td class="num ${cls(s.avg_return_pct)}">${fmt(s.avg_return_pct)}%</td>
     <td class="num">${s.expectancy}</td><td class="num">${s.profit_factor==null?'∞':s.profit_factor}</td>
     <td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>
     <td class="num neg">${fmt(s.total_cost)}</td>
     <td class="reason">${esc(s.reason)}${s.edge_state?' · edge '+esc(s.edge_state):''}</td></tr>`).join('');
-  document.getElementById('dcBody').innerHTML=rows||'<tr><td colspan="14" class="empty">No strategies</td></tr>';
+  document.getElementById('dcBody').innerHTML=rows||'<tr><td colspan="16" class="empty">No strategies</td></tr>';
   document.getElementById('dcCount').textContent=list.length+' decisions · state for current regime: '+esc(d.regime||'—');
 }
 

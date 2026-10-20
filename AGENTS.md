@@ -74,5 +74,9 @@ the dashboard; avoid repeated authenticated calls.
   VolumeProfile.
 - Learning uses the current trailing consecutive-day streak in the current regime only (no
   cross-regime fallback) and treats evidence older than `promotion_days` as stale.
+- Promotion is risk-normalized by default: net R-multiple (net PnL / initial risk) with dollar
+  expectancy as a portfolio guard. ROI on invested notional and dollar expectancy remain visible
+  for comparison; `promotion_basis` can select `r`, `roi`, or `dollar`. Legacy trades without an
+  `initial_risk` stamp fall back to the dollar gate until 10 R-stamped trades exist.
 - Backtest priors are versioned by `settings_fingerprint`; evidence from different settings is
   ignored rather than applied to the current book.

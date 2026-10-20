@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS trades (
     funding REAL NOT NULL DEFAULT 0,
     gross_pnl REAL NOT NULL DEFAULT 0,
     notional REAL NOT NULL DEFAULT 0,
+    initial_risk REAL NOT NULL DEFAULT 0,
     mfe REAL NOT NULL DEFAULT 0,
     mae REAL NOT NULL DEFAULT 0,
     return_pct REAL NOT NULL DEFAULT 0,
@@ -247,6 +248,7 @@ _COST_COLUMNS: dict[str, str] = {
     "funding": "REAL NOT NULL DEFAULT 0",
     "gross_pnl": "REAL NOT NULL DEFAULT 0",
     "notional": "REAL NOT NULL DEFAULT 0",
+    "initial_risk": "REAL NOT NULL DEFAULT 0",
     "mfe": "REAL NOT NULL DEFAULT 0",
     "mae": "REAL NOT NULL DEFAULT 0",
     "return_pct": "REAL NOT NULL DEFAULT 0",
@@ -791,8 +793,8 @@ class Store:
             self.conn.execute(
                 "INSERT INTO trades (strategy, symbol, side, qty, entry_price, exit_price, pnl, reason,"
                 " opened_at, closed_at, regime, timeframe, entry_fee, exit_fee, slippage_cost, spread_cost, funding, gross_pnl,"
-                " notional, mfe, mae, return_pct, verified, client_id, kind, execution_model, learning_eligible, funding_source, timestamp_source)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " notional, initial_risk, mfe, mae, return_pct, verified, client_id, kind, execution_model, learning_eligible, funding_source, timestamp_source)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     fill.strategy,
                     fill.symbol,
@@ -813,6 +815,7 @@ class Store:
                     getattr(fill, "funding", 0.0),
                     getattr(fill, "gross_pnl", 0.0),
                     getattr(fill, "notional", 0.0),
+                    getattr(fill, "initial_risk", 0.0),
                     getattr(fill, "mfe", 0.0),
                     getattr(fill, "mae", 0.0),
                     getattr(fill, "return_pct", 0.0),
@@ -1061,6 +1064,14 @@ class Store:
                        COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
                        COALESCE(AVG(notional), 0.0) AS avg_notional,
                        COALESCE(MIN(pnl), 0.0) AS worst_trade,
+                       COALESCE(SUM(CASE WHEN initial_risk > 0 AND pnl > 0
+                                         THEN pnl / initial_risk ELSE 0 END), 0.0) AS r_gross_win,
+                       COALESCE(SUM(CASE WHEN initial_risk > 0 AND pnl < 0
+                                         THEN pnl / initial_risk ELSE 0 END), 0.0) AS r_gross_loss,
+                       COALESCE(SUM(CASE WHEN initial_risk > 0 THEN 1 ELSE 0 END), 0) AS r_trades,
+                       COALESCE(SUM(CASE WHEN initial_risk > 0 AND pnl > 0 THEN 1 ELSE 0 END), 0) AS r_wins,
+                       COALESCE(SUM(CASE WHEN return_pct > 0 THEN return_pct ELSE 0 END), 0.0) AS roi_gross_win,
+                       COALESCE(SUM(CASE WHEN return_pct < 0 THEN return_pct ELSE 0 END), 0.0) AS roi_gross_loss,
                        COALESCE(SUM(CASE WHEN mfe > 0 THEN pnl ELSE 0 END)
                                 / NULLIF(SUM(CASE WHEN mfe > 0 THEN mfe ELSE 0 END), 0), 0.0) AS avg_capture
                 FROM trades WHERE {where}
@@ -1072,6 +1083,11 @@ class Store:
             trades = r["trades"]
             gross_loss = r["gross_loss"] or 0.0
             gross_win = r["gross_win"] or 0.0
+            r_trades = r["r_trades"] or 0
+            r_gross_win = r["r_gross_win"] or 0.0
+            r_gross_loss = r["r_gross_loss"] or 0.0
+            roi_gross_win = r["roi_gross_win"] or 0.0
+            roi_gross_loss = r["roi_gross_loss"] or 0.0
             out[r["strategy"]] = {
                 "trades": trades,
                 "wins": r["wins"] or 0,
@@ -1097,6 +1113,13 @@ class Store:
                 "avg_return_pct": r["avg_return_pct"] or 0.0,
                 "avg_notional": r["avg_notional"] or 0.0,
                 "worst_trade": r["worst_trade"] or 0.0,
+                "r_trades": r_trades,
+                "avg_r": ((r_gross_win + r_gross_loss) / r_trades) if r_trades else None,
+                "r_profit_factor": (r_gross_win / abs(r_gross_loss)) if r_gross_loss < 0
+                                   else (float("inf") if r_trades else None),
+                "r_win_rate": (r["r_wins"] / r_trades) if r_trades else 0.0,
+                "roi_profit_factor": (roi_gross_win / abs(roi_gross_loss))
+                                     if roi_gross_loss < 0 else float("inf"),
                 "avg_capture": r["avg_capture"] or 0.0,
             }
         return out
@@ -1125,6 +1148,14 @@ class Store:
                        COALESCE(AVG(mfe), 0.0) AS avg_mfe,
                        COALESCE(AVG(mae), 0.0) AS avg_mae,
                        COALESCE(AVG(return_pct), 0.0) AS avg_return_pct,
+                       COALESCE(SUM(CASE WHEN initial_risk > 0 AND pnl > 0
+                                         THEN pnl / initial_risk ELSE 0 END), 0.0) AS r_gross_win,
+                       COALESCE(SUM(CASE WHEN initial_risk > 0 AND pnl < 0
+                                         THEN pnl / initial_risk ELSE 0 END), 0.0) AS r_gross_loss,
+                       COALESCE(SUM(CASE WHEN initial_risk > 0 THEN 1 ELSE 0 END), 0) AS r_trades,
+                       COALESCE(SUM(CASE WHEN initial_risk > 0 AND pnl > 0 THEN 1 ELSE 0 END), 0) AS r_wins,
+                       COALESCE(SUM(CASE WHEN return_pct > 0 THEN return_pct ELSE 0 END), 0.0) AS roi_gross_win,
+                       COALESCE(SUM(CASE WHEN return_pct < 0 THEN return_pct ELSE 0 END), 0.0) AS roi_gross_loss,
                        COALESCE(SUM(CASE WHEN mfe > 0 THEN pnl ELSE 0 END)
                                 / NULLIF(SUM(CASE WHEN mfe > 0 THEN mfe ELSE 0 END), 0), 0.0) AS avg_capture
                 FROM trades WHERE {where}
@@ -1139,6 +1170,11 @@ class Store:
             gross_win = r["gross_win"] or 0.0
             gross_loss = r["gross_loss"] or 0.0
             gross_pnl = r["gross_pnl"] or 0.0
+            r_trades = r["r_trades"] or 0
+            r_gross_win = r["r_gross_win"] or 0.0
+            r_gross_loss = r["r_gross_loss"] or 0.0
+            roi_gross_win = r["roi_gross_win"] or 0.0
+            roi_gross_loss = r["roi_gross_loss"] or 0.0
             out[(r["strategy"], regime)] = {
                 "strategy": r["strategy"],
                 "regime": regime,
@@ -1158,6 +1194,13 @@ class Store:
                 "avg_mfe": r["avg_mfe"] or 0.0,
                 "avg_mae": r["avg_mae"] or 0.0,
                 "avg_return_pct": r["avg_return_pct"] or 0.0,
+                "r_trades": r_trades,
+                "avg_r": ((r_gross_win + r_gross_loss) / r_trades) if r_trades else None,
+                "r_profit_factor": (r_gross_win / abs(r_gross_loss)) if r_gross_loss < 0
+                                   else (float("inf") if r_trades else None),
+                "r_win_rate": (r["r_wins"] / r_trades) if r_trades else 0.0,
+                "roi_profit_factor": (roi_gross_win / abs(roi_gross_loss))
+                                     if roi_gross_loss < 0 else float("inf"),
                 "avg_capture": r["avg_capture"] or 0.0,
             }
         return out

@@ -34,6 +34,11 @@ def assess(stats: dict | None, settings: Settings, now: datetime | None = None) 
     expectancy = s.get("expectancy", 0.0)
     profit_factor = s.get("profit_factor", 0.0)
     avg_capture = s.get("avg_capture", 0.0)
+    r_trades = int(s.get("r_trades") or 0)
+    avg_r = s.get("avg_r")
+    r_profit_factor = s.get("r_profit_factor")
+    avg_return_pct = s.get("avg_return_pct")
+    roi_profit_factor = s.get("roi_profit_factor")
     stale = _stale_days(s.get("last_at"), now)
 
     base = {
@@ -42,6 +47,11 @@ def assess(stats: dict | None, settings: Settings, now: datetime | None = None) 
         "span_days": round(span_days, 2),
         "expectancy": expectancy,
         "profit_factor": profit_factor,
+        "r_trades": r_trades,
+        "avg_r": avg_r,
+        "r_profit_factor": r_profit_factor,
+        "avg_return_pct": avg_return_pct,
+        "roi_profit_factor": roi_profit_factor,
         "avg_capture": avg_capture,
         "required_trades": settings.min_sample_size,
         "required_days": settings.promotion_days,
@@ -69,16 +79,87 @@ def assess(stats: dict | None, settings: Settings, now: datetime | None = None) 
         return {**base, "state": "probation", "weight": settings.explore_weight,
                 "reason": f"probation: capture {avg_capture:.2f} < 0.30, sampling @ {settings.explore_weight}"}
 
-    if expectancy > settings.promote_expectancy and profit_factor > settings.promote_profit_factor:
-        reason = f"active: expectancy {expectancy:+.2f}, PF {profit_factor:.2f}, capture {avg_capture:.2f}"
+    roi_txt = f"{avg_return_pct:+.2f}%" if avg_return_pct is not None else "n/a"
+    basis = str(getattr(settings, "promotion_basis", "r") or "r").lower()
+    if basis not in ("r", "roi", "dollar"):
+        basis = "r"
+
+    # Once R-stamped trades exist, wait for the full R sample before judging
+    # the strategy. This avoids promoting on legacy dollars and then demoting
+    # as soon as the risk-normalized sample takes over.
+    if basis == "r" and 0 < r_trades < settings.min_sample_size:
+        base.update({"metric_basis": "r", "metric_ok": False})
+        reason = (f"learning: R sample {r_trades}/{settings.min_sample_size}; "
+                  f"ROI {roi_txt}, exp {expectancy:+.2f}, capture {avg_capture:.2f}")
+        return {**base, "state": "learning", "weight": settings.learning_weight, "reason": reason}
+
+    metric_basis = basis
+    metric_ok = False
+    metric_label = ""
+    metric_pf = profit_factor
+
+    if basis == "r" and r_trades >= settings.min_sample_size and avg_r is not None:
+        # Risk-normalized is primary: one R of edge is the same regardless of
+        # notional, stop width or the learning weight the trade happened under.
+        # Dollar expectancy stays a portfolio guard so a high-R/low-notional
+        # strategy cannot be promoted while it still loses money.
+        metric_pf = r_profit_factor if r_profit_factor is not None else 0.0
+        metric_ok = (avg_r > settings.promote_r_expectancy
+                     and metric_pf > settings.promote_profit_factor
+                     and expectancy > settings.promote_expectancy)
+        metric_label = f"R {avg_r:+.2f} (n={r_trades})"
+    elif basis == "roi" and avg_return_pct is not None:
+        metric_pf = roi_profit_factor if roi_profit_factor is not None else 0.0
+        metric_ok = (avg_return_pct > settings.promote_roi_pct
+                     and metric_pf > settings.promote_profit_factor)
+        metric_label = f"ROI {avg_return_pct:+.2f}%"
+    else:
+        # No R-stamped trades yet (legacy rows) or dollar basis explicitly
+        # selected: preserve the old dollar gate rather than resetting history.
+        metric_basis = "dollar"
+        metric_ok = (expectancy > settings.promote_expectancy
+                     and profit_factor > settings.promote_profit_factor)
+        metric_label = (f"exp {expectancy:+.2f}"
+                        + (" (R unavailable)" if basis == "r" else ""))
+
+    base.update({"metric_basis": metric_basis, "metric_ok": metric_ok,
+                 "metric_pf": metric_pf})
+    if metric_ok:
+        reason = (f"active: {metric_label}, ROI {roi_txt}, "
+                  f"PF {metric_pf:.2f}, capture {avg_capture:.2f}")
         return {**base, "state": "active", "weight": 1.0, "reason": reason}
 
-    # No edge after the full sample: demote to probation, but keep sampling at
-    # a small exploration weight so it can recover.
-    if profit_factor > settings.promote_profit_factor and expectancy <= settings.promote_expectancy:
-        reason = f"probation: expectancy {expectancy:+.2f} not > 0, capture {avg_capture:.2f}, sampling @ {settings.explore_weight}"
+    # No edge after the full sample: demote to probation, but keep sampling at a
+    # small exploration weight so it can recover.
+    if metric_basis == "r":
+        if avg_r is None or avg_r <= settings.promote_r_expectancy:
+            reason = (f"probation: {metric_label}, R not > "
+                      f"{settings.promote_r_expectancy:+.2f}, ROI {roi_txt}, "
+                      f"capture {avg_capture:.2f}, sampling @ {settings.explore_weight}")
+        elif expectancy <= settings.promote_expectancy:
+            reason = (f"probation: {metric_label}, exp {expectancy:+.2f} not > "
+                      f"{settings.promote_expectancy:+.2f}, capture {avg_capture:.2f}, "
+                      f"sampling @ {settings.explore_weight}")
+        else:
+            reason = (f"probation: {metric_label}, PF {metric_pf:.2f} not > "
+                      f"{settings.promote_profit_factor}, capture {avg_capture:.2f}, "
+                      f"sampling @ {settings.explore_weight}")
+    elif metric_basis == "roi":
+        if avg_return_pct is None or avg_return_pct <= settings.promote_roi_pct:
+            reason = (f"probation: ROI {roi_txt} not > "
+                      f"{settings.promote_roi_pct:+.2f}%, capture {avg_capture:.2f}, "
+                      f"sampling @ {settings.explore_weight}")
+        else:
+            reason = (f"probation: ROI PF {metric_pf:.2f} not > "
+                      f"{settings.promote_profit_factor}, capture {avg_capture:.2f}, "
+                      f"sampling @ {settings.explore_weight}")
+    elif profit_factor > settings.promote_profit_factor and expectancy <= settings.promote_expectancy:
+        reason = (f"probation: {metric_label}, expectancy {expectancy:+.2f} not > 0, "
+                  f"capture {avg_capture:.2f}, sampling @ {settings.explore_weight}")
     else:
-        reason = f"probation: PF {profit_factor:.2f} not > {settings.promote_profit_factor}, capture {avg_capture:.2f}, sampling @ {settings.explore_weight}"
+        reason = (f"probation: {metric_label}, PF {profit_factor:.2f} not > "
+                  f"{settings.promote_profit_factor}, capture {avg_capture:.2f}, "
+                  f"sampling @ {settings.explore_weight}")
     return {**base, "state": "probation", "weight": settings.explore_weight, "reason": reason}
 
 

@@ -92,6 +92,44 @@ class PlanTests(unittest.TestCase):
         self.assertFalse(has_sample(None, self.s))
 
 
+class RiskNormalizedTests(unittest.TestCase):
+    def stats(self, **over):
+        base = {"trades": 20, "active_days": 12, "consecutive_days": 12,
+                "span_days": 12.0, "expectancy": 1.0, "profit_factor": 1.5,
+                "avg_capture": 0.5, "r_trades": 12, "avg_r": 0.3,
+                "r_profit_factor": 1.6, "avg_return_pct": -0.5,
+                "roi_profit_factor": 0.5}
+        base.update(over)
+        return base
+
+    def test_r_basis_promotes_on_risk_normalized_edge_despite_negative_roi(self):
+        s = Settings(min_sample_size=10, promotion_days=10)
+        out = assess(self.stats(), s)
+        self.assertEqual(out["state"], "active")
+        self.assertEqual(out["metric_basis"], "r")
+
+    def test_partial_r_sample_waits_instead_of_using_legacy_dollars(self):
+        s = Settings(min_sample_size=10, promotion_days=10)
+        out = assess(self.stats(r_trades=3), s)
+        self.assertEqual(out["state"], "learning")
+        self.assertIn("R sample 3/10", out["reason"])
+
+    def test_roi_basis_is_available_for_comparison(self):
+        s = Settings(min_sample_size=10, promotion_days=10, promotion_basis="roi")
+        out = assess(self.stats(avg_return_pct=0.8, roi_profit_factor=1.5), s)
+        self.assertEqual(out["state"], "active")
+        self.assertEqual(out["metric_basis"], "roi")
+
+    def test_legacy_rows_without_r_still_use_dollar_gate(self):
+        s = Settings(min_sample_size=10, promotion_days=10)
+        stats = {"trades": 20, "active_days": 12, "consecutive_days": 12,
+                 "span_days": 12.0, "expectancy": 1.0, "profit_factor": 1.5,
+                 "avg_capture": 0.5}
+        out = assess(stats, s)
+        self.assertEqual(out["state"], "active")
+        self.assertEqual(out["metric_basis"], "dollar")
+
+
 class AssessTests(unittest.TestCase):
     def test_stays_learning_until_full_sample(self):
         s = Settings(min_sample_size=10, promotion_days=10)

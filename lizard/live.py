@@ -933,6 +933,7 @@ class LiveBroker:
         pos.closed_at = now
         pos.updated_at = now
         pos.notional = pos.qty * pos.contract_value * pos.entry_price
+        initial_risk = abs(pos.entry_price - pos.stop_price) * original_qty * pos.contract_value
         log.info("LIVE exit confirmed %s %s pnl=%.2f", pos.side, pos.symbol, net)
         return Fill(
             symbol=pos.symbol, strategy=pos.strategy, side=pos.side, qty=original_qty,
@@ -940,7 +941,7 @@ class LiveBroker:
             target_price=pos.target_price, pnl=net, reason=pos.exit_reason or "exit",
             opened_at=pos.opened_at, closed_at=now, regime=pos.regime, timeframe=pos.timeframe,
             entry_fee=pos.entry_fee, exit_fee=exit_fee, funding=funding, gross_pnl=gross,
-            notional=original_notional, mfe=pos.mfe, mae=pos.mae,
+            notional=original_notional, initial_risk=initial_risk, mfe=pos.mfe, mae=pos.mae,
             funding_source=pos.funding_source, timestamp_source=timestamp_source,
             return_pct=(net / original_notional * 100.0) if original_notional else 0.0,
             client_id=pos.client_id,

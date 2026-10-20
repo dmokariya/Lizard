@@ -2563,6 +2563,9 @@ class Engine:
             st = aggregate_stats.get(name, {"trades": 0, "wins": 0, "losses": 0, "gross_pnl": 0.0, "gross_win": 0.0, "gross_loss": 0.0, "win_rate": 0.0, "expectancy": 0.0, "profit_factor": 0.0})
             alloc = allocations[name]
             pf = st.get("profit_factor", 0.0)
+            avg_r = st.get("avg_r")
+            r_pf = st.get("r_profit_factor")
+            roi_pf = st.get("roi_profit_factor")
             tf_rows = []
             for tf in self.s.timeframes:
                 tst = self._timeframe_stats.get((name, tf))
@@ -2611,6 +2614,15 @@ class Engine:
                 "avg_return_pct": round(st.get("avg_return_pct", 0.0), 3),
                 "avg_notional": round(st.get("avg_notional", 0.0), 2),
                 "worst_trade": round(st.get("worst_trade", 0.0), 2),
+                "r_trades": st.get("r_trades", 0),
+                "avg_r": None if avg_r is None else round(avg_r, 3),
+                "r_profit_factor": (None if r_pf is None
+                                    else (None if r_pf == float("inf") else round(r_pf, 2))),
+                "r_win_rate": round(st.get("r_win_rate", 0.0), 3),
+                "roi_profit_factor": (None if roi_pf is None
+                                      else (None if roi_pf == float("inf")
+                                            else round(roi_pf, 2))),
+                "promotion_basis": alloc.get("metric_basis", self.s.promotion_basis),
                 "avg_capture": round(st.get("avg_capture", 0.0), 3),
                 "win_rate": round(st.get("win_rate", 0.0), 3),
                 "expectancy": round(st.get("expectancy", 0.0), 2),
@@ -3012,6 +3024,7 @@ class Engine:
             "learning_model": self.store.learning_model(),
             "model_drift": self.store.model_drift(),
             "explore_epsilon": self.s.explore_epsilon,
+            "promotion_basis": self.s.promotion_basis,
             "isolated_positions": [r for r in self.store.load_positions(_RECOVERABLE)
                                    if r["venue"] != self.broker.venue or r["execution_model"] != self.execution_model],
             "learning_epoch": self.store.learning_epoch(),

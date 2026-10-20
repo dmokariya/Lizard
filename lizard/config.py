@@ -198,7 +198,14 @@ class Settings:
     # or demoted; until then it stays in `learning` and keeps trading.
     min_sample_size: int = 10
     promotion_days: int = 10
+    # Promotion metric. `r` ranks by net R-multiple (net PnL / initial risk),
+    # `roi` by net return on invested notional, and `dollar` by net dollar
+    # expectancy. R is the default because it is invariant to position size and
+    # stop width. ROI stays visible beside it for comparison.
+    promotion_basis: str = "r"
     promote_expectancy: float = 0.0
+    promote_r_expectancy: float = 0.0
+    promote_roi_pct: float = 0.0
     promote_profit_factor: float = 1.2
     explore_weight: float = 0.05    # benched strategies keep sampling at this weight
     learning_weight: float = 0.25   # unproven strategies trade at this weight while sampling
@@ -423,6 +430,12 @@ def load_settings() -> Settings:
         reentry_cooldown_min=_env_int("LIZARD_REENTRY_COOLDOWN_MIN", base_default("reentry_cooldown_min")),
         min_sample_size=_env_int("LIZARD_MIN_SAMPLE_SIZE", base_default("min_sample_size")),
         promotion_days=_env_int("LIZARD_PROMOTION_DAYS", base_default("promotion_days")),
+        promotion_basis=(os.getenv("LIZARD_PROMOTION_BASIS",
+                                   base_default("promotion_basis")).strip().lower() or "r"),
+        promote_r_expectancy=_env_float("LIZARD_PROMOTE_R",
+                                        base_default("promote_r_expectancy")),
+        promote_roi_pct=_env_float("LIZARD_PROMOTE_ROI_PCT",
+                                   base_default("promote_roi_pct")),
         tf_throttle_days=_env_int("LIZARD_TF_THROTTLE_DAYS", base_default("tf_throttle_days")),
         # Fixed offset (hours) added to UTC midnight to define the PnL/learning
         # day; e.g. 5.5 for IST so the day rolls at local midnight.
@@ -462,6 +475,9 @@ def settings_fingerprint(settings: Settings) -> str:
         "backup_monthly_keep", "loop_seconds", "universe_refresh_seconds",
         "account_refresh_seconds", "fetch_workers", "candidate_log_limit",
         "rejection_log_limit", "funnel_history_limit", "book_snapshot_limit",
+        # Learning policy knobs do not change the execution geometry a backtest
+        # measured, so they must not invalidate model-scoped backtest priors.
+        "promotion_basis", "promote_r_expectancy", "promote_roi_pct",
     ):
         payload.pop(volatile, None)
     blob = json.dumps(payload, sort_keys=True, default=str)

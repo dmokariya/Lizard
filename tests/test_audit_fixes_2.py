@@ -180,6 +180,27 @@ class TunedTrailTests(unittest.TestCase):
             e.close()
 
 
+class RiskMetricPersistenceTests(unittest.TestCase):
+    def test_paper_close_stamps_initial_risk_and_store_computes_r(self):
+        b = PaperBroker(Settings(fill_mode="taker"), starting_equity=10_000)
+        b.open("BTCUSD", "MomentumRider", "long", 2, 100.0, 95.0, 110.0, 1.0, "t")
+        closed = b.close("BTCUSD", 105.0, "target")
+        self.assertIsNotNone(closed)
+        risk = abs(closed.entry_price - closed.stop_price) * closed.qty
+        self.assertAlmostEqual(closed.initial_risk, risk)
+        self.assertAlmostEqual(closed.return_pct,
+                               closed.pnl / closed.notional * 100.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(os.path.join(tmp, "t.db"), execution_model="taker_sim")
+            store.record_trade(closed)
+            st = store.strategy_stats()["MomentumRider"]
+            self.assertEqual(st["trades"], 1)
+            self.assertEqual(st["r_trades"], 1)
+            self.assertAlmostEqual(st["avg_r"], closed.pnl / risk)
+            self.assertAlmostEqual(st["avg_return_pct"], closed.return_pct)
+            store.close()
+
+
 class BacktestPriorTests(unittest.TestCase):
     def test_prior_requires_the_current_settings_fingerprint(self):
         s = Settings(fill_mode="taker")
