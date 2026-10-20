@@ -50,6 +50,9 @@ fills; it never infers a live fill from last price.
   first-wins race.
 - The Strategies, Learning and Decisions tables show **R / Trade** next to **ROI / Trade**, so the
   risk-normalized gate and the raw-invested-capital comparison are visible together.
+- **At-a-glance trade info**: open positions show initial risk, current ROI and R, MFE/MAE in both
+  currency and % of deployed capital, hold time, and distance to stop/target. Closed-trade history
+  carries the same excursion percentages, R-multiple, ROI and holding time.
 - **Hard safety caps**: gross exposure is bounded by `max_total_leverage` (5x), a per-position /
   per-symbol cap, and `max_open_positions` (100, emergency count guard). The leverage bound is what
   normally limits the book (~20 positions at `notional_frac` 0.25).

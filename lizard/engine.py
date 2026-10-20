@@ -3151,18 +3151,42 @@ class Engine:
         positions: list[dict] = []
         pending: list[dict] = []
         unrealized_total = 0.0
+        now = datetime.now(timezone.utc)
         for sym, p in self.broker.positions.items():
             ticker = self._last_tickers.get(sym)
             mark = self._mid(ticker, p.entry_price)
             direction = 1.0 if p.side == "long" else -1.0
             upl = (mark - p.entry_price) * direction * p.qty * p.contract_value if is_live(p.state) else 0.0
             unrealized_total += upl
+            capital = p.original_notional or p.notional
+            initial_risk = abs(p.entry_price - p.stop_price) * (
+                p.original_qty or p.qty) * p.contract_value
+            try:
+                hold_seconds = max(0.0, (now - datetime.fromisoformat(p.opened_at)).total_seconds())
+            except (TypeError, ValueError):
+                hold_seconds = 0.0
             row = {
                 "symbol": sym, "strategy": p.strategy, "side": p.side, "qty": p.qty,
                 "entry": round(p.entry_price, 4), "mark": round(mark, 4),
                 "stop": round(p.stop_price, 4), "target": round(p.target_price, 4),
                 "notional": round(p.notional, 2), "upl": round(upl, 2),
                 "mfe": p.mfe, "mae": p.mae, "funding_cost": p.funding_cost,
+                "capital": round(capital, 2),
+                "initial_risk": round(initial_risk, 2),
+                "risk_pct_equity": (round(initial_risk / self.broker.equity * 100.0, 3)
+                                    if self.broker.equity else 0.0),
+                "stop_distance_pct": (round(abs(p.entry_price - p.stop_price)
+                                            / p.entry_price * 100.0, 3)
+                                      if p.entry_price else 0.0),
+                "to_stop_pct": (round(abs(mark - p.stop_price) / mark * 100.0, 3)
+                                if mark else 0.0),
+                "to_target_pct": (round(abs(p.target_price - mark) / mark * 100.0, 3)
+                                  if mark else 0.0),
+                "roi_pct": (round(upl / p.notional * 100.0, 3) if p.notional else 0.0),
+                "r_now": (round(upl / initial_risk, 3) if initial_risk > 0 else None),
+                "mfe_pct": round(p.mfe / capital * 100.0, 3) if capital else 0.0,
+                "mae_pct": round(p.mae / capital * 100.0, 3) if capital else 0.0,
+                "hold_seconds": round(hold_seconds, 1),
                 "funding_source": p.funding_source, "timestamp_source": p.timestamp_source,
                 "original_qty": p.original_qty, "filled_qty": p.filled_qty,
                 "entry_pending": p.entry_pending, "original_notional": p.original_notional,

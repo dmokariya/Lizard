@@ -198,7 +198,31 @@ class RiskMetricPersistenceTests(unittest.TestCase):
             self.assertEqual(st["r_trades"], 1)
             self.assertAlmostEqual(st["avg_r"], closed.pnl / risk)
             self.assertAlmostEqual(st["avg_return_pct"], closed.return_pct)
+            row = store.list_trades()[0]
+            self.assertAlmostEqual(row["r_multiple"], closed.pnl / risk)
+            self.assertAlmostEqual(row["mfe_pct"], closed.mfe / closed.notional * 100.0)
+            self.assertAlmostEqual(row["mae_pct"], closed.mae / closed.notional * 100.0)
             store.close()
+
+
+class RunningTradeInfoTests(unittest.TestCase):
+    def test_open_position_snapshot_exposes_risk_roi_r_and_excursions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            e = Engine(settings_for(tmp))
+            pos = e.broker.open("BTCUSD", "MomentumRider", "long", 2,
+                                100.0, 95.0, 110.0, 1.0, "t")
+            pos.mfe, pos.mae = 8.0, 2.0
+            e._last_tickers["BTCUSD"] = {"last": 105.0, "mark": 105.0}
+            row = next(p for p in e.snapshot()["positions"] if p["symbol"] == "BTCUSD")
+            risk = abs(pos.entry_price - pos.stop_price) * pos.qty
+            uplift = (105.0 - pos.entry_price) * pos.qty
+            self.assertAlmostEqual(row["initial_risk"], risk, places=2)
+            self.assertAlmostEqual(row["roi_pct"], uplift / pos.notional * 100.0, places=2)
+            self.assertAlmostEqual(row["r_now"], uplift / risk, places=2)
+            self.assertAlmostEqual(row["mfe_pct"], 8.0 / pos.notional * 100.0, places=2)
+            self.assertAlmostEqual(row["mae_pct"], 2.0 / pos.notional * 100.0, places=2)
+            self.assertGreaterEqual(row["hold_seconds"], 0)
+            e.close()
 
 
 class BacktestPriorTests(unittest.TestCase):

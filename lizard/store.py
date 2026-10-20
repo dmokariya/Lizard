@@ -957,7 +957,10 @@ class Store:
         where, params = self._trade_filter(strategy, reason, q)
         with self._lock:
             rows = self.conn.execute(
-                "SELECT *, (julianday(closed_at) - julianday(opened_at)) * 86400.0 AS holding_seconds"
+                "SELECT *, (julianday(closed_at) - julianday(opened_at)) * 86400.0 AS holding_seconds,"
+                " CASE WHEN initial_risk > 0 THEN pnl / initial_risk END AS r_multiple,"
+                " CASE WHEN notional > 0 THEN mfe / notional * 100.0 END AS mfe_pct,"
+                " CASE WHEN notional > 0 THEN mae / notional * 100.0 END AS mae_pct"
                 f" FROM trades{where} ORDER BY id DESC LIMIT ? OFFSET ?",
                 (*params, limit, offset),
             ).fetchall()
