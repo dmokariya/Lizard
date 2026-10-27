@@ -1839,10 +1839,11 @@ async function loadEdges(){
   const sm=d.summary||{};
   const counts={};
   list.forEach(s=>{counts[s.state]=(counts[s.state]||0)+1;});
-  document.getElementById('egMeta').textContent='model '+esc(d.execution_model||'—')+' · min sample '+fmtInt(d.min_sample||0)+' resolutions over '+fmtInt(d.min_days||0)+' active days · regime '+esc(d.regime||'—')+' · newest resolved '+dt(sm.newest_resolved_at)+' · forward outcomes at 15m/30m/1h/4h after costs, independent of acceptance';
+  document.getElementById('egMeta').textContent='model '+esc(d.execution_model||'—')+' · min sample '+fmtInt(d.min_sample||0)+' resolutions over '+fmtInt(d.min_days||0)+' active days · regime '+esc(d.regime||'—')+' · newest scored '+dt(sm.newest_resolved_at)+' · forward outcomes at 15m/30m/1h/4h after costs, independent of acceptance';
   const cards=[
     ['Candidates recorded',fmtInt(sm.candidates||0),'taken + rejected', ''],
-    ['Forward resolved',fmtInt(sm.resolved||0),'horizon outcomes measured', (sm.resolved?'pos':'')],
+    ['Forward scored',fmtInt(sm.scored||0),'horizon outcomes measured', (sm.scored?'pos':'')],
+    ['Expired unscored',fmtInt(sm.expired||0),'past lookup window, excluded from edge stats', (sm.expired?'warn':'')],
     ['Pending resolution',fmtInt(sm.pending||0),'oldest '+dt(sm.oldest_pending_at), (sm.pending?'warn':'')],
     ['Legacy (no model)',fmtInt(sm.legacy||0),'old rows excluded from this model',(sm.legacy?'warn':'')],
     ['Accepted',fmtInt(sm.accepted||0),'became trades',''],

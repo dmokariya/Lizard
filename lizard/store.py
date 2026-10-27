@@ -1810,6 +1810,30 @@ class Store:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def expire_candidates(self, cutoff_iso: str) -> int:
+        """Retire pending candidates older than the resolver's lookback.
+
+        Once a candidate falls outside `pending_candidates`' window it can never
+        be scored again, but it stays in the oldest-first queue forever: it
+        inflates `pending`, blocks new evidence from reaching the resolver, and
+        leaves the dashboard claiming the backlog is resolution-lag rather than
+        dead rows. Legacy rows with no execution model are marked `legacy`;
+        everything else is marked `expired`. Neither carries a forward outcome.
+        """
+        if self.read_only:
+            return 0
+        with self._lock:
+            cur = self.conn.execute(
+                "UPDATE candidates SET resolved = 1,"
+                " resolution_status = CASE WHEN execution_model IS NULL"
+                "   THEN 'legacy' ELSE 'expired' END,"
+                " resolved_at = ?"
+                " WHERE resolved = 0 AND julianday(at) < julianday(?)",
+                (self._iso(0), cutoff_iso),
+            )
+            self.conn.commit()
+            return cur.rowcount
+
     def resolve_candidates(self, rows: list[dict]) -> int:
         if not rows:
             return 0
@@ -1875,6 +1899,14 @@ class Store:
             resolved = self.conn.execute(
                 f"SELECT COUNT(*) AS n FROM candidates WHERE resolved = 1{model_clause}",
                 params).fetchone()["n"]
+            scored = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM candidates"
+                f" WHERE resolved = 1 AND resolution_status = 'resolved'{model_clause}",
+                params).fetchone()["n"]
+            expired = self.conn.execute(
+                "SELECT COUNT(*) AS n FROM candidates"
+                f" WHERE resolved = 1 AND resolution_status = 'expired'{model_clause}",
+                params).fetchone()["n"]
             accepted = self.conn.execute(
                 f"SELECT COUNT(*) AS n FROM candidates WHERE accepted = 1{model_clause}",
                 params).fetchone()["n"]
@@ -1882,12 +1914,14 @@ class Store:
                 f"SELECT MIN(at) AS v FROM candidates WHERE resolved = 0{model_clause}",
                 params).fetchone()["v"]
             newest = self.conn.execute(
-                f"SELECT MAX(at) AS v FROM candidates WHERE resolved = 1{model_clause}",
+                "SELECT MAX(at) AS v FROM candidates"
+                f" WHERE resolved = 1 AND resolution_status = 'resolved'{model_clause}",
                 params).fetchone()["v"]
             legacy = self.conn.execute(
                 "SELECT COUNT(*) AS n FROM candidates WHERE execution_model IS NULL"
             ).fetchone()["n"] if self._has_candidate_model else 0
-        return {"candidates": total, "resolved": resolved, "accepted": accepted,
+        return {"candidates": total, "resolved": resolved, "scored": scored,
+                "expired": expired, "accepted": accepted,
                 "pending": total - resolved, "oldest_pending_at": oldest,
                 "newest_resolved_at": newest, "legacy": legacy}
 

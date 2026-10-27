@@ -250,7 +250,7 @@ class Settings:
     edge_resolve_seconds: int = 300        # throttle forward-outcome resolution
     edge_resolve_horizon_hours: float = 4.0
     edge_resolve_lookup_hours: float = 72.0
-    edge_resolve_limit: int = 200
+    edge_resolve_limit: int = 1000       # per pass; headroom to drain a backlog after sleep
     # Rebuild the expensive edge research view (all resolved candidates,
     # conditional tables, family lift) only when new evidence resolved or at
     # most this often. State/classification still updates on new evidence, so

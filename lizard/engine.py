@@ -1263,15 +1263,24 @@ class Engine:
         bar = getattr(self.market, "_RES_SECONDS", {}).get(self.s.exit_resolution, 300)
         horizon = max(4, self.s.max_holding_hours) * 3600.0 + bar
         lookup = max(self.s.edge_resolve_lookup_hours, self.s.funding_holding_hours + 24) * 3600.0
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=lookup)).isoformat()
+        expired = 0
+        try:
+            expired = self.store.expire_candidates(cutoff)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("candidate expiry failed: %s", exc)
+        if expired:
+            log.info("retired %d candidate(s) past the %dh resolution window",
+                     expired, int(lookup // 3600))
         try:
             pending = self.store.pending_candidates(
                 horizon, lookup, self.s.edge_resolve_limit,
                 execution_model=self.execution_model)
         except Exception as exc:  # noqa: BLE001
             log.debug("pending candidates read failed: %s", exc)
-            return 0
+            return expired
         if not pending:
-            return 0
+            return expired
         symbols = sorted({c["symbol"] for c in pending})
         epochs = []
         for c in pending:
@@ -1280,14 +1289,14 @@ class Engine:
             except (TypeError, ValueError):
                 continue
         if not epochs:
-            return 0
+            return expired
         try:
             bars_by_sym = self.market.candles_since(
                 symbols, self.s.exit_resolution,
                 int(min(epochs)) - 60, int(datetime.now(timezone.utc).timestamp()) + 60)
         except Exception as exc:  # noqa: BLE001
             log.debug("candidate resolution candles failed: %s", exc)
-            return 0
+            return expired
         resolved = []
         retire: dict[str, list[int]] = {}
         for c in pending:
@@ -1304,8 +1313,8 @@ class Engine:
                 wrote += self.store.retire_candidates(ids, status)
         except Exception as exc:  # noqa: BLE001
             log.debug("candidate resolution write failed: %s", exc)
-            return 0
-        return wrote
+            return expired
+        return expired + wrote
 
     def _recompute_edges(self, force: bool = False) -> None:
         """Rebuild classification + research tables. This scans all resolved

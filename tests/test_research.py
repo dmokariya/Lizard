@@ -175,6 +175,39 @@ class StoreCandidateTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertAlmostEqual(rows[0]["hyp_net"], 0.003)
 
+    def test_expired_candidates_are_retired_and_counted_separately(self):
+        now = datetime.now(timezone.utc)
+        old = (now - timedelta(hours=120)).isoformat()
+        self.store.record_candidates([{
+            "at": old, "strategy": "MomentumRider", "symbol": "BTCUSD",
+            "side": "long", "entry_ref": 100.0, "stop_price": 95.0,
+            "target_price": 110.0, "accepted": 1}])
+        retired = self.store.expire_candidates((now - timedelta(hours=96)).isoformat())
+        self.assertEqual(retired, 1)
+        summary = self.store.candidate_summary()
+        self.assertEqual(summary["pending"], 0)
+        self.assertEqual(summary["expired"], 1)
+        self.assertEqual(summary["scored"], 0)
+        self.assertIsNone(summary["newest_resolved_at"])
+
+        fresh = (now - timedelta(hours=5)).isoformat()
+        self.store.record_candidates([{
+            "at": fresh, "strategy": "MomentumRider", "symbol": "BTCUSD",
+            "side": "long", "entry_ref": 100.0, "stop_price": 95.0,
+            "target_price": 110.0, "accepted": 1}])
+        pending = self.store.pending_candidates(4 * 3600, 96 * 3600, limit=10)
+        self.assertEqual(len(pending), 1)
+        self.store.resolve_candidates([{**{"id": pending[0]["id"]}, "fwd_15m": 0.001,
+                                        "fwd_30m": 0.002, "fwd_1h": 0.004, "fwd_4h": 0.005,
+                                        "mfe_pct": 0.01, "mae_pct": -0.005, "hyp_net": 0.003}])
+        summary = self.store.candidate_summary()
+        self.assertEqual(summary["scored"], 1)
+        self.assertEqual(summary["expired"], 1)
+        self.assertEqual(summary["resolved"], 2)
+        self.assertEqual(summary["newest_resolved_at"], fresh)
+
+        self.assertEqual(self.store.expire_candidates((now - timedelta(hours=96)).isoformat()), 0)
+
     def test_edge_state_history_and_persistence(self):
         self.store.save_edge_state("MomentumRider", {"state": "PROMISING", "samples": 40,
                                                      "expectancy": 0.001, "profit_factor": 1.2,
@@ -310,6 +343,26 @@ class EngineResearchTests(unittest.TestCase):
         self.engine.market.candles_since = lambda *a, **k: {"BTCUSD": []}
         self.engine._resolve_candidates()
         self.assertEqual(self.engine.store.pending_candidates(10 * 3600, 72 * 3600), [])
+
+    def test_resolve_candidates_expires_stale_backlog_without_fetching(self):
+        now = datetime.now(timezone.utc)
+        self.engine.store.record_candidates([{
+            "at": (now - timedelta(hours=120)).isoformat(),
+            "strategy": "MomentumRider", "symbol": "BTCUSD", "side": "long",
+            "entry_ref": 100.0, "stop_price": 95.0, "target_price": 110.0,
+            "accepted": 1}])
+        fetched = {"n": 0}
+
+        def no_fetch(*args, **kwargs):
+            fetched["n"] += 1
+            return {}
+
+        self.engine.market.candles_since = no_fetch
+        self.assertEqual(self.engine._resolve_candidates(), 1)
+        self.assertEqual(fetched["n"], 0)
+        summary = self.engine.store.candidate_summary()
+        self.assertEqual(summary["pending"], 0)
+        self.assertEqual(summary["expired"], 1)
 
     def test_full_pass_offline_builds_edge_view(self):
         base_time = datetime.now(timezone.utc).timestamp() - 3600 * 400
