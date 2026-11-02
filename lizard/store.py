@@ -1100,6 +1100,11 @@ class Store:
                 "gross_loss": gross_loss,
                 "win_rate": (r["wins"] / trades) if trades else 0.0,
                 "expectancy": (r["gross_pnl"] / trades) if trades else 0.0,
+                # Fractional net return per trade (same units as the forward
+                # candidate `expectancy`), so the evidence state machine never
+                # compares dollars against a fraction.
+                "return_expectancy": ((r["gross_pnl"] / trades) / r["avg_notional"]
+                                      if trades and (r["avg_notional"] or 0) > 0 else 0.0),
                 "profit_factor": (gross_win / abs(gross_loss)) if gross_loss < 0 else float("inf"),
                 "active_days": r["active_days"] or 0,
                 "consecutive_days": self._consecutive_days(r["calendar_days"]),
@@ -1589,6 +1594,76 @@ class Store:
             "total_cost": r["total_cost"] or 0.0,
             "net_pnl": r["net_pnl"] or 0.0,
         }
+
+    def run_ledger(self, since_at: str, execution_model: str | None = None) -> dict:
+        """Cash ledger for trades opened at/after `since_at`, split by strategy
+        and timeframe. This is the pre-registered run's scorecard: gross, every
+        cost component and net reconcile exactly, and exploration is included
+        because it is still real money."""
+        model = execution_model if execution_model is not None else self.execution_model
+        clauses = ["verified = 1",
+                   "julianday(opened_at) IS NOT NULL",
+                   "julianday(closed_at) IS NOT NULL",
+                   "julianday(opened_at) <= julianday(closed_at)",
+                   "julianday(opened_at) >= julianday(?)"]
+        params: list = [since_at]
+        if model:
+            clauses.append("execution_model = ?")
+            params.append(model)
+        where = " AND ".join(clauses)
+
+        def _rows(group_expr: str) -> list:
+            return self.conn.execute(
+                f"""
+                SELECT {group_expr} AS k,
+                       COUNT(*) AS trades,
+                       COALESCE(SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), 0) AS wins,
+                       COALESCE(SUM(CASE WHEN pnl <= 0 THEN 1 ELSE 0 END), 0) AS losses,
+                       COALESCE(SUM(gross_pnl), 0.0) AS gross_pnl,
+                       COALESCE(SUM(entry_fee), 0.0) AS entry_fees,
+                       COALESCE(SUM(exit_fee), 0.0) AS exit_fees,
+                       COALESCE(SUM(entry_fee + exit_fee), 0.0) AS fees,
+                       COALESCE(SUM(slippage_cost), 0.0) AS slippage,
+                       COALESCE(SUM(spread_cost), 0.0) AS spread,
+                       COALESCE(SUM(slippage_cost + spread_cost), 0.0) AS execution_cost,
+                       COALESCE(SUM(funding), 0.0) AS funding,
+                       COALESCE(SUM(entry_fee + exit_fee + slippage_cost + spread_cost + funding), 0.0)
+                           AS total_cost,
+                       COALESCE(SUM(pnl), 0.0) AS net_pnl,
+                       COALESCE(AVG(notional), 0.0) AS avg_notional
+                FROM trades WHERE {where}
+                GROUP BY k
+                """, params).fetchall()
+
+        def _entry(row) -> dict:
+            n = row["trades"] or 0
+            d = {key: (row[key] or 0.0) for key in (
+                "gross_pnl", "entry_fees", "exit_fees", "fees", "slippage", "spread",
+                "execution_cost", "funding", "total_cost", "net_pnl", "avg_notional")}
+            d.update({
+                "trades": n,
+                "wins": row["wins"] or 0,
+                "losses": row["losses"] or 0,
+                "win_rate": (row["wins"] / n) if n else 0.0,
+                "expectancy": (d["net_pnl"] / n) if n else 0.0,
+                "gross_per_cost": (d["gross_pnl"] / d["total_cost"]) if d["total_cost"] else None,
+            })
+            return d
+
+        with self._lock:
+            overall_rows = _rows("'ALL'")
+            strategy_rows = _rows("strategy")
+            timeframe_rows = _rows("COALESCE(timeframe, '?')")
+
+        overall = _entry(overall_rows[0]) if overall_rows else _entry({
+            key: 0 for key in ("trades", "wins", "losses", "gross_pnl", "entry_fees",
+                               "exit_fees", "fees", "slippage", "spread", "execution_cost",
+                               "funding", "total_cost", "net_pnl", "avg_notional")})
+        by_strategy = [{**_entry(r), "strategy": r["k"]} for r in strategy_rows]
+        by_strategy.sort(key=lambda x: x["net_pnl"], reverse=True)
+        by_timeframe = [{**_entry(r), "timeframe": r["k"]} for r in timeframe_rows]
+        by_timeframe.sort(key=lambda x: x["net_pnl"], reverse=True)
+        return {"overall": overall, "by_strategy": by_strategy, "by_timeframe": by_timeframe}
 
     def wallet_summary(self, starting_equity: float, execution_model: str | None = None) -> dict:
         with self._lock:

@@ -286,7 +286,14 @@ def classify(name: str, forward_rows: list[dict], realized: dict | None,
     oos_pf = oos["profit_factor"] if test else 0.0
     stability = _stability(forward_rows)
     stressed = _stress(forward_rows, s.edge_slippage_stress_bps)
-    realized_exp = (realized or {}).get("expectancy", 0.0)
+    # `return_expectancy` is the fractional net return per trade, the same unit
+    # as the forward `expectancy`. Older/synthetic callers that only supply a
+    # fractional `expectancy` keep working; a dollar/trade value must never be
+    # compared against a fraction.
+    realized = realized or {}
+    realized_exp = realized.get("return_expectancy")
+    if realized_exp is None:
+        realized_exp = realized.get("expectancy", 0.0)
     adequate = n >= s.edge_min_sample and days >= s.edge_min_days
 
     base = {
@@ -311,6 +318,8 @@ def classify(name: str, forward_rows: list[dict], realized: dict | None,
         "stability": round(stability, 3),
         "stressed_expectancy": round(stressed, 6),
         "realized_expectancy": round(realized_exp, 6),
+        "realized_expectancy_usd": round(realized.get("expectancy", 0.0), 4),
+        "realized_trades": realized.get("trades", 0),
     }
 
     if n < s.edge_min_sample or days < s.edge_min_days:

@@ -380,8 +380,27 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_list(name: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    parts = tuple(part.strip() for part in raw.split(",") if part.strip())
+    return parts or default
+
+
 def load_settings() -> Settings:
     load_dotenv(ROOT / ".env")
+    # Optional experiment profile, loaded only when the process is explicitly
+    # started with LIZARD_RUN_PROFILE. This keeps a pre-registered run's knobs
+    # out of the everyday config (and out of the test suite) while still being a
+    # single reviewable, secret-free file that the supervisor can activate.
+    profile = os.getenv("LIZARD_RUN_PROFILE")
+    if profile:
+        path = Path(profile)
+        if not path.is_absolute():
+            path = ROOT / path
+        if path.exists():
+            load_dotenv(path, override=True)
     base = Settings(
         delta_base_url=os.getenv("DELTA_BASE_URL", "https://api.india.delta.exchange"),
         api_key=os.getenv("DELTA_API_KEY", ""),
@@ -407,6 +426,14 @@ def load_settings() -> Settings:
         max_total_leverage=_env_float("LIZARD_MAX_TOTAL_LEVERAGE", base_default("max_total_leverage")),
         max_open_positions=_env_int("LIZARD_MAX_OPEN_POSITIONS", base_default("max_open_positions")),
         max_open_per_strategy=_env_int("LIZARD_MAX_OPEN_PER_STRATEGY", base_default("max_open_per_strategy")),
+        max_per_strategy=_env_int("LIZARD_MAX_PER_STRATEGY", base_default("max_per_strategy")),
+        max_random_positions=_env_int("LIZARD_MAX_RANDOM_POSITIONS", base_default("max_random_positions")),
+        random_reserve=_env_int("LIZARD_RANDOM_RESERVE", base_default("random_reserve")),
+        timeframes=_env_list("LIZARD_TIMEFRAMES", base_default("timeframes")),
+        bench_strategies=_env_list("LIZARD_BENCH_STRATEGIES", base_default("bench_strategies")),
+        max_drawdown_pct=_env_float("LIZARD_MAX_DRAWDOWN_PCT", base_default("max_drawdown_pct")),
+        max_drawdown_from_peak_pct=_env_float("LIZARD_MAX_DRAWDOWN_FROM_PEAK_PCT",
+                                              base_default("max_drawdown_from_peak_pct")),
         reward_risk=_env_float("LIZARD_REWARD_RISK", base_default("reward_risk")),
         trail_trigger_r=_env_float("LIZARD_TRAIL_TRIGGER_R", base_default("trail_trigger_r")),
         trail_distance_r=_env_float("LIZARD_TRAIL_DISTANCE_R", base_default("trail_distance_r")),

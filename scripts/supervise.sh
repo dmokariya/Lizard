@@ -15,6 +15,12 @@
 set -u
 cd "$(dirname "$0")/.."
 
+# Optional pre-registered run profile. Rename/remove .run.env and restart to
+# return to the everyday configuration.
+if [ -f .run.env ]; then
+  export LIZARD_RUN_PROFILE="${LIZARD_RUN_PROFILE:-.run.env}"
+fi
+
 RESTART="${LIZARD_RESTART_SECONDS:-5}"
 HEALTH_URL="${LIZARD_HEALTH_URL:-http://127.0.0.1:4002/api/health}"
 GRACE="${LIZARD_HEALTH_GRACE:-240}"

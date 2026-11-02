@@ -412,6 +412,14 @@ class Dashboard:
                     self._json({"ok": True, **dashboard.engine.queue_action("reset")})
                 elif self.path == "/api/reset_learning":
                     self._json({"ok": True, **dashboard.engine.queue_action("reset_learning")})
+                elif self.path == "/api/run/start":
+                    body = self._body()
+                    try:
+                        days = int(body.get("days") or 10)
+                    except (TypeError, ValueError):
+                        days = 10
+                    self._json({"ok": True, **dashboard.engine.queue_action(
+                        "start_run", days=days)})
                 elif self.path == "/api/rebase_baseline":
                     self._json({"ok": True, **dashboard.engine.queue_action("rebase_baseline")})
                 elif self.path == "/api/backtest":
@@ -705,6 +713,25 @@ td.num{font-variant-numeric:tabular-nums}
         <thead><tr><th>Component</th><th class="num">Total</th><th class="num">Avg / Trade</th><th class="num">% of Gross</th></tr></thead>
         <tbody id="costBody"></tbody>
       </table></div>
+    </div>
+
+    <div class="section">
+      <div class="section-head">Pre-registered Run — the current 10-day test <span class="count" id="runWhen"></span></div>
+      <div class="cards" id="runCards"></div>
+      <div class="controls">
+        <button class="btn start" id="btnRun" onclick="startRun()">Start 10-day run</button>
+        <span class="reason" id="runMsg">resets the learning epoch; wallet, open positions and audit trades are kept</span>
+      </div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Strategy</th><th class="num">Trades</th><th class="num">Gross</th><th class="num">Fees</th><th class="num">Exec cost</th><th class="num">Funding</th><th class="num">Net</th><th class="num">Net/Trade</th><th class="num">Gross/Cost</th></tr></thead>
+        <tbody id="runBody"></tbody>
+      </table></div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>Timeframe</th><th class="num">Trades</th><th class="num">Gross</th><th class="num">Costs</th><th class="num">Net</th><th class="num">Net/Trade</th></tr></thead>
+        <tbody id="runTfBody"></tbody>
+      </table></div>
+      <div class="section-head">Pre-registered pass/fail criteria <span class="count" id="runVerdict"></span></div>
+      <div style="padding:10px 18px" id="runCriteria"></div>
     </div>
 
     <div class="section">
@@ -1185,6 +1212,20 @@ async function resetLearning(){
   }
 }
 
+async function startRun(){
+  if(!confirm('Start the pre-registered 10-day run? This resets the learning epoch (wallet, open positions and audit trades are kept) and fixes the pass/fail rule now.')) return;
+  const msg=document.getElementById('runMsg');
+  let d={};
+  try{ d=await (await fetch('/api/run/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({days:10})})).json(); }catch(e){ if(msg) msg.textContent='failed'; return; }
+  if(msg) msg.textContent='queued (#'+(d.id||'?')+') — applying on the next engine pass';
+  const act=await pollAction('start_run', msg);
+  if(act && act.status==='applied' && msg){
+    const r=act.result||{};
+    msg.textContent='run started '+String(r.started_at||'').slice(0,19)+' · '+(r.days||10)+' days · epoch '+String(r.epoch||'').slice(0,19);
+  }
+  poll();
+}
+
 async function rebaseBaseline(){
   if(!confirm('Rebase the catastrophic-drawdown peak to current equity? This loosens a safety gate and lets trading resume.')) return;
   const msg=document.getElementById('lrMsg');
@@ -1440,7 +1481,52 @@ function renderHealth(h, fn, d){
   }
 }
 
+function renderRun(r){
+  const when=document.getElementById('runWhen');
+  if(!r || !r.started){
+    when.textContent='not started';
+    document.getElementById('runCards').innerHTML=
+      '<div class="card"><div class="label">Run</div><div class="val">—</div><div class="sub">Start a pre-registered 10-day run to judge this book</div></div>';
+    document.getElementById('runBody').innerHTML='<tr><td colspan="9" class="empty">No run started</td></tr>';
+    document.getElementById('runTfBody').innerHTML='<tr><td colspan="6" class="empty">No run started</td></tr>';
+    document.getElementById('runCriteria').innerHTML='';
+    document.getElementById('runVerdict').textContent='';
+    return;
+  }
+  const o=r.overall||{}, c=r.criteria||{};
+  when.textContent='day '+Math.min(r.days,(r.elapsed_days||0)).toFixed(1)+' / '+r.days+(r.complete?' · complete':'');
+  const checks=r.checks||{};
+  const cards=[
+    ['Run Net PnL','$'+pnl(o.net_pnl),'gross $'+pnl(o.gross_pnl)+' − costs $'+fmt(o.total_cost),cls(o.net_pnl)],
+    ['Gross / Cost',(r.gross_cost_ratio==null?'—':r.gross_cost_ratio.toFixed(2)+'×'),'must clear '+c.min_gross_cost_ratio+'×',(r.gross_cost_ratio!=null&&r.gross_cost_ratio>=c.min_gross_cost_ratio)?'pos':'neg'],
+    ['Trades',fmtInt(o.trades||0),'win '+(100*(o.win_rate||0)).toFixed(1)+'% · epoch '+String(r.epoch||'').slice(0,10),''],
+    ['Run Drawdown',(100*(r.drawdown_pct||0)).toFixed(1)+'%','start $'+fmt(r.start_equity)+' → run $'+fmt(r.equity)+' · account $'+fmt(r.account_equity),cls(-(r.drawdown_pct||0))],
+    ['Days Left',(r.complete?'0':r.remaining_days)+'',r.complete?'window elapsed':'of '+r.days,''],
+    ['Verdict',r.passed?'PASS':'IN PROGRESS',Object.values(checks).filter(Boolean).length+'/'+Object.keys(checks).length+' checks',r.passed?'pos':''],
+  ].map(([l,v,s,k])=>`<div class="card"><div class="label">${esc(l)}</div><div class="val ${k}">${v}</div><div class="sub">${esc(s)}</div></div>`).join('');
+  document.getElementById('runCards').innerHTML=cards;
+  const rows=(r.by_strategy||[]).map(s=>`<tr><td>${esc(s.strategy)}</td><td class="num">${s.trades}</td>`+
+    `<td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td>`+
+    `<td class="num">${fmt(s.fees)}</td><td class="num">${fmt(s.execution_cost)}</td>`+
+    `<td class="num">${fmt(s.funding)}</td><td class="num ${cls(s.net_pnl)}">${pnl(s.net_pnl)}</td>`+
+    `<td class="num ${cls(s.expectancy)}">${pnl(s.expectancy)}</td>`+
+    `<td class="num">${s.gross_per_cost==null?'—':s.gross_per_cost.toFixed(2)+'×'}</td></tr>`).join('');
+  document.getElementById('runBody').innerHTML=rows||'<tr><td colspan="9" class="empty">No trades in this run yet</td></tr>';
+  const tf=(r.by_timeframe||[]).map(s=>`<tr><td>${esc(s.timeframe)}</td><td class="num">${s.trades}</td>`+
+    `<td class="num ${cls(s.gross_pnl)}">${pnl(s.gross_pnl)}</td><td class="num">${fmt(s.total_cost)}</td>`+
+    `<td class="num ${cls(s.net_pnl)}">${pnl(s.net_pnl)}</td><td class="num ${cls(s.expectancy)}">${pnl(s.expectancy)}</td></tr>`).join('');
+  document.getElementById('runTfBody').innerHTML=tf||'<tr><td colspan="6" class="empty">No trades in this run yet</td></tr>';
+  const labels={min_trades:'≥ '+c.min_trades+' trades',positive_net:'net > $'+fmt(c.min_net_pnl),
+    gross_covers_cost:'gross/cost ≥ '+c.min_gross_cost_ratio+'×',within_drawdown:'drawdown ≤ '+(100*c.max_drawdown_pct).toFixed(0)+'%',
+    validating_strategy:'≥ '+c.min_validating_strategies+' validating strategy'};
+  document.getElementById('runCriteria').innerHTML=Object.entries(checks).map(([k,v])=>
+    `<span class="badge ${v?'active':'benched'}" style="margin-right:8px">${v?'PASS':'FAIL'} · ${esc(labels[k]||k)}</span>`).join('')+
+    `<div class="reason" style="margin-top:8px">commit ${esc((r.config||{}).commit||'—')} · fingerprint ${esc((r.config||{}).fingerprint||'—')} · started ${esc(String(r.started_at||'').slice(0,19))}</div>`;
+  document.getElementById('runVerdict').textContent=r.complete?(r.passed?'PASS — criteria met':'FAIL — criteria not met'):'in progress';
+}
+
 function renderOverview(d){
+  renderRun(d.run||{});
   renderHealth(d.health||{}, d.funnel||{}, d);
   document.getElementById('c_equity').textContent='$'+fmt(d.total_equity);
   document.getElementById('c_equitySub').textContent='base $'+fmt(d.equity);
@@ -1869,7 +1955,7 @@ async function loadEdges(){
     <td class="num pos">${fmt((s.avg_mfe||0)*100)}%</td>
     <td class="num neg">${fmt((s.avg_mae||0)*100)}%</td>
     <td class="num neg">${fmt((s.avg_cost||0)*100)}%</td>
-    <td class="reason" title="adequate:${s.data_adequate} · disposition:${esc(s.disposition||'')} · oos_n:${fmtInt(s.oos_samples||0)} · realized_exp:${s.realized_expectancy==null?'—':(s.realized_expectancy*100).toFixed(3)+'%'} · stressed_exp:${s.stressed_expectancy==null?'—':(s.stressed_expectancy*100).toFixed(3)+'%'}">${esc(s.reason||'')}</td></tr>`).join('')
+    <td class="reason" title="adequate:${s.data_adequate} · disposition:${esc(s.disposition||'')} · oos_n:${fmtInt(s.oos_samples||0)} · realized_exp:${s.realized_expectancy==null?'—':(s.realized_expectancy*100).toFixed(3)+'% ('+pnl(s.realized_expectancy_usd)+'/trade)'} · stressed_exp:${s.stressed_expectancy==null?'—':(s.stressed_expectancy*100).toFixed(3)+'%'}">${esc(s.reason||'')}</td></tr>`).join('')
     ||'<tr><td colspan="16" class="empty">No strategies</td></tr>';
   const cond=d.conditional||[];
   document.getElementById('egCondBody').innerHTML=cond.map(c=>`<tr>

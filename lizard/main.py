@@ -41,6 +41,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="FULL WIPE: delete trades, wallet, positions, orders and learning, then exit")
     parser.add_argument("--reset-learning", action="store_true",
                         help="start a fresh learning epoch (keep positions/orders/wallet/audit trades) and exit")
+    parser.add_argument("--start-run", nargs="?", const=10, type=int, metavar="DAYS",
+                        help="start a pre-registered forward run (default 10 days): fresh learning "
+                             "epoch plus a fixed, durable pass/fail record, then exit")
     parser.add_argument("--rebase-baseline", action="store_true",
                         help="reset the catastrophic-drawdown peak to current equity and exit")
     parser.add_argument("--backup", action="store_true",
@@ -130,6 +133,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.reset_learning:
         info = engine.reset_learning()
+        print(info)
+        engine.close()
+        return 0
+
+    if args.start_run:
+        info = engine.start_run(args.start_run)
         print(info)
         engine.close()
         return 0

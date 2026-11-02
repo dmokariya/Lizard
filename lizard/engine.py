@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import random
+import subprocess
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -13,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from . import backup, funnel, hypotheses, research
 from . import stats as lab_stats
 from .backtest import run_backtest, run_walk_forward
-from .config import Settings, settings_fingerprint
+from .config import ROOT, Settings, settings_fingerprint
 from .delta_client import DeltaClient
 from .delta_desk import DeltaDesk
 from .execution import MODEL_VERSION, RES_SECONDS, complete_bars, covers, geometry, round_trip_cost
@@ -50,6 +51,18 @@ log = logging.getLogger(__name__)
 # always rolled back in paper (the adapter was never called); in live it is
 # kept until the exchange confirms whether the order exists.
 _RECOVERABLE = (INTENT, SUBMITTED, ACKNOWLEDGED, FILLED, OPEN, EXIT_SUBMITTED, UNKNOWN)
+
+
+# Pre-registered forward run: the pass/fail rule is written down *before* the
+# run starts so a result cannot be rationalized after the fact.
+DEFAULT_RUN_CRITERIA = {
+    "days": 10,
+    "min_trades": 50,
+    "min_net_pnl": 0.0,
+    "min_gross_cost_ratio": 1.2,
+    "max_drawdown_pct": 0.10,
+    "min_validating_strategies": 1,
+}
 
 
 class Engine:
@@ -679,6 +692,12 @@ class Engine:
                 return
             elif kind == "reset_learning":
                 result = self.reset_learning()
+            elif kind == "start_run":
+                try:
+                    days = int(params.get("days") or DEFAULT_RUN_CRITERIA["days"])
+                except (TypeError, ValueError):
+                    days = int(DEFAULT_RUN_CRITERIA["days"])
+                result = self.start_run(days, params.get("criteria"))
             elif kind == "rebase_baseline":
                 result = self.rebase_risk_baseline()
             elif kind == "deposit":
@@ -760,6 +779,150 @@ class Engine:
             log.debug("lab cache clear failed: %s", exc)
         log.warning("LEARNING RESET -> epoch %s (preserved: %s)", info["epoch"], before)
         return {"ok": True, **info, "preserved": before}
+
+    def _git_commit(self) -> str:
+        try:
+            return subprocess.check_output(
+                ["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"],
+                stderr=subprocess.DEVNULL, text=True, timeout=5).strip()
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def start_run(self, days: int = 10, criteria: dict | None = None) -> dict:
+        """Start a pre-registered forward run: a fresh learning epoch plus a
+        durable, immutable record of the exact settings, commit and pass/fail
+        rule. The rule is fixed now so the result is judged, not rationalized."""
+        try:
+            days = max(1, int(days))
+        except (TypeError, ValueError):
+            days = int(DEFAULT_RUN_CRITERIA["days"])
+        criteria = {**DEFAULT_RUN_CRITERIA, **(criteria or {}), "days": days}
+        info = self.reset_learning()
+        started = datetime.now(timezone.utc).isoformat()
+        config = {
+            "timeframes": list(self.s.timeframes),
+            "fill_mode": self.s.fill_mode,
+            "explore_epsilon": self.s.explore_epsilon,
+            "max_open_positions": self.s.max_open_positions,
+            "max_per_strategy": self.s.max_per_strategy,
+            "max_open_per_strategy": self.s.max_open_per_strategy,
+            "max_random_positions": self.s.max_random_positions,
+            "random_reserve": self.s.random_reserve,
+            "notional_frac": self.s.notional_frac,
+            "risk_pct": self.s.risk_pct,
+            "min_edge_cost_mult": self.s.min_edge_cost_mult,
+            "min_risk_cost_mult": self.s.min_risk_cost_mult,
+            "max_spread_bps": self.s.max_spread_bps,
+            "max_drawdown_pct": self.s.max_drawdown_pct,
+            "max_drawdown_from_peak_pct": self.s.max_drawdown_from_peak_pct,
+            "bench_strategies": list(self.s.bench_strategies),
+            "promotion_basis": self.s.promotion_basis,
+        }
+        record = {
+            "started_at": started,
+            "days": days,
+            "epoch": info["epoch"],
+            "start_equity": round(self.broker.equity, 2),
+            "criteria": criteria,
+            "commit": self._git_commit(),
+            "fingerprint": settings_fingerprint(self.s),
+            "execution_model": self.execution_model,
+            "config": config,
+        }
+        for key, value in (
+            ("run_started_at", started),
+            ("run_days", str(days)),
+            ("run_epoch", info["epoch"]),
+            ("run_start_equity", str(record["start_equity"])),
+            ("run_criteria", json.dumps(criteria, sort_keys=True)),
+            ("run_config", json.dumps(record, sort_keys=True, default=str)),
+        ):
+            self.store.set_meta(key, value)
+        log.warning(
+            "RUN STARTED %s | %d days | epoch %s | equity $%.2f | commit %s | fp %s",
+            started, days, info["epoch"], record["start_equity"], record["commit"],
+            record["fingerprint"])
+        return {"ok": True, **record}
+
+    def run_view(self, run_unrealized: float = 0.0,
+                 account_equity: float | None = None) -> dict:
+        """Live scorecard for the pre-registered run: the ledger since the run
+        epoch, elapsed/remaining days, drawdown and the frozen pass/fail checks.
+
+        `run_unrealized` is the mark-to-market of positions opened inside the run
+        (pre-epoch positions are excluded), so the run's equity and drawdown
+        reconcile with its own ledger instead of inheriting legacy position PnL.
+        `account_equity` is the actual account total for side-by-side display."""
+        started = self.store.get_meta("run_started_at")
+        if not started:
+            return {"started": False, "learning_epoch": self.store.learning_epoch()}
+        try:
+            start_dt = datetime.fromisoformat(started)
+        except (TypeError, ValueError):
+            return {"started": False, "learning_epoch": self.store.learning_epoch()}
+        if start_dt.tzinfo is None:
+            start_dt = start_dt.replace(tzinfo=timezone.utc)
+        criteria = dict(DEFAULT_RUN_CRITERIA)
+        try:
+            criteria.update(json.loads(self.store.get_meta("run_criteria") or "{}"))
+        except (TypeError, ValueError):
+            pass
+        try:
+            days = max(1, int(self.store.get_meta("run_days") or criteria["days"]))
+        except (TypeError, ValueError):
+            days = int(criteria["days"])
+        try:
+            start_equity = float(self.store.get_meta("run_start_equity") or 0.0)
+        except (TypeError, ValueError):
+            start_equity = 0.0
+        epoch = self.store.get_meta("run_epoch") or self.store.learning_epoch() or started
+        ledger = self.store.run_ledger(epoch, self.execution_model)
+        overall = ledger["overall"]
+        now = datetime.now(timezone.utc)
+        elapsed = max(0.0, (now - start_dt).total_seconds() / 86400.0)
+        equity = start_equity + overall["net_pnl"] + run_unrealized
+        drawdown = ((start_equity - equity) / start_equity) if start_equity > 0 else 0.0
+        cost = overall["total_cost"]
+        ratio = (overall["gross_pnl"] / cost) if cost > 0 else None
+        validating = sum(
+            1 for st in self._edge_states.values()
+            if st.get("state") in ("VALIDATING", "EDGE")
+            and (st.get("realized_expectancy") or 0.0) > 0)
+        checks = {
+            "min_trades": overall["trades"] >= int(criteria["min_trades"]),
+            "positive_net": overall["net_pnl"] > float(criteria["min_net_pnl"]),
+            "gross_covers_cost": (ratio is not None
+                                  and ratio >= float(criteria["min_gross_cost_ratio"])),
+            "within_drawdown": drawdown <= float(criteria["max_drawdown_pct"]),
+            "validating_strategy": validating >= int(criteria["min_validating_strategies"]),
+        }
+        try:
+            record = json.loads(self.store.get_meta("run_config") or "{}")
+        except (TypeError, ValueError):
+            record = {}
+        return {
+            "started": True,
+            "started_at": started,
+            "epoch": epoch,
+            "days": days,
+            "elapsed_days": round(elapsed, 2),
+            "remaining_days": round(max(0.0, days - elapsed), 2),
+            "complete": elapsed >= days,
+            "start_equity": round(start_equity, 2),
+            "equity": round(equity, 2),
+            "account_equity": round(self.broker.equity if account_equity is None
+                                    else account_equity, 2),
+            "run_unrealized": round(run_unrealized, 2),
+            "drawdown_pct": round(drawdown, 4),
+            "gross_cost_ratio": None if ratio is None else round(ratio, 3),
+            "overall": overall,
+            "by_strategy": ledger["by_strategy"],
+            "by_timeframe": ledger["by_timeframe"],
+            "criteria": criteria,
+            "checks": checks,
+            "passed": all(checks.values()),
+            "config": record,
+        }
 
     def rebase_risk_baseline(self) -> dict:
         """Reset the catastrophic-drawdown high-water mark to the current
@@ -3160,6 +3323,7 @@ class Engine:
         positions: list[dict] = []
         pending: list[dict] = []
         unrealized_total = 0.0
+        run_unrealized_total = 0.0
         now = datetime.now(timezone.utc)
         for sym, p in self.broker.positions.items():
             ticker = self._last_tickers.get(sym)
@@ -3167,6 +3331,8 @@ class Engine:
             direction = 1.0 if p.side == "long" else -1.0
             upl = (mark - p.entry_price) * direction * p.qty * p.contract_value if is_live(p.state) else 0.0
             unrealized_total += upl
+            if getattr(p, "learning_eligible", True):
+                run_unrealized_total += upl
             capital = p.original_notional or p.notional
             initial_risk = abs(p.entry_price - p.stop_price) * (
                 p.original_qty or p.qty) * p.contract_value
@@ -3229,6 +3395,8 @@ class Engine:
             "learning_model": self.store.learning_model(),
             "model_drift": self.store.model_drift(),
             "actions": self.actions_view(),
+            "run": self.run_view(run_unrealized_total,
+                                 self.broker.equity + unrealized_total),
             "isolated_positions": [r for r in self.store.load_positions(_RECOVERABLE)
                                    if r["venue"] != self.broker.venue or r["execution_model"] != self.execution_model],
             "learning_epoch": self.store.learning_epoch(),
