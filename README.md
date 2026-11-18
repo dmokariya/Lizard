@@ -2,7 +2,7 @@
 
 > A paper-first crypto trading platform that streams Delta Exchange India data, runs a 15-strategy roster, and gates live capital on evidence that survives fees, funding and a random-entry null.
 
-**Status** Active — paper trading by default; live capital is gated on forward evidence and a pre-registered run.
+**Status:** Active — paper trading by default; live capital is gated on forward evidence and a pre-registered run.
 
 *Solo project, built with AI-assisted development under my direction. Written engineering standards and recorded agent playbooks kept each change reviewable.*
 
