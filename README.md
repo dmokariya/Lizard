@@ -130,5 +130,3 @@ uv run python -m unittest discover -s tests -q
 uv run ruff check .
 uv run mypy lizard
 ```
-
-Built with AI-assisted development under my direction.
